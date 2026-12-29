@@ -110,7 +110,7 @@ impl PluginHost {
             let (commands, rx) = mpsc::unbounded_channel();
             tokio::spawn(worker::run(
                 plugin.clone(),
-                data_dir.to_string_lossy().into_owned(),
+                data_dir.join("plugin-data").join(&name),
                 timeouts,
                 stderr.clone(),
                 rx,
@@ -135,6 +135,10 @@ impl PluginHost {
 
     pub fn plugins(&self) -> impl Iterator<Item = &Manifest> {
         self.clients.values().map(|c| &c.plugin.manifest)
+    }
+
+    pub fn input_schema(&self, plugin: &str, action: &str) -> Option<&serde_json::Value> {
+        self.clients.get(plugin)?.plugin.inputs.get(action)
     }
 
     pub fn load_errors(&self) -> &BTreeMap<PathBuf, String> {

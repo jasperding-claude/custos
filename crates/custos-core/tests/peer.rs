@@ -31,6 +31,13 @@ fn peer(exe: &Path) -> Result {
         let params = &message["params"];
         match message["method"].as_str() {
             Some("initialize") => {
+                if name.starts_with("storage_") {
+                    let dir = Path::new(params["data_dir"].as_str().ok_or("missing data_dir")?);
+                    if !dir.is_dir() {
+                        return Err("missing directory at initialize".into());
+                    }
+                    saved = params["data_dir"].clone();
+                }
                 if name == "timeout" {
                     std::thread::park();
                     break;
@@ -42,6 +49,12 @@ fn peer(exe: &Path) -> Result {
                 );
             }
             Some("action.invoke") => match name {
+                n if n.starts_with("storage_") => println!(
+                    "{}",
+                    json!({
+                        "jsonrpc":"2.0","id":id,"result":{"output":saved}
+                    })
+                ),
                 n if n.starts_with("burst") || n == "unread" => {
                     let mut output = Vec::new();
                     for i in 0..500 {
@@ -246,6 +259,9 @@ fn main() -> Result {
     }
     for name in [
         ID,
+        "storage_a",
+        "storage_b",
+        "storage_blocked",
         "finish",
         "unread",
         "invalid",
@@ -259,12 +275,30 @@ fn main() -> Result {
     ] {
         install(root.path(), &exe, name, "0.1.0")?;
     }
+    let base = root.path().join("plugin-data");
+    std::fs::create_dir(&base)?;
+    std::fs::write(base.join("storage_blocked"), b"occupied")?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
             timeout(Duration::from_secs(15), async {
-                check(Arc::new(load(root.path()).await?)).await
+                let host = Arc::new(load(root.path()).await?);
+                for name in ["storage_a", "storage_b"] {
+                    let path = base.join(name);
+                    assert!(!path.exists());
+                    assert_eq!(invoke(&host, name, "probe").await?, json!(path));
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o700);
+                    }
+                }
+                assert!(matches!(
+                    invoke(&host, "storage_blocked", "probe").await,
+                    Err(Error::Startup)
+                ));
+                check(host).await
             })
             .await?
         })

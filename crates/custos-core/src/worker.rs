@@ -5,7 +5,12 @@ use custos_protocol::{
     method, write_message,
 };
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     io::AsyncReadExt,
     sync::{mpsc, watch},
@@ -17,7 +22,7 @@ type Writer = mpsc::UnboundedSender<Message>;
 
 pub(super) async fn run(
     plugin: Arc<Plugin>,
-    data_dir: String,
+    data_dir: PathBuf,
     timeouts: Timeouts,
     stderr: Stderr,
     mut inbox: Inbox,
@@ -100,13 +105,25 @@ impl Session {
     async fn serve(
         &mut self,
         plugin: &Plugin,
-        data_dir: &str,
+        data_dir: &Path,
         stderr: &Stderr,
         inbox: &mut Inbox,
         stop: &mut watch::Receiver<bool>,
     ) -> Error {
         let program = plugin.entry.clone();
-        let spawn = tokio::task::spawn_blocking(move || ProcessTree::spawn(&program));
+        let Some(data_dir) = data_dir.to_str() else {
+            return Error::Startup;
+        };
+        let dir = PathBuf::from(data_dir);
+        let spawn = tokio::task::spawn_blocking(move || {
+            // 先检查共享父目录，避免经由符号链接写入其他位置。
+            custos_platform::private_dir(
+                dir.parent()
+                    .ok_or_else(|| std::io::Error::other("missing plugin data parent"))?,
+            )?;
+            custos_platform::private_dir(&dir)?;
+            ProcessTree::spawn(&program)
+        });
         let Ok(Ok((mut tree, mut stdin, stdout, mut diagnostics))) = spawn.await else {
             return Error::Startup;
         };

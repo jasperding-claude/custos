@@ -11,6 +11,7 @@ pub(crate) struct Plugin {
     pub manifest: Manifest,
     pub entry: PathBuf,
     pub schemas: BTreeMap<String, Validator>,
+    pub inputs: BTreeMap<String, Value>,
 }
 
 #[derive(Default)]
@@ -95,6 +96,7 @@ fn load(dir: &Path) -> io::Result<Plugin> {
             .ok_or_else(|| io::Error::other(format!("missing entry for {key}")))?,
     )?;
     let mut schemas = BTreeMap::new();
+    let mut inputs = BTreeMap::new();
     for action in &manifest.actions {
         let schema: Value = serde_json::from_slice(&fs::read(file(&root, &action.input_schema)?)?)?;
         if external_ref(&schema) {
@@ -109,11 +111,13 @@ fn load(dir: &Path) -> io::Result<Plugin> {
                 io::Error::other(format!("invalid schema {}: {e}", action.input_schema))
             })?;
         schemas.insert(action.id.clone(), validator);
+        inputs.insert(action.id.clone(), schema);
     }
     Ok(Plugin {
         manifest,
         entry,
         schemas,
+        inputs,
     })
 }
 

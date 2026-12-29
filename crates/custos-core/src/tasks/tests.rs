@@ -13,6 +13,7 @@ fn fake() -> Test<(Arc<PluginHost>, Inbox)> {
     manifest.id = "test".into();
     let schema = jsonschema::validator_for(&json!({"type":"string"}))?;
     let plugin = Plugin {
+        inputs: Default::default(),
         manifest,
         entry: Default::default(),
         schemas: [("run".into(), schema)].into(),
