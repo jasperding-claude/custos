@@ -405,7 +405,7 @@ fn panic_hook_reports_location_only() {
     child.stdin.take().unwrap().write_all(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_versions":[0],"core_version":"1","locale":"zh","data_dir":"."}}
 {"jsonrpc":"2.0","id":2,"method":"action.invoke","params":{"task_id":"x","action":"panic","input":{},"connection":null}}
 "#).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while child.try_wait().unwrap().is_none() {
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();

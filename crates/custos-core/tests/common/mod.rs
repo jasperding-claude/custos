@@ -45,9 +45,9 @@ pub async fn load(root: &Path) -> Result<PluginHost> {
         root,
         root,
         Timeouts {
-            initialize: Duration::from_secs(1),
             cancel: Duration::from_millis(250),
             shutdown: Duration::from_millis(250),
+            ..Timeouts::default()
         },
     )
     .await?)

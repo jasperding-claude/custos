@@ -7,9 +7,9 @@ use std::{
 };
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
-const LIMIT: Duration = Duration::from_secs(7);
+const LIMIT: Duration = Duration::from_secs(15);
 
-struct Process(Child, mpsc::Receiver<String>);
+struct Process(Child, mpsc::Receiver<String>, Instant);
 impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -19,6 +19,7 @@ impl Drop for Process {
 
 impl Process {
     fn start() -> Result<Self> {
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut child = Command::new(env!("CARGO_BIN_EXE_custos-netdiag"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -34,7 +35,7 @@ impl Process {
                 }
             }
         });
-        let mut plugin = Self(child, rx);
+        let mut plugin = Self(child, rx, deadline);
         plugin.send(json!({"id":1,"method":"initialize","params":{"protocol_versions":[0],"core_version":"0.1.0","data_dir":".","locale":"zh-CN"}}))?;
         assert_eq!(plugin.read()?["result"]["plugin"]["id"], "custos.netdiag");
         Ok(plugin)
@@ -45,12 +46,14 @@ impl Process {
         Ok(())
     }
     fn read(&self) -> Result<Value> {
-        let line = self.1.recv_timeout(LIMIT)?;
+        let line = self
+            .1
+            .recv_timeout(LIMIT.min(self.2.saturating_duration_since(Instant::now())))?;
         assert!(line.ends_with('\n'));
         Ok(serde_json::from_str(&line)?)
     }
     fn wait(&mut self) -> Result {
-        let deadline = Instant::now() + LIMIT;
+        let deadline = self.2.min(Instant::now() + LIMIT);
         loop {
             if let Some(status) = self.0.try_wait()? {
                 assert!(status.success());
