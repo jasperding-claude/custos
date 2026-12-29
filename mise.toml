@@ -1,3 +1,7 @@
 # 开发工具版本由 mise 管理。Rust 版本以 rust-toolchain.toml 为准，不在此重复。
 [settings]
 idiomatic_version_file_enable_tools = ["rust"]
+
+[tools]
+node = "26.15.1"
+pnpm = "12.31.0"
