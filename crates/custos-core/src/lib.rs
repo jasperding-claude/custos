@@ -1,5 +1,6 @@
-//! 插件发现与进程管理。
+//! 插件发现、进程管理与持久化任务引擎。
 mod load;
+pub mod tasks;
 mod worker;
 
 use custos_protocol::{InvokeParams, InvokeResult, LogParams, Manifest, ProgressParams, RpcError};
@@ -156,6 +157,18 @@ impl PluginHost {
         params: InvokeParams,
         events: mpsc::Sender<Event>,
     ) -> Result<InvokeResult, Error> {
+        let (result, mut guard) = self.enqueue(plugin, params, events).await?;
+        let outcome = result.await;
+        guard.0 = None;
+        outcome.unwrap_or(Err(Error::Closed))
+    }
+
+    async fn prepare(
+        &self,
+        plugin: &str,
+        params: &InvokeParams,
+        id: u64,
+    ) -> Result<(&Client, custos_protocol::Message), Error> {
         if *self.stop.borrow() {
             return Err(Error::Closed);
         }
@@ -171,7 +184,6 @@ impl PluginHost {
                 rule: e.kind().keyword().to_owned(),
             });
         }
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
         // 使用协议编码器检查包含请求编号和转义字符在内的完整行。
         let message = custos_protocol::Message::Request {
             id: custos_protocol::Id::Number(id.into()),
@@ -184,6 +196,17 @@ impl PluginHost {
                 path: String::new(),
                 rule: "maximum encoded message size: 4 MiB".into(),
             })?;
+        Ok((client, message))
+    }
+
+    async fn enqueue(
+        &self,
+        plugin: &str,
+        params: InvokeParams,
+        events: mpsc::Sender<Event>,
+    ) -> Result<(oneshot::Receiver<Result<InvokeResult, Error>>, Abandon<'_>), Error> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (client, message) = self.prepare(plugin, &params, id).await?;
         let (reply, result) = oneshot::channel();
         client
             .commands
@@ -195,10 +218,7 @@ impl PluginHost {
                 reply,
             }))
             .map_err(|_| Error::Closed)?;
-        let mut guard = Abandon(Some((&client.commands, id)));
-        let outcome = result.await;
-        guard.0 = None;
-        outcome.unwrap_or(Err(Error::Closed))
+        Ok((result, Abandon(Some((&client.commands, id)))))
     }
 
     pub async fn cancel(&self, plugin: &str, task_id: &str) -> Result<(), Error> {
@@ -210,8 +230,12 @@ impl PluginHost {
             .map_err(|_| Error::Closed)
     }
 
-    pub async fn shutdown(&self) {
+    fn begin_shutdown(&self) {
         self.stop.send_replace(true);
+    }
+
+    pub async fn shutdown(&self) {
+        self.begin_shutdown();
         for client in self.clients.values() {
             client.commands.closed().await
         }

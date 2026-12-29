@@ -197,7 +197,7 @@ impl Session {
                             eof = true;
                             continue;
                         }
-                        Ok(None) | Err(custos_protocol::Error::Io(_)) => return ended,
+                        Ok(None) | Err(custos_protocol::Error::Io(_) | custos_protocol::Error::Truncated) => return ended,
                         Err(_) => return Error::Protocol,
                     };
                     if let Err(error) = self.receive(plugin, message, &tx, closing.is_some()) {

@@ -1,0 +1,547 @@
+use super::*;
+use crate::{Call, Client, Command, Plugin};
+use custos_protocol::{LogLevel, LogParams, Manifest, RpcError};
+use serde_json::json;
+use tokio::time::timeout;
+
+type Test<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+type Inbox = mpsc::UnboundedReceiver<Command>;
+
+fn fake() -> Test<(Arc<PluginHost>, Inbox)> {
+    let (commands, inbox) = mpsc::unbounded_channel();
+    let mut manifest = Manifest::parse(include_str!("../../../../plugins/echo/plugin.toml"))?;
+    manifest.id = "test".into();
+    let schema = jsonschema::validator_for(&json!({"type":"string"}))?;
+    let plugin = Plugin {
+        manifest,
+        entry: Default::default(),
+        schemas: [("run".into(), schema)].into(),
+    };
+    let client = Client {
+        plugin: Arc::new(plugin),
+        commands,
+        stderr: Default::default(),
+    };
+    Ok((
+        Arc::new(PluginHost {
+            clients: [("test".into(), client)].into(),
+            errors: Default::default(),
+            stop: watch::channel(false).0,
+            next: 1.into(),
+        }),
+        inbox,
+    ))
+}
+
+async fn create(e: &TaskEngine) -> Test<i64> {
+    let t = e.create("test", "run", json!("private-input")).await?;
+    assert_eq!(t.summary.state, "queued");
+    assert!(!format!("{t:?}").contains("private-input"));
+    Ok(t.summary.id)
+}
+
+async fn call(rx: &mut Inbox, id: i64) -> Test<Call> {
+    let Some(Command::Invoke(c)) = rx.recv().await else {
+        return Err("expected invoke".into());
+    };
+    assert_eq!(c.task_id, id.to_string());
+    Ok(c)
+}
+
+fn success() -> Outcome {
+    Ok(InvokeResult { output: json!(42) })
+}
+fn cancelled() -> Outcome {
+    Err(Error::Action(RpcError {
+        code: code::CANCELLED,
+        message: "已中止".into(),
+        data: None,
+    }))
+}
+
+async fn finished(e: &TaskEngine, id: i64) -> Test<Task> {
+    let mut sub = e.subscribe(0);
+    loop {
+        let ev = sub.next().await?;
+        if ev.task_id == id
+            && ev.kind == "state"
+            && !matches!(ev.payload["state"].as_str(), Some("running" | "queued"))
+        {
+            let task = e.get(id).await?;
+            assert_eq!(ev.payload["state"], task.summary.state);
+            assert!(task.summary.ended_at.is_some());
+            return Ok(task);
+        }
+    }
+}
+
+#[tokio::test]
+async fn queue_and_races() -> Test {
+    timeout(Duration::from_secs(5), async {
+        let dir = tempfile::tempdir()?;
+        let (host, mut rx) = fake()?;
+        let e = TaskEngine::open(&dir.path().join("db"), host, Some(1)).await?;
+        for (p, a, v) in [
+            ("bad", "run", json!("x")),
+            ("test", "bad", json!("x")),
+            ("test", "run", json!(1)),
+        ] {
+            assert!(e.create(p, a, v).await.is_err());
+        }
+        assert_eq!(e.max_event_id().await?, 0);
+        assert_eq!(e.cancel(123).await, Err(TaskError::NotFound));
+        let first = create(&e).await?;
+        let second = create(&e).await?;
+        let third = create(&e).await?;
+        let last = create(&e).await?;
+        assert_eq!(
+            e.list(None, 2)
+                .await?
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            [last, third]
+        );
+        assert_eq!(e.list(Some(third), 2).await?[0].id, second);
+        e.cancel(second).await?;
+        assert_eq!(finished(&e, second).await?.summary.started_at, None);
+        assert_eq!(e.events(second, 0, 10).await?.len(), 2);
+        let c = call(&mut rx, first).await?;
+        assert!(rx.try_recv().is_err());
+        c.reply.send(success()).map_err(|_| "reply")?;
+        drop(c.events);
+        call(&mut rx, third)
+            .await?
+            .reply
+            .send(cancelled())
+            .map_err(|_| "reply")?;
+        assert_eq!(
+            finished(&e, third).await?.error_code.as_deref(),
+            Some("-32001")
+        );
+        call(&mut rx, last)
+            .await?
+            .reply
+            .send(success())
+            .map_err(|_| "reply")?;
+        assert_eq!(finished(&e, last).await?.result, Some(json!(42)));
+        for (outcome, state) in [
+            (success(), "succeeded"),
+            (cancelled(), "cancelled"),
+            (Err(Error::CancelTimeout), "failed"),
+        ] {
+            let id = create(&e).await?;
+            e.cancel(id).await?;
+            let c = call(&mut rx, id).await?;
+            assert!(matches!(rx.recv().await,Some(Command::Cancel(t)) if t==id.to_string()));
+            c.reply.send(outcome).map_err(|_| "reply")?;
+            drop(c.events);
+            let task = finished(&e, id).await?;
+            assert_eq!(task.summary.state, state);
+            if state == "failed" {
+                assert_eq!(task.error_code.as_deref(), Some("cancel_timeout"));
+            }
+            assert_eq!(e.cancel(id).await, Err(TaskError::Finished));
+            assert_eq!(e.events(id, 0, 10).await?.len(), 3);
+        }
+        let id = create(&e).await?;
+        let c = call(&mut rx, id).await?;
+        let (cancel, ()) = tokio::join!(e.cancel(id), async {
+            drop(c.events);
+            let _ = c.reply.send(success());
+        });
+        assert!(matches!(cancel, Ok(()) | Err(TaskError::Finished)));
+        assert_eq!(finished(&e, id).await?.summary.state, "succeeded");
+        assert_eq!(e.events(id, 0, 5).await?.len(), 3);
+        drop(rx);
+        e.shutdown().await?;
+        Ok(())
+    })
+    .await?
+}
+
+fn log(id: i64, n: i64) -> Event {
+    Event::Log(LogParams {
+        task_id: id.to_string(),
+        level: LogLevel::Info,
+        message: n.to_string(),
+    })
+}
+
+#[tokio::test]
+async fn reconnect_and_slow_reader() -> Test {
+    timeout(Duration::from_secs(6), async {
+        let dir = tempfile::tempdir()?;
+        let (host, mut rx) = fake()?;
+        let e = TaskEngine::open(&dir.path().join("db"), host, None).await?;
+        let mut slow = e.subscribe(0);
+        let id = create(&e).await?;
+        let c = call(&mut rx, id).await?;
+        assert_eq!(slow.next().await?.id, 1);
+        const N: i64 = 1024;
+        let produce = async {
+            for i in 0..N {
+                c.events.send(log(id, i)).await.map_err(|_| "event")?;
+            }
+            c.reply.send(success()).map_err(|_| "reply")?;
+            drop(c.events);
+            Test::Ok(())
+        };
+        let consume = async {
+            let mut cursor = 0;
+            while cursor < N + 3 {
+                let mut sub = e.subscribe(cursor);
+                for _ in 0..(cursor * 13 % 37 + 1).min(N + 3 - cursor) {
+                    let ev = sub.next().await?;
+                    cursor += 1;
+                    assert_eq!(ev.id, cursor);
+                    if (3..N + 3).contains(&cursor) {
+                        assert_eq!(ev.payload["message"], (cursor - 3).to_string());
+                    }
+                    if cursor == N + 3 {
+                        assert_eq!(ev.payload["state"], "succeeded");
+                    }
+                }
+            }
+            Test::Ok(())
+        };
+        let (a, b) = tokio::join!(produce, consume);
+        a?;
+        b?;
+        assert_eq!(e.max_event_id().await?, N + 3);
+        assert_eq!(e.get(id).await?.summary.state, "succeeded");
+        assert_eq!(slow.next().await?.id, 2);
+        assert_eq!(e.events(id, 50, 2).await?[1].id, 52);
+        drop(rx);
+        e.shutdown().await?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn recovery_and_shutdown() -> Test {
+    timeout(Duration::from_secs(5), async {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let (mut store, pool) = Store::open(&path).await?;
+        for p in ["test", "missing", "test", "test", "test", "test", "test"] {
+            store
+                .insert(
+                    p.into(),
+                    "0.1.0".into(),
+                    InvokeParams {
+                        task_id: String::new(),
+                        action: "run".into(),
+                        input: json!("x"),
+                        connection: Value::Null,
+                    },
+                )
+                .await?;
+        }
+        store.dequeue().await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in ["db", "db-wal", "db-shm"] {
+                assert_eq!(
+                    dir.path().join(name).metadata()?.permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+        pool.close().await;
+        store.db.close().await?;
+        let (host, mut rx) = fake()?;
+        let mut stop = host.stop.subscribe();
+        let e = TaskEngine::open(&path, host, None).await?;
+        assert_eq!(e.get(1).await?.summary.state, "interrupted");
+        assert_eq!(e.events(1, 0, 5).await?[2].payload["state"], "interrupted");
+        assert_eq!(finished(&e, 2).await?.summary.state, "failed");
+        let mut calls = Vec::new();
+        for id in 3..=6 {
+            calls.push(call(&mut rx, id).await?);
+        }
+        assert_eq!(e.get(7).await?.summary.state, "queued");
+        e.cancel(6).await?;
+        let cleanup = async move {
+            stop.changed().await?;
+            for (c, outcome) in
+                calls
+                    .into_iter()
+                    .zip([success(), cancelled(), Err(Error::Closed), cancelled()])
+            {
+                c.reply.send(outcome).map_err(|_| "reply")?;
+            }
+            drop(rx);
+            Test::Ok(())
+        };
+        let (a, b) = tokio::join!(e.shutdown(), cleanup);
+        a?;
+        b?;
+        let (host, mut rx) = fake()?;
+        let e = TaskEngine::open(&path, host, Some(1)).await?;
+        let c = call(&mut rx, 7).await?;
+        for (id, state) in (3..=6).zip(["succeeded", "interrupted", "interrupted", "cancelled"]) {
+            assert_eq!(e.get(id).await?.summary.state, state);
+            assert_eq!(e.events(id, 0, 10).await?.len(), 3);
+        }
+        drop(c);
+        drop(rx);
+        e.shutdown().await?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn write_failure_releases_producer() -> Test {
+    timeout(Duration::from_secs(5),async{
+        let dir=tempfile::tempdir()?;
+        let path=dir.path().join("db");
+        let (mut store,pool)=Store::open(&path).await?;
+        sqlx::query("CREATE TRIGGER fail BEFORE INSERT ON events WHEN NEW.kind='log' BEGIN SELECT RAISE(ABORT,'full'); END").execute(&mut store.db).await?;
+        pool.close().await;
+        store.db.close().await?;
+        let (host,mut rx)=fake()?;
+        let e=TaskEngine::open_with_retry(&path,host,Some(1),Duration::from_millis(300)).await?;
+        let id=create(&e).await?;
+        let c=call(&mut rx,id).await?;
+        while c.events.send(log(id,1)).await.is_ok(){}
+        drop(rx);
+        assert_eq!(e.get(id).await?.summary.state,"running");
+        assert_eq!(e.max_event_id().await?,2);
+        assert!(create(&e).await.is_err());
+        assert!(matches!(e.subscribe(2).next().await,Err(TaskError::Storage)));
+        assert_eq!(e.wait_stopped().await,Err(TaskError::Storage));
+        assert_eq!(e.shutdown().await,Err(TaskError::Storage));
+        Ok(())
+    }).await?
+}
+
+#[tokio::test]
+async fn cancel_at_dequeue() -> Test {
+    timeout(Duration::from_secs(5), async {
+        let dir = tempfile::tempdir()?;
+        let (host, mut rx) = fake()?;
+        let e = TaskEngine::open(&dir.path().join("db"), host, Some(1)).await?;
+        for _ in 0..12 {
+            let a = create(&e).await?;
+            let b = create(&e).await?;
+            let c = call(&mut rx, a).await?;
+            let ((), result) = tokio::join!(
+                async {
+                    drop(c.events);
+                    let _ = c.reply.send(success());
+                },
+                e.cancel(b)
+            );
+            result?;
+            if e.get(b).await?.summary.started_at.is_some() {
+                let c = call(&mut rx, b).await?;
+                assert!(matches!(rx.recv().await,Some(Command::Cancel(id)) if id==b.to_string()));
+                let _ = c.reply.send(cancelled());
+            } else {
+                assert_eq!(e.events(b, 0, 10).await?.len(), 2);
+                assert!(rx.try_recv().is_err());
+            }
+            assert_eq!(finished(&e, b).await?.summary.state, "cancelled");
+        }
+        drop(rx);
+        e.shutdown().await?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn failed_state_event_rolls_back_task() -> Test {
+    timeout(Duration::from_secs(5), async {
+        let dir = tempfile::tempdir()?;
+        let (mut store, pool) = Store::open(&dir.path().join("db")).await?;
+        sqlx::query(
+            "CREATE TRIGGER fail BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'full'); END",
+        )
+        .execute(&mut store.db)
+        .await?;
+        let params = InvokeParams {
+            task_id: String::new(),
+            action: "run".into(),
+            input: json!("x"),
+            connection: Value::Null,
+        };
+        assert!(matches!(
+            store.insert("test".into(), "1".into(), params).await,
+            Err(TaskError::Storage)
+        ));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM tasks")
+                .fetch_one(&mut store.db)
+                .await?,
+            0
+        );
+        pool.close().await;
+        store.db.close().await?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn plugin_failures_are_isolated() -> Test {
+    timeout(Duration::from_secs(5), async {
+        let dir = tempfile::tempdir()?;
+        let (mut host, mut rx) = fake()?;
+        let (mut other, mut healthy) = fake()?;
+        let client = Arc::get_mut(&mut other)
+            .ok_or("shared")?
+            .clients
+            .remove("test")
+            .ok_or("client")?;
+        Arc::get_mut(&mut host)
+            .ok_or("shared")?
+            .clients
+            .insert("healthy".into(), client);
+        let e = TaskEngine::open(&dir.path().join("db"), host, Some(2)).await?;
+        let good = e.create("healthy", "run", json!("x")).await?.summary.id;
+        let running = call(&mut healthy, good).await?;
+        for (error, code) in [(Error::Exited, "exited"), (Error::Backoff, "backoff")] {
+            let id = create(&e).await?;
+            let _ = call(&mut rx, id).await?.reply.send(Err(error));
+            let task = finished(&e, id).await?;
+            assert_eq!(task.summary.state, "failed");
+            assert_eq!(task.error_code.as_deref(), Some(code));
+        }
+        let _ = running.reply.send(success());
+        drop(running.events);
+        assert_eq!(finished(&e, good).await?.summary.state, "succeeded");
+        drop((rx, healthy));
+        e.shutdown().await?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn transient_failure_preserves_events_and_result() -> Test {
+    timeout(Duration::from_secs(5), async {
+        let dir=tempfile::tempdir()?;
+        let path=dir.path().join("db");
+        let (mut control,pool)=Store::open(&path).await?;
+        let (host,mut rx)=fake()?;
+        let e=TaskEngine::open(&path,host,None).await?;
+        let id=create(&e).await?;
+        let c=call(&mut rx,id).await?;
+        sqlx::query("CREATE TRIGGER fail BEFORE INSERT ON events WHEN NEW.kind='log' AND json_extract(NEW.payload,'$.message')='10' BEGIN SELECT RAISE(ABORT,'full'); END").execute(&mut control.db).await?;
+        for i in 0..64 { c.events.send(log(id,i)).await.map_err(|_|"event")?; }
+        let _=c.reply.send(success());
+        drop(c.events);
+        let mut signal=e.signal.clone();
+        signal.wait_for(|s| *s==Status::Retrying).await?;
+        assert_eq!(e.max_event_id().await?,2);
+        sqlx::query("DROP TRIGGER fail").execute(&mut control.db).await?;
+        assert_eq!(finished(&e,id).await?.result,Some(json!(42)));
+        let events=e.events(id,0,100).await?;
+        assert_eq!(events.len(),67);
+        for (i,event) in events[2..66].iter().enumerate(){
+            assert_eq!(event.payload["message"],i.to_string());
+            assert_eq!(event.id,i as i64+3);
+        }
+        assert_eq!(events[66].payload["state"],"succeeded");
+        drop(rx);
+        e.shutdown().await?;
+        pool.close().await;
+        control.db.close().await?;
+        Ok(())
+    }).await?
+}
+
+#[tokio::test]
+async fn caller_write_errors_are_local() -> Test {
+    timeout(Duration::from_secs(5),async{
+        let dir=tempfile::tempdir()?;
+        let path=dir.path().join("db");
+        let (mut control,pool)=Store::open(&path).await?;
+        let (host,mut rx)=fake()?;
+        let e=TaskEngine::open(&path,host,Some(1)).await?;
+        let a=create(&e).await?;
+        let c=call(&mut rx,a).await?;
+        let b=create(&e).await?;
+        sqlx::query("CREATE TRIGGER fail BEFORE INSERT ON events WHEN NEW.task_id!=1 BEGIN SELECT RAISE(ABORT,'full'); END").execute(&mut control.db).await?;
+        assert_eq!(e.create("test","run",json!("x")).await.err(),Some(TaskError::Storage));
+        assert_eq!(e.cancel(b).await,Err(TaskError::Storage));
+        assert_eq!(e.get(b).await?.summary.state,"queued");
+        assert_eq!(e.list(None,10).await?.len(),2);
+        sqlx::query("DROP TRIGGER fail").execute(&mut control.db).await?;
+        e.cancel(b).await?;
+        let _=c.reply.send(success());
+        drop(c.events);
+        assert_eq!(finished(&e,a).await?.summary.state,"succeeded");
+        drop(rx);
+        e.shutdown().await?;
+        e.wait_stopped().await?;
+        pool.close().await;
+        control.db.close().await?;
+        Ok(())
+    }).await?
+}
+
+#[tokio::test]
+async fn validation_details_exclude_values() -> Test {
+    timeout(Duration::from_secs(5),async{
+        let dir=tempfile::tempdir()?;
+        let (mut host,rx)=fake()?;
+        let client=Arc::get_mut(&mut host).ok_or("shared")?.clients.get_mut("test").ok_or("client")?;
+        Arc::get_mut(&mut client.plugin).ok_or("plugin")?.schemas.insert("nested".into(),jsonschema::validator_for(&json!({"properties":{"count":{"type":"integer"}}}))?);
+        let e=TaskEngine::open(&dir.path().join("db"),host,None).await?;
+        let err=e.create("test","nested",json!({"count":"private-value"})).await.err().ok_or("accepted")?;
+        assert_eq!(err,TaskError::InvalidInput{path:"/count".into(),rule:"type".into()});
+        assert!(!format!("{err:?} {err}").contains("private-value"));
+        assert!(matches!(e.create("test","run",json!("\n".repeat(2*1024*1024))).await,Err(TaskError::InvalidInput{path,rule}) if path.is_empty() && rule.contains("4 MiB")));
+        assert_eq!(e.max_event_id().await?,0);
+        drop(rx);
+        e.shutdown().await?;
+        Ok(())
+    }).await?
+}
+
+#[tokio::test]
+async fn retry_state_transitions_and_interrupt_wait() -> Test {
+    timeout(Duration::from_secs(5), async {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let (mut control, pool) = Store::open(&path).await?;
+        let (host, mut rx) = fake()?;
+        let e = TaskEngine::open(&path, host, Some(1)).await?;
+        let mut signal = e.signal.clone();
+        let fail =
+            "CREATE TRIGGER fail BEFORE UPDATE ON tasks BEGIN SELECT RAISE(ABORT,'full'); END";
+        sqlx::query(fail).execute(&mut control.db).await?;
+        let id = create(&e).await?;
+        signal.wait_for(|s| *s == Status::Retrying).await?;
+        assert_eq!(e.get(id).await?.summary.state, "queued");
+        sqlx::query("DROP TRIGGER fail")
+            .execute(&mut control.db)
+            .await?;
+        let c = call(&mut rx, id).await?;
+        sqlx::query(fail).execute(&mut control.db).await?;
+        let _ = c.reply.send(success());
+        drop(c.events);
+        signal.wait_for(|s| *s == Status::Retrying).await?;
+        assert_eq!(e.get(id).await?.summary.state, "running");
+        sqlx::query("DROP TRIGGER fail")
+            .execute(&mut control.db)
+            .await?;
+        assert_eq!(finished(&e, id).await?.result, Some(json!(42)));
+        assert_eq!(e.events(id, 0, 10).await?.len(), 3);
+        sqlx::query(fail).execute(&mut control.db).await?;
+        create(&e).await?;
+        signal.wait_for(|s| *s == Status::Retrying).await?;
+        drop(rx);
+        assert_eq!(e.shutdown().await, Err(TaskError::Storage));
+        pool.close().await;
+        control.db.close().await?;
+        Ok(())
+    })
+    .await?
+}

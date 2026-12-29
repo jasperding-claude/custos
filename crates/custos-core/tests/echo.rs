@@ -226,3 +226,45 @@ async fn discovery() -> Result {
     })
     .await?
 }
+
+#[tokio::test]
+async fn engine_count_and_cancel() -> Result {
+    timeout(Duration::from_secs(90), async {
+        let root = tokio::task::spawn_blocking(|| -> Result<_> {
+            let root = tempfile::tempdir()?;
+            install(root.path(), &build_echo()?, ID, "0.1.0")?;
+            Ok(root)
+        })
+        .await??;
+        let host = Arc::new(load(root.path()).await?);
+        timeout(Duration::from_secs(5), async {
+            let engine =
+                custos_core::tasks::TaskEngine::open(&root.path().join("tasks.db"), host, None)
+                    .await?;
+            let mut events = engine.subscribe(engine.max_event_id().await?);
+            for (interval, state) in [(0, "succeeded"), (60000, "cancelled")] {
+                let task = engine
+                    .create(ID, "count", json!({"count":1,"interval_ms":interval}))
+                    .await?;
+                let id = task.summary.id;
+                for expected in ["queued", "running"] {
+                    let ev = events.next().await?;
+                    assert_eq!(ev.task_id, id);
+                    assert_eq!(ev.payload["state"], expected);
+                }
+                assert_eq!(events.next().await?.payload["percent"], 0);
+                if interval == 0 {
+                    assert_eq!(events.next().await?.payload["percent"], 100);
+                } else {
+                    engine.cancel(id).await?;
+                }
+                assert_eq!(events.next().await?.payload["state"], state);
+                assert_eq!(engine.get(id).await?.summary.state, state);
+            }
+            engine.shutdown().await?;
+            Result::Ok(())
+        })
+        .await?
+    })
+    .await?
+}
