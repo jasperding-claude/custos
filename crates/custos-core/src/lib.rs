@@ -1,5 +1,6 @@
 //! 插件发现、进程管理与持久化任务引擎。
 mod load;
+mod redact;
 pub mod tasks;
 mod worker;
 
@@ -71,9 +72,11 @@ type Stderr = Arc<Mutex<VecDeque<u8>>>;
 type Reply = oneshot::Sender<Result<InvokeResult, Error>>;
 
 struct Call {
+    redactor: redact::Redactor,
     id: u64,
     task_id: String,
-    message: custos_protocol::Message,
+    message: custos_protocol::Secret<Vec<u8>>,
+    connected: bool,
     events: mpsc::Sender<Event>,
     reply: Reply,
 }
@@ -137,6 +140,10 @@ impl PluginHost {
         self.clients.values().map(|c| &c.plugin.manifest)
     }
 
+    pub fn connection_schema(&self, plugin: &str) -> Option<&serde_json::Value> {
+        Some(&self.clients.get(plugin)?.plugin.connection.as_ref()?.raw)
+    }
+
     pub fn input_schema(&self, plugin: &str, action: &str) -> Option<&serde_json::Value> {
         self.clients.get(plugin)?.plugin.inputs.get(action)
     }
@@ -170,9 +177,9 @@ impl PluginHost {
     async fn prepare(
         &self,
         plugin: &str,
-        params: &InvokeParams,
+        params: &mut InvokeParams,
         id: u64,
-    ) -> Result<(&Client, custos_protocol::Message), Error> {
+    ) -> Result<(&Client, custos_protocol::Secret<Vec<u8>>), Error> {
         if *self.stop.borrow() {
             return Err(Error::Closed);
         }
@@ -189,18 +196,28 @@ impl PluginHost {
             });
         }
         // 使用协议编码器检查包含请求编号和转义字符在内的完整行。
-        let message = custos_protocol::Message::Request {
+        let mut obj = serde_json::json!({
+            "task_id":params.task_id, "action":params.action, "input":params.input
+        });
+        obj["connection"] = params.connection.take();
+        let mut message = custos_protocol::Message::Request {
             id: custos_protocol::Id::Number(id.into()),
             method: custos_protocol::method::ACTION_INVOKE.into(),
-            params: Some(serde_json::json!(params)),
+            params: Some(obj),
         };
-        custos_protocol::write_message(&mut tokio::io::sink(), &message)
-            .await
-            .map_err(|_| Error::InvalidInput {
-                path: String::new(),
-                rule: "maximum encoded message size: 4 MiB".into(),
-            })?;
-        Ok((client, message))
+        let mut bytes = custos_protocol::Secret::new(Vec::new());
+        let encoded = custos_protocol::write_message(bytes.expose_mut(), &message).await;
+        if let custos_protocol::Message::Request {
+            params: Some(obj), ..
+        } = &mut message
+        {
+            redact::clear(&mut obj["connection"]);
+        }
+        encoded.map_err(|_| Error::InvalidInput {
+            path: String::new(),
+            rule: "maximum encoded message size: 4 MiB".into(),
+        })?;
+        Ok((client, bytes))
     }
 
     async fn enqueue(
@@ -209,12 +226,23 @@ impl PluginHost {
         params: InvokeParams,
         events: mpsc::Sender<Event>,
     ) -> Result<(oneshot::Receiver<Result<InvokeResult, Error>>, Abandon<'_>), Error> {
+        let mut params = params;
+        if tasks::needs_connection(self, plugin, &params.action) == params.connection.is_null() {
+            return Err(Error::InvalidInput {
+                path: "/connection".into(),
+                rule: "connection".into(),
+            });
+        }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let (client, message) = self.prepare(plugin, &params, id).await?;
+        let connected = !params.connection.is_null();
+        let redactor = redact::Redactor::new(&params.connection);
+        let (client, message) = self.prepare(plugin, &mut params, id).await?;
         let (reply, result) = oneshot::channel();
         client
             .commands
             .send(Command::Invoke(Call {
+                redactor,
+                connected,
                 id,
                 task_id: params.task_id,
                 message,

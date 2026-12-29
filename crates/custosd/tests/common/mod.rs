@@ -10,8 +10,11 @@ pub fn install(root: &Path, exe: &Path) -> std::io::Result<std::path::PathBuf> {
     }
     fs::write(
         dir.join("plugin.toml"),
-        fs::read_to_string(source.join("plugin.toml"))?
-            .replace("risk = \"safe\"", "risk = \"caution\""),
+        fs::read_to_string(source.join("plugin.toml"))?.replacen(
+            "risk = \"safe\"",
+            "risk = \"caution\"",
+            1,
+        ),
     )?;
     let path = dir.join(format!("bin/custos-echo{}", std::env::consts::EXE_SUFFIX));
     fs::copy(exe, &path)?;

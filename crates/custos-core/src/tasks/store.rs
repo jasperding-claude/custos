@@ -32,7 +32,11 @@ impl Store {
         let applied: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *tx)
             .await?;
-        let migrations = [include_str!("001.sql"), include_str!("002.sql")];
+        let migrations = [
+            include_str!("001.sql"),
+            include_str!("002.sql"),
+            include_str!("003.sql"),
+        ];
         // 数据库由更新的版本创建时拒绝打开，避免破坏数据。
         let pending = usize::try_from(applied)
             .ok()
@@ -57,6 +61,14 @@ impl Store {
 
     pub async fn recover(&mut self) -> Result<()> {
         let mut tx = self.db.begin().await?;
+        let lost = sqlx::query_scalar(
+            "UPDATE tasks SET state='interrupted',ended_at=CAST(unixepoch('subsec')*1000 AS INTEGER),
+             error_code='unsaved_connection_lost',error_message='服务重启，未保存的连接已丢失'
+             WHERE transient=1 AND state IN ('queued','running') RETURNING id",
+        ).fetch_all(&mut *tx).await?;
+        for id in lost {
+            state_event(&mut tx, id, "interrupted").await?;
+        }
         let ids = sqlx::query_scalar(
             "UPDATE tasks SET state='interrupted', ended_at=CAST(unixepoch('subsec')*1000 AS INTEGER)
              WHERE state='running' RETURNING id",
@@ -73,16 +85,24 @@ impl Store {
         plugin: String,
         version: String,
         params: InvokeParams,
+        connection_id: Option<i64>,
+        transient: Option<&Credentials>,
     ) -> Result<Task> {
         let mut tx = self.db.begin().await?;
+        let name = connections::reference(&mut tx, &plugin, connection_id)
+            .await?
+            .or_else(|| transient.map(|c| c.name.clone()));
         let row = sqlx::query(
-            "INSERT INTO tasks(plugin,plugin_version,action,input,state,created_at)
-             VALUES(?,?,?,?,'queued',CAST(unixepoch('subsec')*1000 AS INTEGER)) RETURNING *",
+            "INSERT INTO tasks(plugin,plugin_version,action,input,connection_id,connection_name,transient,state,created_at)
+             VALUES(?,?,?,?,?,?,?,'queued',CAST(unixepoch('subsec')*1000 AS INTEGER)) RETURNING *",
         )
         .bind(plugin)
         .bind(version)
         .bind(params.action)
         .bind(params.input.to_string())
+        .bind(connection_id)
+        .bind(name)
+        .bind(transient.is_some())
         .fetch_one(&mut *tx)
         .await?;
         let task = detail(row)?;
@@ -92,12 +112,15 @@ impl Store {
         Ok(task)
     }
 
-    pub async fn dequeue(&mut self) -> Result<Option<Task>> {
+    pub async fn dequeue(&mut self, skip_encrypted: bool) -> Result<Option<Task>> {
         let mut tx = self.db.begin().await?;
         let row = sqlx::query(
             "UPDATE tasks SET state='running',started_at=CAST(unixepoch('subsec')*1000 AS INTEGER)
-            WHERE id=(SELECT id FROM tasks WHERE state='queued' ORDER BY id LIMIT 1) AND state='queued' RETURNING *",
+            WHERE id=(SELECT id FROM tasks WHERE state='queued'
+              AND (NOT ? OR NOT EXISTS (SELECT 1 FROM connection_secrets WHERE connection_id=tasks.connection_id))
+              ORDER BY id LIMIT 1) AND state='queued' RETURNING *",
         )
+            .bind(skip_encrypted)
             .fetch_optional(&mut *tx).await?;
         let task = row.map(detail).transpose()?;
         if let Some(t) = &task {
@@ -182,6 +205,8 @@ async fn append(db: &mut SqliteConnection, id: i64, kind: &str, data: String) ->
 
 fn summary(r: &SqliteRow) -> Result<TaskSummary> {
     Ok(TaskSummary {
+        connection_id: r.try_get("connection_id")?,
+        connection_name: r.try_get("connection_name")?,
         id: r.try_get("id")?,
         plugin: r.try_get("plugin")?,
         plugin_version: r.try_get("plugin_version")?,
@@ -220,7 +245,7 @@ impl TaskEngine {
     /// 按创建顺序倒序，下一页传上一页末项的 id。
     pub async fn list(&self, before: Option<i64>, limit: u32) -> Result<Vec<TaskSummary>> {
         sqlx::query(
-            "SELECT id,plugin,plugin_version,action,state,created_at,started_at,ended_at
+            "SELECT id,connection_id,connection_name,plugin,plugin_version,action,state,created_at,started_at,ended_at
              FROM tasks WHERE id < ? ORDER BY id DESC LIMIT ?",
         )
         .bind(before.unwrap_or(i64::MAX))

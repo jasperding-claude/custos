@@ -12,7 +12,7 @@ use axum::{
 };
 use custos_core::{
     PluginHost,
-    tasks::{TaskEngine, TaskError},
+    tasks::{ConnectionInput, SecretPatch, TaskEngine, TaskError},
 };
 use custos_protocol::{ResultView, Risk};
 use serde::{Deserialize, Serialize};
@@ -79,6 +79,15 @@ pub fn router(
             get(|| async { Json(json!({"version":env!("CARGO_PKG_VERSION")})) }),
         )
         .route("/api/plugins", get(plugins))
+        .route("/api/connections", get(connections).post(create_connection))
+        .route(
+            "/api/connections/{id}",
+            get(connection)
+                .put(update_connection)
+                .delete(delete_connection),
+        )
+        .route("/api/connections/{id}/test", post(test_saved))
+        .route("/api/connections/test", post(test_unsaved))
         .route("/api/tasks", get(list).post(create))
         .route("/api/tasks/{id}", get(detail))
         .route("/api/tasks/{id}/cancel", post(cancel))
@@ -123,7 +132,22 @@ fn framework(status: Status) -> Response {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let code = self.0.connection_code();
         match self.0 {
+            TaskError::Referenced { tasks, presets } => failure(
+                Status::CONFLICT,
+                json!({"code":code,"message":"连接仍被引用","tasks":tasks,"presets":presets}),
+            ),
+            TaskError::ConnectionConflict | TaskError::ConnectionExists => {
+                error(Status::CONFLICT, code, &self.0.to_string())
+            }
+            TaskError::ConnectionMissing => error(Status::NOT_FOUND, code, &self.0.to_string()),
+            TaskError::ConnectionInvalid => {
+                error(Status::UNPROCESSABLE_ENTITY, code, &self.0.to_string())
+            }
+            TaskError::Key(_) | TaskError::Cipher => {
+                error(Status::SERVICE_UNAVAILABLE, code, &self.0.to_string())
+            }
             TaskError::Unknown => error(Status::NOT_FOUND, "unknown_action", "插件或动作不存在"),
             TaskError::NotFound => error(Status::NOT_FOUND, "task_not_found", "任务不存在"),
             TaskError::Finished => error(Status::CONFLICT, "task_finished", "任务已结束"),
@@ -231,11 +255,12 @@ async fn plugins(State(app): State<Shared>) -> Json<Value> {
                     json!({
                         "id": a.id, "title": a.title, "risk": risk,
                         "result_view": view, "mobile": a.mobile, "implements": a.implements,
+                        "connection":a.connection,"preview":a.preview,
                         "input_schema": app.host.input_schema(&p.id, &a.id)
                     })
                 })
                 .collect();
-            json!({"id":p.id,"name":p.name,"version":p.version.to_string(),"actions":actions})
+            json!({"connection":p.connection.as_ref().map(|c|json!({"schema":app.host.connection_schema(&p.id),"test":c.test})),"id":p.id,"name":p.name,"version":p.version.to_string(),"actions":actions})
         })
         .collect();
     Json(json!({"plugins":plugins,"errors":app.errors}))
@@ -246,14 +271,21 @@ struct Create {
     plugin: String,
     action: String,
     input: Value,
+    connection_id: Option<i64>,
 }
 
 async fn create(State(app): State<Shared>, Json(c): Json<Create>) -> Reply<Response> {
-    launch(&app, &c.plugin, &c.action, c.input).await
+    launch(&app, &c.plugin, &c.action, c.input, c.connection_id).await
 }
 
 /// 创建任务。直接执行与按已存配置执行共用同一套限制。
-async fn launch(app: &App, plugin: &str, action: &str, input: Value) -> Reply<Response> {
+async fn launch(
+    app: &App,
+    plugin: &str,
+    action: &str,
+    input: Value,
+    connection_id: Option<i64>,
+) -> Reply<Response> {
     if app
         .host
         .plugins()
@@ -267,7 +299,10 @@ async fn launch(app: &App, plugin: &str, action: &str, input: Value) -> Reply<Re
             "暂不允许执行危险动作",
         ));
     }
-    let task = app.engine.create(plugin, action, input).await?;
+    let task = app
+        .engine
+        .create_with_connection(plugin, action, input, connection_id)
+        .await?;
     Ok((Status::CREATED, Json(task)).into_response())
 }
 
@@ -275,19 +310,20 @@ async fn presets(State(app): State<Shared>) -> Reply<Response> {
     Ok(Json(json!({"items":app.engine.presets().await?})).into_response())
 }
 
-/// 忽略多余字段，因此可以直接提交 `GET /api/presets/{id}` 的内容来导入。
+/// 跨机器导入只提交名称、插件、动作和输入，连接编号仅在本机有效。
 #[derive(Deserialize)]
 struct NewPreset {
     name: String,
     plugin: String,
     action: String,
     input: Value,
+    connection_id: Option<i64>,
 }
 
 async fn create_preset(State(app): State<Shared>, Json(p): Json<NewPreset>) -> Reply<Response> {
     let preset = app
         .engine
-        .create_preset(&p.name, &p.plugin, &p.action, p.input)
+        .create_bound_preset(&p.name, &p.plugin, &p.action, p.input, p.connection_id)
         .await?;
     Ok((Status::CREATED, Json(preset)).into_response())
 }
@@ -301,6 +337,14 @@ struct PresetEdit {
     version: i64,
     name: String,
     input: Value,
+    #[serde(default, deserialize_with = "present_connection")]
+    connection_id: Option<Option<i64>>,
+}
+
+fn present_connection<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<i64>>, D::Error> {
+    Option::<i64>::deserialize(d).map(Some)
 }
 
 async fn update_preset(
@@ -310,7 +354,7 @@ async fn update_preset(
 ) -> Reply<impl IntoResponse> {
     let preset = app
         .engine
-        .update_preset(id, p.version, &p.name, p.input)
+        .patch_preset(id, p.version, &p.name, p.input, p.connection_id)
         .await?;
     Ok(Json(preset))
 }
@@ -333,7 +377,14 @@ async fn delete_preset(
 async fn run_preset(State(app): State<Shared>, Path(id): Path<i64>) -> Reply<Response> {
     let preset = app.engine.preset(id).await?;
     let summary = preset.summary;
-    launch(&app, &summary.plugin, &summary.action, preset.input).await
+    launch(
+        &app,
+        &summary.plugin,
+        &summary.action,
+        preset.input,
+        summary.connection_id,
+    )
+    .await
 }
 
 async fn detail(State(app): State<Shared>, Path(id): Path<i64>) -> Reply<impl IntoResponse> {
@@ -444,4 +495,89 @@ async fn events(State(app): State<Shared>, headers: HeaderMap) -> Reply<Response
         sse,
     )
         .into_response())
+}
+
+#[derive(Deserialize)]
+struct NewConnection {
+    id: Option<i64>,
+    name: String,
+    plugin: String,
+    config: Value,
+    #[serde(default)]
+    secrets: SecretPatch,
+}
+impl NewConnection {
+    fn split(self) -> (String, ConnectionInput) {
+        (
+            self.plugin,
+            ConnectionInput {
+                name: self.name,
+                config: self.config,
+                secrets: self.secrets,
+            },
+        )
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditConnection {
+    version: i64,
+    name: String,
+    config: Value,
+    #[serde(default)]
+    secrets: SecretPatch,
+}
+
+async fn connections(State(app): State<Shared>) -> Reply<Json<Value>> {
+    Ok(Json(json!({"items":app.engine.connections().await?})))
+}
+async fn connection(State(app): State<Shared>, Path(id): Path<i64>) -> Reply<impl IntoResponse> {
+    Ok(Json(app.engine.connection(id).await?))
+}
+async fn create_connection(
+    State(app): State<Shared>,
+    Json(c): Json<NewConnection>,
+) -> Reply<impl IntoResponse> {
+    let (plugin, input) = c.split();
+    Ok((
+        Status::CREATED,
+        Json(app.engine.create_connection(&plugin, input).await?),
+    ))
+}
+async fn update_connection(
+    State(app): State<Shared>,
+    Path(id): Path<i64>,
+    Json(c): Json<EditConnection>,
+) -> Reply<impl IntoResponse> {
+    let input = ConnectionInput {
+        name: c.name,
+        config: c.config,
+        secrets: c.secrets,
+    };
+    Ok(Json(
+        app.engine.update_connection(id, c.version, input).await?,
+    ))
+}
+async fn delete_connection(
+    State(app): State<Shared>,
+    Path(id): Path<i64>,
+    Query(v): Query<Version>,
+) -> Reply<Status> {
+    app.engine.delete_connection(id, v.version).await?;
+    Ok(Status::NO_CONTENT)
+}
+async fn test_saved(State(app): State<Shared>, Path(id): Path<i64>) -> Reply<impl IntoResponse> {
+    Ok((Status::CREATED, Json(app.engine.test_saved(id).await?)))
+}
+async fn test_unsaved(
+    State(app): State<Shared>,
+    Json(c): Json<NewConnection>,
+) -> Reply<impl IntoResponse> {
+    let id = c.id;
+    let (plugin, input) = c.split();
+    Ok((
+        Status::CREATED,
+        Json(app.engine.test_draft(&plugin, input, id).await?),
+    ))
 }

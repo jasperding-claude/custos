@@ -13,6 +13,7 @@ fn fake() -> Test<(Arc<PluginHost>, Inbox)> {
     manifest.id = "test".into();
     let schema = jsonschema::validator_for(&json!({"type":"string"}))?;
     let plugin = Plugin {
+        connection: None,
         inputs: Default::default(),
         manifest,
         entry: Default::default(),
@@ -237,10 +238,12 @@ async fn recovery_and_shutdown() -> Test {
                         input: json!("x"),
                         connection: Value::Null,
                     },
+                    None,
+                    None,
                 )
                 .await?;
         }
-        store.dequeue().await?;
+        store.dequeue(false).await?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -372,7 +375,9 @@ async fn failed_state_event_rolls_back_task() -> Test {
             connection: Value::Null,
         };
         assert!(matches!(
-            store.insert("test".into(), "1".into(), params).await,
+            store
+                .insert("test".into(), "1".into(), params, None, None)
+                .await,
             Err(TaskError::Storage)
         ));
         assert_eq!(
@@ -554,19 +559,11 @@ async fn presets() -> Test {
         let path = dir.path().join("db");
         // 旧版数据库只有第一个迁移，已有任务须保留。
         {
-            let (mut store, pool) = Store::open(&path).await?;
-            sqlx::raw_sql("DROP TABLE presets; PRAGMA user_version = 1;")
-                .execute(&mut store.db)
-                .await?;
-            let params = InvokeParams {
-                task_id: String::new(),
-                action: "gone".into(),
-                input: json!("x"),
-                connection: Value::Null,
-            };
-            store.insert("old".into(), "1".into(), params).await?;
-            pool.close().await;
-            store.db.close().await?;
+            custos_platform::prepare_database(&path)?;
+            let mut db=sqlx::SqliteConnection::connect_with(&sqlx::sqlite::SqliteConnectOptions::new().filename(&path)).await?;
+            sqlx::raw_sql(include_str!("001.sql")).execute(&mut db).await?;
+            sqlx::query("INSERT INTO tasks(plugin,plugin_version,action,input,state,created_at) VALUES('old','1','gone','{}','queued',0)").execute(&mut db).await?;
+            db.close().await?;
         }
         let (host, rx) = fake()?;
         let e = TaskEngine::open(&path, host, None).await?;
@@ -647,4 +644,358 @@ async fn presets() -> Test {
         Ok(())
     })
     .await?
+}
+
+async fn with_file(path: &Path, host: Arc<PluginHost>, limit: Option<usize>) -> Test<TaskEngine> {
+    let dir = path.parent().ok_or("missing parent")?;
+    Ok(TaskEngine::open_with_keys(path, host, limit, Arc::new(KeyStore::File(dir.into()))).await?)
+}
+
+fn connected() -> Test<(Arc<PluginHost>, Inbox)> {
+    let (mut host, inbox) = fake()?;
+    let client = Arc::get_mut(&mut host)
+        .ok_or("shared")?
+        .clients
+        .get_mut("test")
+        .ok_or("missing")?;
+    let plugin = Arc::get_mut(&mut client.plugin).ok_or("shared")?;
+    plugin.connection = Some(crate::load::ConnectionSchema::compile(
+        serde_json::from_str(include_str!(
+            "../../../../plugins/echo/schemas/connection.json"
+        ))?,
+    )?);
+    plugin.schemas.insert(
+        "test_connection".into(),
+        jsonschema::validator_for(&json!({"type":"object"}))?,
+    );
+    Ok((host, inbox))
+}
+
+fn input(name: &str) -> ConnectionInput {
+    ConnectionInput {
+        name: name.into(),
+        config: json!({"host":name}),
+        secrets: [(
+            "password".into(),
+            Some(custos_protocol::Secret::new(format!("secret-{name}"))),
+        )]
+        .into(),
+    }
+}
+
+#[tokio::test]
+async fn updates_while_queued_and_recovery() -> Test {
+    timeout(Duration::from_secs(15), exercise_connections()).await?
+}
+async fn exercise_connections() -> Test {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("db");
+    let (mut host, mut rx) = connected()?;
+    let (mut other, _) = connected()?;
+    let client = Arc::get_mut(&mut other)
+        .ok_or("shared")?
+        .clients
+        .remove("test")
+        .ok_or("missing")?;
+    Arc::get_mut(&mut host)
+        .ok_or("shared")?
+        .clients
+        .insert("other".into(), client);
+    let engine = with_file(&path, host, Some(1)).await?;
+    let c = engine.create_connection("test", input("before")).await?;
+    let blocker = call(&mut rx, create(&engine).await?).await?;
+    assert!(matches!(
+        engine
+            .create_bound_preset(
+                "mismatch",
+                "other",
+                "test_connection",
+                json!({}),
+                Some(c.id)
+            )
+            .await,
+        Err(TaskError::ConnectionInvalid)
+    ));
+    assert!(matches!(
+        engine
+            .create_with_connection("other", "test_connection", json!({}), Some(c.id))
+            .await,
+        Err(TaskError::ConnectionInvalid)
+    ));
+    assert!(matches!(
+        engine.test_draft("other", input("edit"), Some(c.id)).await,
+        Err(TaskError::ConnectionInvalid)
+    ));
+    assert!(matches!(
+        engine.create_connection("other", input(" before ")).await,
+        Err(TaskError::ConnectionExists)
+    ));
+    let queued = engine.test_saved(c.id).await?.summary;
+    assert_eq!(queued.connection_name.as_deref(), Some("before"));
+    assert!(
+        matches!(engine.delete_connection(c.id,1).await,Err(TaskError::Referenced{tasks,..}) if tasks==[queued.id])
+    );
+    let (a, b) = tokio::join!(
+        engine.update_connection(c.id, 1, input("after")),
+        engine.update_connection(c.id, 1, input("after"))
+    );
+    assert!(matches!(
+        (a, b),
+        (Ok(_), Err(TaskError::ConnectionConflict)) | (Err(TaskError::ConnectionConflict), Ok(_))
+    ));
+    blocker.reply.send(success()).map_err(|_| "reply")?;
+    drop(blocker.events);
+    let run = call(&mut rx, queued.id).await?;
+    let wire: Value = serde_json::from_slice(run.message.expose())?;
+    let p = &wire["params"];
+    assert_eq!(p["connection"]["name"], "after");
+    assert!(p["connection"]["secrets"]["password"] == "secret-after");
+    let lost = engine
+        .test_unsaved("test", input("memory"))
+        .await?
+        .summary
+        .id;
+    let shutdown = engine.shutdown();
+    let finish = async {
+        while !*engine.stop.borrow() {
+            tokio::task::yield_now().await;
+        }
+        drop(run);
+        drop(rx);
+    };
+    let (result, ()) = tokio::join!(shutdown, finish);
+    result?;
+    let (host, mut rx) = connected()?;
+    let engine = with_file(&path, host, None).await?;
+    let old = engine.get(lost).await?;
+    assert_eq!(old.summary.state, "interrupted");
+    assert_eq!(old.error_code.as_deref(), Some("unsaved_connection_lost"));
+    assert!(rx.try_recv().is_err());
+    drop(rx);
+    engine.shutdown().await?;
+    Test::Ok(())
+}
+
+#[tokio::test]
+async fn missing_or_replaced_key_does_not_disable_other_tasks() -> Test {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("db");
+    let file = dir.path().join("master.key");
+    let (host, rx) = connected()?;
+    let e = with_file(&path, host, None).await?;
+    e.create_connection("test", input("host")).await?;
+    drop(rx);
+    e.shutdown().await?;
+    std::fs::rename(&file, dir.path().join("backup"))?;
+    let (host, mut rx) = connected()?;
+    let e = with_file(&path, host, None).await?;
+    for code in ["master_key_missing", "master_key_mismatch"] {
+        let id = e.test_saved(1).await?.summary.id;
+        let task = finished(&e, id).await?;
+        assert_eq!(task.summary.state, "failed");
+        assert_eq!(task.error_code.as_deref(), Some(code));
+        let normal = create(&e).await?;
+        call(&mut rx, normal)
+            .await?
+            .reply
+            .send(success())
+            .map_err(|_| "reply")?;
+        assert_eq!(finished(&e, normal).await?.summary.state, "succeeded");
+        if !file.exists() {
+            assert_eq!(code, "master_key_missing");
+            KeyStore::File(dir.path().into())
+                .create("", &custos_platform::MasterKey::new([17; 32]))?;
+        }
+    }
+    drop(rx);
+    e.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrade_two_preserves_tasks_and_presets() -> Test {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("db");
+    custos_platform::prepare_database(&path)?;
+    let mut db = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(&path),
+    )
+    .await?;
+    for script in [
+        include_str!("001.sql"),
+        include_str!("002.sql"),
+        r#"
+        INSERT INTO tasks VALUES(7,'old','1','check','{"old":true}','succeeded','42',NULL,NULL,1,2,3);
+        INSERT INTO presets VALUES(9,'old','old','check','{"x":1}',4,2,3);
+    "#,
+    ] {
+        sqlx::raw_sql(script).execute(&mut db).await?;
+    }
+    db.close().await?;
+    let (host, rx) = fake()?;
+    let e = with_file(&path, host, None).await?;
+    let t = e.get(7).await?;
+    assert_eq!(t.input, json!({"old":true}));
+    assert_eq!(t.result, Some(json!(42)));
+    assert_eq!(t.summary.connection_id, None);
+    let p = e.preset(9).await?;
+    assert_eq!(p.summary.version, 4);
+    assert_eq!(p.input, json!({"x":1}));
+    assert_eq!(p.summary.connection_id, None);
+    drop(rx);
+    e.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn damaged_or_missing_connection_fails_without_invoking_plugin() -> Test {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("db");
+    let (host, rx) = connected()?;
+    let engine = with_file(&path, host, None).await?;
+    engine.create_connection("test", input("first")).await?;
+    engine.create_connection("test", input("second")).await?;
+    drop(rx);
+    engine.shutdown().await?;
+    // 模拟离线替换密文以及恢复了没有对应连接的队列。
+    let (mut store, pool) = Store::open(&path).await?;
+    sqlx::raw_sql("UPDATE connection_secrets SET (nonce,ciphertext)=
+        (SELECT nonce,ciphertext FROM connection_secrets WHERE connection_id=1) WHERE connection_id=2;
+        INSERT INTO tasks(plugin,plugin_version,action,input,state,created_at,connection_id)
+        VALUES ('test','0.1.0','test_connection','{}','queued',0,999);").execute(&mut store.db).await?;
+    store.db.close().await?;
+    pool.close().await;
+    let (host, mut rx) = connected()?;
+    let engine = with_file(&path, host, None).await?;
+    let id = engine.test_saved(2).await?.summary.id;
+    for (id, code) in [(1, "connection_not_found"), (id, "credential_error")] {
+        let t = timeout(Duration::from_secs(10), finished(&engine, id)).await??;
+        assert_eq!(t.summary.state, "failed");
+        assert_eq!(t.error_code.as_deref(), Some(code));
+    }
+    assert!(rx.try_recv().is_err());
+    drop(rx);
+    engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_connection_error_omits_values() -> Test {
+    let (host, mut rx) = connected()?;
+    let p = InvokeParams {
+        action: "test_connection".into(),
+        task_id: "large".into(),
+        input: json!({}),
+        connection: json!({"secrets":{"password":"private-encoding".repeat(300000)}}),
+    };
+    let error = host
+        .invoke("test", p, mpsc::channel(1).0)
+        .await
+        .err()
+        .ok_or("accepted")?;
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(!format!("{error:?} {error}").contains("private-encoding"));
+    assert!(rx.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn plugin_receives_current_and_staged_values() -> Test {
+    let (host, mut rx) = connected()?;
+    let data: Credentials = serde_json::from_value(json!({
+        "id":9,"name":"db","config":{"host":"local"},
+        "secrets":{"password":"original-password"},
+        "staged":{"password":"future-password"}
+    }))?;
+    let params = InvokeParams {
+        task_id: "1".into(),
+        action: "test_connection".into(),
+        input: json!({}),
+        connection: crate::redact::wire(&data),
+    };
+    let (reply, _guard) = host.enqueue("test", params, mpsc::channel(1).0).await?;
+    let invoke = call(&mut rx, 1).await?;
+    let wire: Value = serde_json::from_slice(invoke.message.expose())?;
+    let received: Credentials = serde_json::from_value(wire["params"]["connection"].clone())?;
+    assert!(received.secrets["password"].expose() == "original-password");
+    assert!(received.staged.ok_or("missing staged")?["password"].expose() == "future-password");
+    invoke.reply.send(success()).map_err(|_| "reply")?;
+    reply.await??;
+    Ok(())
+}
+
+struct BlockedProvider {
+    started: tokio::sync::Notify,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+impl KeyProvider for BlockedProvider {
+    fn read(&self, _: &str) -> std::result::Result<Option<custos_platform::MasterKey>, KeyError> {
+        self.started.notify_one();
+        let _ = self
+            .release
+            .lock()
+            .map_err(|_| KeyError::Unavailable)?
+            .recv_timeout(Duration::from_secs(20));
+        Err(KeyError::Unavailable)
+    }
+    fn create(&self, _: &str, _: &custos_platform::MasterKey) -> std::result::Result<(), KeyError> {
+        Err(KeyError::Unavailable)
+    }
+}
+
+#[tokio::test]
+async fn blocked_key_does_not_block_work_cancel_or_shutdown() -> Test {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("db");
+    let (host, rx) = connected()?;
+    let e = with_file(&path, host, None).await?;
+    e.create_connection("test", input("one")).await?;
+    drop(rx);
+    e.shutdown().await?;
+    let (release, gate) = std::sync::mpsc::channel();
+    let provider = Arc::new(BlockedProvider {
+        started: Default::default(),
+        release: std::sync::Mutex::new(gate),
+    });
+    let (host, mut rx) = connected()?;
+    let e = TaskEngine::open_with_keys(&path, host, Some(1), provider.clone()).await?;
+    let outcome = timeout(Duration::from_secs(5), async {
+        let first = e.test_saved(1).await?.summary.id;
+        provider.started.notified().await;
+        let second = e.test_saved(1).await?.summary.id;
+        let normal = create(&e).await?;
+        call(&mut rx, normal)
+            .await?
+            .reply
+            .send(success())
+            .map_err(|_| "reply")?;
+        assert_eq!(finished(&e, normal).await?.summary.state, "succeeded");
+        assert_eq!(e.connections().await?.len(), 1);
+        e.cancel(first).await?;
+        assert_eq!(e.get(first).await?.summary.state, "cancelled");
+        let mut sub = e.subscribe(0);
+        loop {
+            let event = sub.next().await?;
+            if event.task_id == second && event.payload["state"] == "running" {
+                break;
+            }
+        }
+        assert!(rx.try_recv().is_err());
+        drop(rx);
+        e.shutdown().await?;
+        Test::Ok(second)
+    })
+    .await;
+    release.send(())?;
+    let second = outcome??;
+    // 恢复逻辑也会标记中断，必须在引擎重开之前检查。
+    let (mut store, pool) = Store::open(&path).await?;
+    let state: String = sqlx::query_scalar("SELECT state FROM tasks WHERE id=?")
+        .bind(second)
+        .fetch_one(&mut store.db)
+        .await?;
+    assert_eq!(state, "interrupted");
+    store.db.close().await?;
+    pool.close().await;
+    Ok(())
 }

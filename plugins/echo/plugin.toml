@@ -36,3 +36,15 @@ title = "挂起"
 risk = "dangerous"
 input_schema = "schemas/hang.json"
 result_view = "text"
+
+[connection]
+schema = "schemas/connection.json"
+test = "test_connection"
+
+[[actions]]
+id = "test_connection"
+title = "测试连接"
+risk = "safe"
+input_schema = "schemas/test_connection.json"
+result_view = "text"
+connection = true

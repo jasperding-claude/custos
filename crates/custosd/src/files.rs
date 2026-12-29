@@ -11,21 +11,30 @@ pub struct Config {
     pub data: PathBuf,
     pub plugins: PathBuf,
     pub port: u16,
+    pub key_store: custos_platform::KeyStore,
 }
 
 impl Config {
     pub fn parse() -> Result<Self> {
         let (mut data, mut plugins, mut port) = (None, None, 0);
+        let mut key_store = None;
         let mut args = env::args_os().skip(1);
         while let Some(key) = args.next() {
             let value = args.next().ok_or("missing option value")?;
             match key.to_str() {
                 Some("--data-dir") => data = Some(PathBuf::from(value)),
                 Some("--plugin-dir") => plugins = Some(PathBuf::from(value)),
+                Some("--key-store") => {
+                    key_store = Some(match value.to_str() {
+                        Some("keychain") => true,
+                        Some("file") => false,
+                        _ => return Err("invalid --key-store (expected keychain or file)".into()),
+                    })
+                }
                 Some("--port") => port = value.to_str().ok_or("invalid port")?.parse()?,
                 _ => {
                     return Err(
-                        "usage: custosd [--data-dir DIR] [--plugin-dir DIR] [--port PORT]".into(),
+                        "usage: custosd [--data-dir DIR] [--plugin-dir DIR] [--port PORT] [--key-store keychain|file]".into(),
                     );
                 }
             }
@@ -35,7 +44,13 @@ impl Config {
             None => custos_platform::default_data_dir()?,
         };
         let plugins = plugins.unwrap_or_else(|| data.join("plugins"));
+        use custos_platform::KeyStore;
         Ok(Self {
+            key_store: match key_store {
+                Some(true) => KeyStore::Keychain,
+                Some(false) => KeyStore::File(data.clone()),
+                None => KeyStore::default_for(data.clone()),
+            },
             data,
             plugins,
             port,

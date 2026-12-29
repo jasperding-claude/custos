@@ -8,6 +8,7 @@ use std::{
 };
 
 pub(crate) struct Plugin {
+    pub connection: Option<ConnectionSchema>,
     pub manifest: Manifest,
     pub entry: PathBuf,
     pub schemas: BTreeMap<String, Validator>,
@@ -113,7 +114,19 @@ fn load(dir: &Path) -> io::Result<Plugin> {
         schemas.insert(action.id.clone(), validator);
         inputs.insert(action.id.clone(), schema);
     }
+    let connection = manifest
+        .connection
+        .as_ref()
+        .map(|spec| {
+            let path = file(&root, &spec.schema)
+                .map_err(|e| io::Error::other(format!("connection.schema: {e}")))?;
+            let raw = serde_json::from_slice(&fs::read(path)?)
+                .map_err(|_| io::Error::other("connection.schema: invalid JSON"))?;
+            ConnectionSchema::compile(raw)
+        })
+        .transpose()?;
     Ok(Plugin {
+        connection,
         manifest,
         entry,
         schemas,
@@ -133,5 +146,93 @@ fn external_ref(v: &Value) -> bool {
                 || external_ref(value)
         }),
         _ => false,
+    }
+}
+
+pub(crate) struct ConnectionSchema {
+    pub raw: Value,
+    pub validator: Validator,
+    pub sensitive: std::collections::BTreeSet<String>,
+}
+
+impl ConnectionSchema {
+    pub(crate) fn compile(raw: Value) -> io::Result<Self> {
+        if raw["type"] != "object" || external_ref(&raw) {
+            return Err(io::Error::other(
+                "connection.schema: expected object schema without external references",
+            ));
+        }
+        let mut sensitive = std::collections::BTreeSet::new();
+        check_sensitive(&raw, &mut Vec::new(), &mut sensitive)?;
+        let validator = jsonschema::draft202012::options()
+            .build(&raw)
+            .map_err(|e| {
+                io::Error::other(format!(
+                    "connection.schema{}: {}",
+                    e.instance_path(),
+                    e.kind().keyword()
+                ))
+            })?;
+        Ok(Self {
+            raw,
+            validator,
+            sensitive,
+        })
+    }
+}
+
+fn check_sensitive<'a>(
+    value: &'a Value,
+    path: &mut Vec<&'a str>,
+    fields: &mut std::collections::BTreeSet<String>,
+) -> io::Result<()> {
+    match value {
+        Value::Object(map) => {
+            for (key, v) in map {
+                if key == "writeOnly" && v != false {
+                    if path.len() != 2
+                        || path[0] != "properties"
+                        || value["type"] != "string"
+                        || v != true
+                    {
+                        return Err(io::Error::other(format!(
+                            "connection.schema.{}.writeOnly: only top-level string properties may be sensitive",
+                            path.join(".")
+                        )));
+                    }
+                    fields.insert(path[1].to_owned());
+                }
+                path.push(key);
+                check_sensitive(v, path, fields)?;
+                path.pop();
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                path.push("[]");
+                check_sensitive(item, path, fields)?;
+                path.pop();
+            }
+        }
+        _ => (),
+    }
+    Ok(())
+}
+
+#[test]
+fn sensitive_fields_are_top_level_strings() {
+    use serde_json::json;
+    for (name, schema) in [
+        ("number", json!({"type":"number","writeOnly":true})),
+        (
+            "nested",
+            json!({"properties":{"child":{"type":"string","writeOnly":true}}}),
+        ),
+        ("array", json!({"items":{"type":"string","writeOnly":true}})),
+    ] {
+        let result = ConnectionSchema::compile(json!({"type":"object","properties":{name:schema}}));
+        assert!(
+            matches!(result,Err(e) if e.to_string().contains(name)&&e.to_string().contains("writeOnly"))
+        );
     }
 }

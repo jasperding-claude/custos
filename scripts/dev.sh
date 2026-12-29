@@ -32,7 +32,7 @@ cleanup() {
 }
 # 将服务放入独立进程组，由清理函数发送一次终止信号。
 set -m
-"${CARGO_TARGET_DIR:-target}/debug/custosd" --data-dir "$data" --port 0 &
+"${CARGO_TARGET_DIR:-target}/debug/custosd" --data-dir "$data" --port 0 --key-store file &
 daemon=$!
 set +m
 trap cleanup EXIT

@@ -160,20 +160,25 @@ impl Plugin {
                 method::ACTION_INVOKE if !matches!(params, Some(Value::Object(_))) => {
                     failure(code::INVALID_PARAMS, "Invalid parameters")
                 }
-                method::ACTION_INVOKE => {
-                    match serde_json::from_value::<InvokeParams>(params.unwrap_or_default()) {
-                        Err(_) => failure(code::INVALID_PARAMS, "Invalid parameters"),
-                        Ok(p) => match self.actions.get(&p.action) {
-                            None => failure(code::ACTION_NOT_FOUND, "Unknown action"),
-                            Some(handler) => {
-                                if start(running, events.clone(), handler.clone(), id.clone(), p) {
-                                    continue;
-                                }
-                                failure(code::INVALID_PARAMS, "Duplicate task id")
+                method::ACTION_INVOKE => match invocation(params.unwrap_or_default()) {
+                    Err(_) => failure(code::INVALID_PARAMS, "Invalid parameters"),
+                    Ok((p, connection)) => match self.actions.get(&p.action) {
+                        None => failure(code::ACTION_NOT_FOUND, "Unknown action"),
+                        Some(handler) => {
+                            if start(
+                                running,
+                                events.clone(),
+                                handler.clone(),
+                                id.clone(),
+                                p,
+                                connection,
+                            ) {
+                                continue;
                             }
-                        },
-                    }
-                }
+                            failure(code::INVALID_PARAMS, "Duplicate task id")
+                        }
+                    },
+                },
                 _ => failure(code::METHOD_NOT_FOUND, "Unknown method"),
             };
             if control
@@ -195,12 +200,19 @@ impl Drop for Close {
     }
 }
 
+fn invocation(value: Value) -> serde_json::Result<(InvokeParams, Option<Connection>)> {
+    let mut params = serde_json::from_value::<InvokeParams>(value)?;
+    let connection = serde_json::from_value(params.connection.take())?;
+    Ok((params, connection))
+}
+
 fn start(
     running: &Arc<Running>,
     events: mpsc::Sender<Message>,
     handler: Handler,
     id: Id,
     p: InvokeParams,
+    connection: Option<Connection>,
 ) -> bool {
     let (cancel, rx) = watch::channel(false);
     {
@@ -212,6 +224,7 @@ fn start(
         entry.insert(cancel);
     }
     let ctx = Context {
+        connection: connection.map(Arc::new),
         task_id: Arc::from(p.task_id.as_str()),
         cancel: rx,
         events: events.clone(),

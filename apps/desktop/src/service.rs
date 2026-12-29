@@ -189,12 +189,15 @@ impl Service {
         let child = tokio::task::spawn_blocking(move || -> io::Result<_> {
             install::plugins(&runtime.join("plugins"), &data)?;
             let program = runtime.join(format!("custosd{}", std::env::consts::EXE_SUFFIX));
-            let args: [&OsStr; 4] = [
+            let mut args: Vec<&OsStr> = vec![
                 "--data-dir".as_ref(),
                 data.as_ref(),
                 "--port".as_ref(),
                 "0".as_ref(),
             ];
+            if std::env::var_os("CUSTOS_KEY_STORE").as_deref() == Some(OsStr::new("file")) {
+                args.extend([OsStr::new("--key-store"), OsStr::new("file")]);
+            }
             custos_platform::spawn_detached(&program, &args, custos_platform::private_log(&path)?)
         })
         .await

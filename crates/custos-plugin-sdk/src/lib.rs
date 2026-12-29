@@ -1,6 +1,6 @@
 //! 在插件的同步 main 中注册动作并运行。stdout 专用于协议，插件不得使用
 //! `println!`。处理函数不得阻塞异步线程，耗时操作应主动让出执行权并监听取消。
-//! 日志、进度和错误中不得包含敏感值。connection 在第二阶段定义，当前不提供访问方法。
+//! 日志、进度和错误中不得包含敏感值。通过 Context::connection 读取本次调用的连接。
 //!
 //! ```no_run
 //! use custos_plugin_sdk::Plugin;
@@ -23,6 +23,7 @@ use std::{
 };
 use tokio::sync::{mpsc, watch};
 
+pub use custos_protocol::{Connection, Secret};
 mod runtime;
 
 type Output = Result<Value, RpcError>;
@@ -87,6 +88,7 @@ impl Plugin {
 /// 每次调用独立的上下文。通知队列满时等待，处理函数结束后丢弃新通知。
 #[derive(Clone)]
 pub struct Context {
+    connection: Option<Arc<Connection>>,
     task_id: Arc<str>,
     cancel: watch::Receiver<bool>,
     events: mpsc::Sender<Message>,
@@ -94,6 +96,9 @@ pub struct Context {
 }
 
 impl Context {
+    pub fn connection(&self) -> Option<&Connection> {
+        self.connection.as_deref()
+    }
     /// 等待取消请求。已完成的操作仍应返回真实结果。
     pub async fn cancelled(&self) {
         let _ = self.cancel.clone().wait_for(|v| *v).await;

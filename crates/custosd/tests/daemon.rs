@@ -21,17 +21,23 @@ struct Server {
     token: String,
 }
 
-fn launch(data: &Path) -> Result<Child> {
-    Ok(Command::new(BIN)
+fn daemon(data: &Path) -> Command {
+    let mut command = Command::new(BIN);
+    command
         .arg("--data-dir")
         .arg(data)
-        .args(["--port", "0"])
-        .kill_on_drop(true)
-        .spawn()?)
+        .args(["--port", "0", "--key-store", "file"])
+        .kill_on_drop(true);
+    command
+}
+fn launch(data: &Path) -> Result<Child> {
+    Ok(daemon(data).spawn()?)
 }
 impl Server {
     async fn start(data: &Path) -> Result<Self> {
-        let mut child = launch(data)?;
+        Self::wait_ready(data, launch(data)?).await
+    }
+    async fn wait_ready(data: &Path, mut child: Child) -> Result<Self> {
         loop {
             if child.try_wait()?.is_some() {
                 return Err("daemon exited during startup".into());
@@ -297,3 +303,6 @@ async fn second_signal_forces_exit() -> Result {
         Result::Ok(())
     }).await?
 }
+
+#[path = "common/connections.rs"]
+mod connections;

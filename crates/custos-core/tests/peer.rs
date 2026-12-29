@@ -50,6 +50,31 @@ fn peer(exe: &Path) -> Result {
                 );
             }
             Some("action.invoke") => match name {
+                "leaky" => {
+                    let secret = &params["connection"]["secrets"]["password"];
+                    let raw = secret.as_str().ok_or("missing secret")?;
+                    let task = &params["task_id"];
+                    writeln!(io::stderr(), "{raw}")?;
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","method":"task.log","params":{"task_id":task,"level":"info","message":format!("log {raw}")}})
+                    );
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","method":"task.progress","params":{"task_id":task,"percent":42,"message":format!("progress {secret}")}})
+                    );
+                    if params["input"]["mode"] == "fail" {
+                        println!(
+                            "{}",
+                            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32003,"message":raw,"data":[secret]}})
+                        );
+                    } else {
+                        println!(
+                            "{}",
+                            json!({"jsonrpc":"2.0","id":id,"result":{"output":[{raw:[secret,"短短短短短"]}]}})
+                        );
+                    }
+                }
                 n if n.starts_with("storage_") => println!(
                     "{}",
                     json!({
@@ -287,6 +312,7 @@ fn main() -> Result {
     }
     for name in [
         ID,
+        "leaky",
         "storage_a",
         "storage_b",
         "storage_blocked",
@@ -335,8 +361,40 @@ fn main() -> Result {
                     invoke(&host, "storage_blocked", "probe").await,
                     Err(Error::Startup)
                 ));
+                check_redaction(&host).await?;
                 check(host).await
             })
             .await?
         })
+}
+
+async fn check_redaction(host: &PluginHost) -> Result {
+    let secret = "alpha\t\"\\beta\n";
+    for fail in [false, true] {
+        let input = if fail {
+            json!({"mode":"fail"})
+        } else {
+            json!({})
+        };
+        let mut p = params("test", "test_connection", input);
+        p.connection = json!({"id":1,"name":"test","config":{"host":"local"},"secrets":{"password":secret,"token":"短短短短短"},"staged":null});
+        let (tx, mut rx) = mpsc::channel(1);
+        let events = async {
+            assert!(matches!(rx.recv().await,Some(Event::Log(v)) if v.message=="log ***"));
+            assert!(
+                matches!(rx.recv().await,Some(Event::Progress(v)) if v.message=="progress \"***\"")
+            );
+        };
+        let (result, ()) = tokio::join!(host.invoke("leaky", p, tx), events);
+        assert!(!format!("{result:?}").contains("alpha"));
+        if fail {
+            assert!(
+                matches!(result,Err(Error::Action(e)) if e.message=="***" && e.data==Some(json!(["***"])))
+            );
+        } else {
+            assert_eq!(result?.output, json!([{"***":["***","短短短短短"]}]));
+        }
+    }
+    assert_eq!(host.stderr("leaky"), Some(Vec::new()));
+    Ok(())
 }

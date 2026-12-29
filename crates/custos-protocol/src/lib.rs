@@ -1,12 +1,14 @@
 //! 核心与插件之间的协议类型与编解码。
 
+mod secret;
+pub use secret::{Connection, Secret, Secrets};
 mod codec;
 mod manifest;
 mod methods;
 mod rpc;
 
 pub use codec::{MessageReader, write_message};
-pub use manifest::{Action, Manifest, ResultView, Risk};
+pub use manifest::{Action, ConnectionSpec, Manifest, ResultView, Risk};
 pub use methods::*;
 pub use rpc::{Id, Message, RpcError, code};
 

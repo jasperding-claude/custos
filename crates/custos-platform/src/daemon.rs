@@ -60,8 +60,15 @@ pub fn read_token(path: &Path) -> io::Result<Vec<u8>> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = options.read(true).open(path)?;
     let meta = file.metadata()?;
+    #[cfg(windows)]
+    crate::keys::windows_file::check_owner(&file)?;
     if !meta.is_file() {
         return Err(io::Error::other("invalid token file"));
     }
