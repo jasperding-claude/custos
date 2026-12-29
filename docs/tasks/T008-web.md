@@ -4,7 +4,7 @@
 
 ## 技术栈
 
-Vue 3、TypeScript、Vite、Vue Router、Pinia、Element Plus、Vitest，包管理用 pnpm。锁定 Node 与 pnpm 版本。
+Vue 3、TypeScript、Vite、Vue Router、Pinia、Element Plus、Vitest，包管理用 pnpm。Node 与 pnpm 的具体版本写入 `mise.toml`，不使用 `.nvmrc` 或 corepack。
 
 ## 范围
 
