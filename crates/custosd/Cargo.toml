@@ -6,6 +6,22 @@ publish.workspace = true
 
 [dependencies]
 custos-core.workspace = true
+custos-platform.workspace = true
+custos-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros", "time", "sync"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+futures-util = { version = "0.3", default-features = false }
+getrandom = "0.4"
+subtle = { version = "2", default-features = false }
+tempfile = { version = "3", default-features = false }
+tracing = { version = "0.1", default-features = false }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tokio = { workspace = true, features = ["fs", "process", "test-util"] }
 
 [lints]
 workspace = true

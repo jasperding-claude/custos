@@ -8,7 +8,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-tokio = { workspace = true, features = ["process", "signal"] }
+tokio = { workspace = true, features = ["process", "signal", "macros"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

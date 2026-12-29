@@ -162,3 +162,6 @@ pub fn prepare_database(path: &Path) -> io::Result<()> {
     options.open(path)?;
     Ok(())
 }
+
+mod daemon;
+pub use daemon::{Signals, default_data_dir, private_dir, read_token};
