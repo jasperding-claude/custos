@@ -1,7 +1,7 @@
 //! 同一测试程序以 plugin 文件名启动时模拟协议对端，无需脚本解释器。
 mod common;
 use common::*;
-use custos_core::{Error, Event, PluginHost};
+use custos_core::{Error, Event, PluginHost, Timeouts};
 use serde_json::{Value, json};
 use std::{
     env,
@@ -39,6 +39,7 @@ fn peer(exe: &Path) -> Result {
                     saved = params["data_dir"].clone();
                 }
                 if name == "timeout" {
+                    io::stderr().write_all(b"initialize received")?;
                     std::thread::park();
                     break;
                 }
@@ -81,7 +82,7 @@ fn peer(exe: &Path) -> Result {
                 }
                 "invalid" => println!("invalid"),
                 "oversize" => println!("{}", "x".repeat(4194305)),
-                "finish" | "blocked" | "also_blocked" | "cancel_success" => {
+                "finish" | "blocked" | "also_blocked" | "third_blocked" | "cancel_success" => {
                     saved = id.clone();
                     if name == "cancel_success" {
                         io::stderr().write_all(&[0xff; 100000])?;
@@ -90,7 +91,7 @@ fn peer(exe: &Path) -> Result {
                         "{}",
                         json!({"jsonrpc":"2.0","method":"task.log","params":{"task_id":params["task_id"],"level":"info","message":"ready"}})
                     );
-                    if matches!(name, "blocked" | "also_blocked") {
+                    if matches!(name, "blocked" | "also_blocked" | "third_blocked") {
                         // 确认大请求已开始写入，再停止读取。
                         input.read_exact(&mut [0])?;
                         println!(
@@ -174,6 +175,36 @@ async fn fill_pipe(
     job
 }
 
+async fn check_initialize_timeout(root: &Path, exe: &Path) -> Result {
+    // 先以空输入运行同一文件，让首次安全扫描在短时限之外完成。
+    let status = tokio::process::Command::new(exe)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await?;
+    assert!(status.success());
+    let host = PluginHost::load(
+        root,
+        root,
+        Timeouts {
+            initialize: Duration::from_secs(1),
+            ..Timeouts::default()
+        },
+    )
+    .await?;
+    assert!(host.load_errors().is_empty(), "{:?}", host.load_errors());
+    let (a, b) = tokio::join!(invoke(&host, "timeout", "a"), invoke(&host, "timeout", "b"));
+    assert!(matches!(a, Err(Error::InitializeTimeout)));
+    assert!(matches!(b, Err(Error::Backoff)));
+
+    assert_eq!(
+        host.stderr("timeout").as_deref(),
+        Some(b"initialize received".as_slice())
+    );
+    host.shutdown().await;
+    Ok(())
+}
+
 async fn check(host: Arc<PluginHost>) -> Result {
     assert!(host.load_errors().is_empty(), "{:?}", host.load_errors());
     let (a, b) = tokio::join!(invoke(&host, ID, "a"), invoke(&host, ID, "b"));
@@ -192,10 +223,6 @@ async fn check(host: Arc<PluginHost>) -> Result {
         invoke(&host, "mismatch", "m").await,
         Err(Error::Mismatch)
     ));
-    let (a, b) = tokio::join!(invoke(&host, "timeout", "a"), invoke(&host, "timeout", "b"));
-    assert!(matches!(a, Err(Error::InitializeTimeout)));
-    assert!(matches!(b, Err(Error::Backoff)));
-
     let success = ready(&host, "cancel_success").await?;
     host.cancel("cancel_success", "wait").await?;
     assert_eq!(success.await??, true);
@@ -236,10 +263,11 @@ async fn check(host: Arc<PluginHost>) -> Result {
     drop(rx);
     let finish = ready(&host, "finish").await?;
     let mut tasks = Vec::new();
-    for plugin in ["blocked", "also_blocked"] {
+    for plugin in ["blocked", "also_blocked", "third_blocked"] {
         tasks.push((ready(&host, plugin).await?, fill_pipe(&host, plugin).await));
     }
-    timeout(Duration::from_millis(475), host.shutdown()).await?;
+    // 在所有进程就绪后计时，仍须快于串行关闭三个阻塞进程的 750 ms。
+    timeout(Duration::from_millis(650), host.shutdown()).await?;
     assert_eq!(finish.await??, true);
     for (wait, large) in tasks {
         assert!(matches!(wait.await?, Err(Error::Closed)));
@@ -268,13 +296,16 @@ fn main() -> Result {
         "partial",
         "oversize",
         "mismatch",
-        "timeout",
         "cancel_success",
         "blocked",
         "also_blocked",
+        "third_blocked",
     ] {
         install(root.path(), &exe, name, "0.1.0")?;
     }
+    let isolated = tempfile::tempdir()?;
+    let timeout_dir = install(isolated.path(), &exe, "timeout", "0.1.0")?;
+    let timeout_exe = timeout_dir.join(format!("plugin{}", env::consts::EXE_SUFFIX));
     let base = root.path().join("plugin-data");
     std::fs::create_dir(&base)?;
     std::fs::write(base.join("storage_blocked"), b"occupied")?;
@@ -282,7 +313,13 @@ fn main() -> Result {
         .enable_all()
         .build()?
         .block_on(async {
-            timeout(Duration::from_secs(15), async {
+            timeout(
+                Duration::from_secs(30),
+                check_initialize_timeout(isolated.path(), &timeout_exe),
+            )
+            .await??;
+            // 多个独立入口依次首次启动，复制安装时可能逐个扫描。
+            timeout(Duration::from_secs(120), async {
                 let host = Arc::new(load(root.path()).await?);
                 for name in ["storage_a", "storage_b"] {
                     let path = base.join(name);

@@ -148,14 +148,14 @@ async fn lifecycle() -> Result {
         })
         .await??;
         let host = Arc::new(load(root.path()).await?);
-        timeout(Duration::from_secs(10), exercise(host)).await?
+        timeout(Duration::from_secs(60), exercise(host)).await?
     })
     .await?
 }
 
 #[tokio::test]
 async fn discovery() -> Result {
-    timeout(Duration::from_secs(10), async {
+    timeout(Duration::from_secs(30), async {
         let root = tokio::task::spawn_blocking(|| -> Result<_> {
             let root = tempfile::tempdir()?;
             let exe = root.path().join("dummy");
@@ -237,7 +237,7 @@ async fn engine_count_and_cancel() -> Result {
         })
         .await??;
         let host = Arc::new(load(root.path()).await?);
-        timeout(Duration::from_secs(5), async {
+        timeout(Duration::from_secs(30), async {
             let engine =
                 custos_core::tasks::TaskEngine::open(&root.path().join("tasks.db"), host, None)
                     .await?;

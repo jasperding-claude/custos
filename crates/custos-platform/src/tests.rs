@@ -47,7 +47,8 @@ async fn check(crash: bool) -> Result {
     } else {
         drop(tree);
     }
-    match socket.read(&mut [0]).await {
+    // 必须早于孙进程自行退出，才能证明进程树已被清理。
+    match timeout(Duration::from_secs(8), socket.read(&mut [0])).await? {
         Ok(0) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::ConnectionReset => Ok(()),
         other => Err(format!("unexpected socket result: {other:?}").into()),
@@ -56,17 +57,17 @@ async fn check(crash: bool) -> Result {
 
 #[tokio::test]
 async fn grandchild_dies_on_drop() -> Result {
-    timeout(Duration::from_secs(8), check(false)).await?
+    timeout(Duration::from_secs(30), check(false)).await?
 }
 
 #[tokio::test]
 async fn grandchild_dies_after_leader_crash() -> Result {
-    timeout(Duration::from_secs(8), check(true)).await?
+    timeout(Duration::from_secs(30), check(true)).await?
 }
 
 #[tokio::test]
 async fn normal_exit_without_descendants() -> Result {
-    timeout(Duration::from_secs(8), async {
+    timeout(Duration::from_secs(30), async {
         let mut cmd = Command::new(env::current_exe()?);
         cmd.args(["--exact", "tests::helper"])
             .env_remove("CUSTOS_TEST_ADDRESS");

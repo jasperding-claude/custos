@@ -131,7 +131,7 @@ async fn singleton_and_restart() -> Result {
     let tmp = tempfile::tempdir()?;
     let data = tmp.path().join("new");
     let runtime = data.join("runtime.json");
-    timeout(Duration::from_secs(6), async {
+    timeout(Duration::from_secs(30), async {
         let mut first = Server::start(&data).await?;
         let bytes = tokio::fs::read(&runtime).await?;
         assert!(!launch(&data)?.wait().await?.success());
@@ -202,7 +202,7 @@ async fn reconnect_and_shutdown() -> Result {
         )?;
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
     }
-    timeout(Duration::from_secs(7), async {
+    timeout(Duration::from_secs(30), async {
         let mut server = Server::start(data).await?;
         let mut stream = server.open("events", None, None, 200).await?;
         let count = |ms: u32| {
@@ -276,7 +276,7 @@ async fn reconnect_and_shutdown() -> Result {
 #[tokio::test]
 async fn second_signal_forces_exit() -> Result {
     let tmp = tempfile::tempdir()?;
-    timeout(Duration::from_secs(4), async {
+    timeout(Duration::from_secs(30), async {
         let mut server = Server::start(tmp.path()).await?;
         let pid = server.child.id().ok_or("missing pid")?.to_string();
         let mut events = server.open("events", None, None, 200).await?;
