@@ -6,3 +6,15 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+tokio = { workspace = true, features = ["process", "signal"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+process-wrap = { version = "11.1", default-features = false, features = ["tokio1", "creation-flags", "job-object", "kill-on-drop"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "time", "macros", "net"] }
