@@ -1,0 +1,12 @@
+[package]
+name = "custos-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+custos-protocol.workspace = true
+custos-platform.workspace = true
+
+[lints]
+workspace = true
