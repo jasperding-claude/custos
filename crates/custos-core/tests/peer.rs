@@ -1,0 +1,262 @@
+//! 同一测试程序以 plugin 文件名启动时模拟协议对端，无需脚本解释器。
+mod common;
+use common::*;
+use custos_core::{Error, Event, PluginHost};
+use serde_json::{Value, json};
+use std::{
+    env,
+    io::{self, BufRead, Read, Write},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{sync::mpsc, time::timeout};
+
+fn peer(exe: &Path) -> Result {
+    let name = exe
+        .ancestors()
+        .nth(2)
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .ok_or("id")?;
+    let mut saved = Value::Null;
+    let mut input = io::stdin().lock();
+    loop {
+        let mut line = String::new();
+        if input.read_line(&mut line)? == 0 {
+            break;
+        }
+        let message: Value = serde_json::from_str(&line)?;
+        let id = &message["id"];
+        let params = &message["params"];
+        match message["method"].as_str() {
+            Some("initialize") => {
+                if name == "timeout" {
+                    std::thread::park();
+                    break;
+                }
+                let version = if name == "mismatch" { "0.2.0" } else { "0.1.0" };
+                println!(
+                    "{}",
+                    json!({"jsonrpc":"2.0","id":id,"result":{"protocol_version":0,"plugin":{"id":name,"version":version}}})
+                );
+            }
+            Some("action.invoke") => match name {
+                n if n.starts_with("burst") || n == "unread" => {
+                    let mut output = Vec::new();
+                    for i in 0..500 {
+                        writeln!(
+                            output,
+                            "{}",
+                            json!({"jsonrpc":"2.0","method":"task.log","params":{"task_id":params["task_id"],"level":"info","message":i.to_string()}})
+                        )?;
+                    }
+                    writeln!(
+                        output,
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":id,"result":{"output":true}})
+                    )?;
+                    io::stdout().write_all(&output)?;
+                    if n == "unread" {
+                        std::thread::park();
+                    }
+                    break;
+                }
+                "invalid" => println!("invalid"),
+                "oversize" => println!("{}", "x".repeat(4194305)),
+                "finish" | "blocked" | "also_blocked" | "cancel_success" => {
+                    saved = id.clone();
+                    if name == "cancel_success" {
+                        io::stderr().write_all(&[0xff; 100000])?;
+                    }
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","method":"task.log","params":{"task_id":params["task_id"],"level":"info","message":"ready"}})
+                    );
+                    if matches!(name, "blocked" | "also_blocked") {
+                        // 确认大请求已开始写入，再停止读取。
+                        input.read_exact(&mut [0])?;
+                        println!(
+                            "{}",
+                            json!({"jsonrpc":"2.0","method":"task.log","params":{"task_id":"large","level":"info","message":"blocked"}})
+                        );
+                        std::thread::park();
+                        break;
+                    }
+                }
+                _ => {
+                    println!("{}", json!({"jsonrpc":"2.0","id":"unknown","result":null}));
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":id,"result":{"output":std::process::id()}})
+                    );
+                }
+            },
+            Some("action.cancel") => {
+                println!(
+                    "{}",
+                    json!({"jsonrpc":"2.0","id":saved,"result":{"output":true}})
+                );
+            }
+            Some("shutdown") => {
+                if name == "finish" {
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":saved,"result":{"output":true}})
+                    );
+                }
+                println!("{}", json!({"jsonrpc":"2.0","id":id,"result":null}));
+                break;
+            }
+            _ => return Err("unexpected method".into()),
+        }
+    }
+    Ok(())
+}
+
+async fn invoke(host: &PluginHost, plugin: &str, task: &str) -> std::result::Result<Value, Error> {
+    host.invoke(plugin, params(task, "hang", json!({})), mpsc::channel(1).0)
+        .await
+        .map(|v| v.output)
+}
+
+async fn ready(
+    host: &Arc<PluginHost>,
+    plugin: &'static str,
+) -> Result<tokio::task::JoinHandle<std::result::Result<Value, Error>>> {
+    let (tx, mut rx) = mpsc::channel(1);
+    let h = host.clone();
+    let job = tokio::spawn(async move {
+        h.invoke(plugin, params("wait", "hang", json!({})), tx)
+            .await
+            .map(|v| v.output)
+    });
+    assert!(matches!(rx.recv().await, Some(Event::Log(_))));
+    Ok(job)
+}
+
+async fn fill_pipe(
+    host: &Arc<PluginHost>,
+    plugin: &'static str,
+) -> tokio::task::JoinHandle<std::result::Result<custos_protocol::InvokeResult, Error>> {
+    let h = host.clone();
+    let (tx, mut rx) = mpsc::channel(1);
+    let job = tokio::spawn(async move {
+        h.invoke(
+            plugin,
+            params("large", "echo", json!({"text":"x".repeat(1024*1024)})),
+            tx,
+        )
+        .await
+    });
+    assert!(matches!(rx.recv().await, Some(Event::Log(_))));
+    assert!(matches!(
+        invoke(host, plugin, "wait").await,
+        Err(Error::Duplicate)
+    ));
+    job
+}
+
+async fn check(host: Arc<PluginHost>) -> Result {
+    assert!(host.load_errors().is_empty(), "{:?}", host.load_errors());
+    let (a, b) = tokio::join!(invoke(&host, ID, "a"), invoke(&host, ID, "b"));
+    assert_eq!(a?, b?);
+    for name in ["invalid", "oversize"] {
+        assert!(matches!(
+            invoke(&host, name, "bad").await,
+            Err(Error::Protocol)
+        ));
+    }
+    assert!(matches!(
+        invoke(&host, "mismatch", "m").await,
+        Err(Error::Mismatch)
+    ));
+    let (a, b) = tokio::join!(invoke(&host, "timeout", "a"), invoke(&host, "timeout", "b"));
+    assert!(matches!(a, Err(Error::InitializeTimeout)));
+    assert!(matches!(b, Err(Error::Backoff)));
+
+    let success = ready(&host, "cancel_success").await?;
+    host.cancel("cancel_success", "wait").await?;
+    assert_eq!(success.await??, true);
+    while host.stderr("cancel_success") != Some(vec![0xff; 65536]) {
+        tokio::task::yield_now().await;
+    }
+    let wait = ready(&host, "blocked").await?;
+    let large = fill_pipe(&host, "blocked").await;
+    host.cancel("blocked", "wait").await?;
+    assert!(matches!(wait.await?, Err(Error::CancelTimeout)));
+    assert!(matches!(large.await?, Err(Error::CancelTimeout)));
+    for i in 0..12 {
+        let name = format!("burst{i}");
+        let (tx, mut rx) = mpsc::channel(1);
+        let call = host.invoke(&name, params("burst", "hang", json!({})), tx);
+        let consume = async {
+            for n in 0..500 {
+                tokio::task::yield_now().await;
+                assert!(
+                    matches!(rx.recv().await,Some(Event::Log(log)) if log.message==n.to_string())
+                );
+            }
+        };
+        let (answer, ()) = tokio::join!(call, consume);
+        assert_eq!(answer?.output, true);
+    }
+    let (tx, rx) = mpsc::channel(1);
+    let h = host.clone();
+    let unread = tokio::spawn(async move {
+        h.invoke("unread", params("full", "hang", json!({})), tx)
+            .await
+    });
+    while rx.is_empty() {
+        tokio::task::yield_now().await;
+    }
+    host.cancel("unread", "full").await?;
+    assert!(matches!(unread.await?, Err(Error::CancelTimeout)));
+    drop(rx);
+    let finish = ready(&host, "finish").await?;
+    let mut tasks = Vec::new();
+    for plugin in ["blocked", "also_blocked"] {
+        tasks.push((ready(&host, plugin).await?, fill_pipe(&host, plugin).await));
+    }
+    timeout(Duration::from_millis(475), host.shutdown()).await?;
+    assert_eq!(finish.await??, true);
+    for (wait, large) in tasks {
+        assert!(matches!(wait.await?, Err(Error::Closed)));
+        assert!(matches!(large.await?, Err(Error::Closed)));
+    }
+    Ok(())
+}
+
+fn main() -> Result {
+    let exe = env::current_exe()?;
+    if exe.file_stem().is_some_and(|n| n == "plugin") {
+        return peer(&exe);
+    }
+    let root = tempfile::tempdir()?;
+    for i in 0..12 {
+        install(root.path(), &exe, &format!("burst{i}"), "0.1.0")?;
+    }
+    for name in [
+        ID,
+        "finish",
+        "unread",
+        "invalid",
+        "oversize",
+        "mismatch",
+        "timeout",
+        "cancel_success",
+        "blocked",
+        "also_blocked",
+    ] {
+        install(root.path(), &exe, name, "0.1.0")?;
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            timeout(Duration::from_secs(15), async {
+                check(Arc::new(load(root.path()).await?)).await
+            })
+            .await?
+        })
+}
