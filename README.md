@@ -30,6 +30,16 @@ open target/release/bundle/macos/Custos.app
 
 在 Linux 上编译需要 WebKitGTK 开发库（Debian、Ubuntu 为 `libwebkit2gtk-4.1-dev`）。
 
+## 在真实机器上验证
+
+```bash
+./scripts/verify.sh
+```
+
+一条命令完成全部步骤：安装工具、运行 Rust 测试、检查网络诊断的各项功能、由 Playwright 自动操作界面；macOS 上还会构建桌面 App，并检查启动、连接、退出与重开。日志和截图写入 `verify-result/`，并打包为 `verify-result.tar.gz`。日志会遮盖用户名、主机名和 MAC 地址，但日志和截图包含内网 IP。
+
+可选参数：`--quick` 跳过 Rust 测试，`--no-ui` 跳过界面，`--no-app` 跳过桌面 App，`--scan` 额外探测本机所在网段（请先确认允许扫描）。
+
 ## 开发环境
 
 工具版本由 [mise](https://mise.jdx.dev) 管理，首次进入仓库时执行：
