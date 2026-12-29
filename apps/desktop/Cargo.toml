@@ -7,6 +7,10 @@ publish.workspace = true
 [lib]
 name = "custos_desktop"
 
+[features]
+# 自动操作界面的测试接口，只能用于调试版。
+e2e = []
+
 [dependencies]
 custos-platform.workspace = true
 serde.workspace = true
