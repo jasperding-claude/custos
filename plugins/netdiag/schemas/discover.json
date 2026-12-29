@@ -4,7 +4,7 @@
   "properties": {
     "networks": {
       "title": "网段",
-      "description": "如 192.168.1.0/24 或单个 IP。留空则探测本机所在网段",
+      "description": "如 192.168.1.0/24 或单个 IP。留空则探测本机所在网段，网段过大时只探测本机和网关附近",
       "type": "array",
       "maxItems": 64,
       "items": {

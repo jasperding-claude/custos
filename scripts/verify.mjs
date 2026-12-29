@@ -65,7 +65,7 @@ function clean(text) {
   for (const [from, to] of secrets) text = text.replaceAll(from, to)
   return text
     .replace(/\x1b\[[0-9;]*m/g, '')
-    .replace(/\b([0-9a-f]{1,2}([:-]))(?:[0-9a-f]{1,2}\2){4}[0-9a-f]{1,2}\b/gi, '<MAC>')
+    .replace(/(?<![0-9a-f:-])[0-9a-f]{1,2}([:-])(?:[0-9a-f]{1,2}\1){4}[0-9a-f]{1,2}(?![0-9a-f:-])/gi, '<MAC>')
 }
 const log = (text = '') => output.writableEnded || output.write(clean(text) + '\n')
 function say(text) {
@@ -218,6 +218,7 @@ await step('本机网络', async () => {
   gateway = value('网关')
     ?.split('，')
     .find((ip) => /^\d+\.\d+\.\d+\.\d+$/.test(ip))
+  if (value('网关')?.includes('127.0.0.1')) throw new Error('回环地址被当作网关')
   if (!gateway) return ['需确认', '没有识别到 IPv4 网关']
   return `网关 ${gateway}，DNS ${value('DNS 服务器')}`
 })
@@ -225,6 +226,7 @@ await step('网卡流量', async () => {
   const { rows } = await action('traffic_usage', { seconds: 3, down_mbps: 100, up_mbps: 100 })
   const busy = rows.filter((r) => typeof r.current === 'number')
   if (!busy.length) return ['需确认', '没有读到任何网卡的速率']
+  if (busy.some((r) => /^lo\d*$/.test(r.interface))) throw new Error('包含了回环网卡')
   return busy.map((r) => `${r.interface} ${r.direction} ${r.average} Mbps`).join('；')
 })
 await step('域名解析', async () => {

@@ -238,7 +238,11 @@ fn routes(text: &str, kind: Format) -> Vec<(String, Option<String>)> {
                     {
                         return None;
                     }
-                    parts.get(1).copied().filter(|s| ip(s))
+                    // 只有带 G 标志的才经过网关。直连路由的第二列是本机自己的地址。
+                    parts
+                        .get(1)
+                        .copied()
+                        .filter(|s| ip(s) && parts[2].contains('G'))
                 }
                 Format::Windows => {
                     if parts.len() >= 5 && ip(first) && ip(parts[1]) {
@@ -255,8 +259,13 @@ fn routes(text: &str, kind: Format) -> Vec<(String, Option<String>)> {
             };
             Some((
                 line.trim().to_owned(),
+                // 隧道接口的 fe80::%utun0 没有主机部分，不是真实的网关地址。
                 gateway
-                    .filter(|s| ip(s) && *s != "0.0.0.0" && *s != "::")
+                    .filter(|s| {
+                        ip(s)
+                            && !["0.0.0.0", "::", "fe80::"]
+                                .contains(&s.split('%').next().unwrap_or_default())
+                    })
                     .map(str::to_owned),
             ))
         })
@@ -540,6 +549,32 @@ pub async fn neighbors(commands: &Commands) -> Vec<std::net::Ipv4Addr> {
     )
 }
 
+/// 是否值得展示：排除主机路由、回环、链路本地和组播，保留默认路由和真实网段。
+pub fn notable(line: &str, gateway: Option<&str>) -> bool {
+    let first = line.split_whitespace().next().unwrap_or_default();
+    if first == "default" {
+        return gateway.is_some();
+    }
+    // Linux 内核自动维护的本机与广播路由。
+    if ["local", "broadcast", "multicast", "anycast"].contains(&first) {
+        return false;
+    }
+    match destination(line) {
+        Some((ip, prefix)) => {
+            prefix < 32 && !ip.is_loopback() && !ip.is_link_local() && !ip.is_multicast()
+        }
+        None => {
+            let (addr, prefix) = first.split_once('/').unwrap_or((first, "128"));
+            prefix != "128"
+                && addr
+                    .parse::<std::net::Ipv6Addr>()
+                    .is_ok_and(|ip| !ip.is_unicast_link_local() && !ip.is_multicast())
+                // 无法识别的格式原样展示，避免隐藏信息。
+                || !first.contains(':') && !first.contains('.')
+        }
+    }
+}
+
 /// 解析 `routing` 返回的一行中的 IPv4 目的网段，默认路由返回前缀 0。
 pub fn destination(line: &str) -> Option<(std::net::Ipv4Addr, u8)> {
     route_destination(line, cfg!(windows))
@@ -570,6 +605,48 @@ fn route_destination(line: &str, windows: bool) -> Option<(std::net::Ipv4Addr, u
         None => 8 * parts.len() as u8,
     };
     Some((octets.into(), prefix))
+}
+
+#[test]
+fn mac_gateways() {
+    // 采集自 macOS 26.7.3，地址已替换。
+    let table = "Internet:\n\
+        Destination        Gateway            Flags               Netif Expire\n\
+        default            10.6.0.1           UGScg                 en0\n\
+        10.6/18            link#11            UCS                   en0      !\n\
+        10.6.0.1/32        link#11            UCS                   en0      !\n\
+        10.6.0.1           2:0:0:0:0:5        UHLWIir               en0   1165\n\
+        127                127.0.0.1          UCS                   lo0\n\
+        127.0.0.1          127.0.0.1          UH                    lo0\n\
+        169.254            link#11            UCS                   en0      !\n\
+        224.0.0/4          link#11            UmCS                  en0      !\n\
+        default            fe80::%utun0       UGcIg               utun0\n\
+        ::1                ::1                UHL                   lo0\n\
+        fe80::%utun0/64    fe80::73a0%utun0   UcI                 utun0\n\
+        ff00::/8           ::1                UmCI                  lo0";
+    let rows = routes(table, Format::Mac);
+    let gateways: Vec<_> = rows.iter().filter_map(|(_, g)| g.as_deref()).collect();
+    assert_eq!(gateways, ["10.6.0.1"]);
+    let shown: Vec<_> = rows
+        .iter()
+        .filter(|(line, gateway)| notable(line, gateway.as_deref()))
+        .filter_map(|(line, _)| line.split_whitespace().next())
+        .collect();
+    for (line, expected) in [
+        ("default via 10.0.0.1 dev eth0", true),
+        ("10.0.0.0/24 dev eth0 proto kernel", true),
+        ("local 10.0.0.5 dev eth0 table local", false),
+        ("broadcast 10.0.0.255 dev eth0 table local", false),
+        ("2001:db8::/32 dev eth0", true),
+        ("fe80::/64 dev eth0", false),
+    ] {
+        let line = if cfg!(windows) { continue } else { line };
+        assert_eq!(notable(line, Some("10.0.0.1")), expected, "{line}");
+    }
+    // Windows 的路由表另有掩码列，此样本只适用于其他系统。
+    if !cfg!(windows) {
+        assert_eq!(shown, ["default", "10.6/18"]);
+    }
 }
 
 #[test]
