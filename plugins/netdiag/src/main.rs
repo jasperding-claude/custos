@@ -1,0 +1,190 @@
+use custos_plugin_sdk::{Context, Plugin};
+use custos_protocol::{LogLevel, RpcError, code};
+use serde_json::{Value, json};
+use tokio::time::{Duration, Instant, timeout};
+mod dns;
+mod icmp;
+mod platform;
+mod probe;
+mod tls;
+mod traffic;
+
+type Result<T = Value> = std::result::Result<T, RpcError>;
+fn error(code: i32, message: &str) -> RpcError {
+    RpcError {
+        code,
+        message: message.into(),
+        data: None,
+    }
+}
+
+fn invalid() -> RpcError {
+    error(code::INVALID_PARAMS, "请检查输入格式和数值范围")
+}
+
+fn failed(message: &str) -> RpcError {
+    error(code::EXECUTION_FAILED, message)
+}
+
+fn integer(v: &Value, key: &str, min: u64, max: u64, default: u64) -> Result<u64> {
+    v.get(key)
+        .map_or(Some(default), Value::as_u64)
+        .filter(|n| (min..=max).contains(n))
+        .ok_or_else(invalid)
+}
+
+fn number(v: &Value, key: &str, min: f64, max: f64) -> Result<Option<f64>> {
+    v.get(key)
+        .map(|x| {
+            x.as_f64()
+                .filter(|n| (min..=max).contains(n))
+                .ok_or_else(invalid)
+        })
+        .transpose()
+}
+
+const LIMIT: Duration = Duration::from_secs(660);
+fn rounded(x: f64) -> f64 {
+    (x * 1000.).round() / 1000.
+}
+fn table(columns: &[(&str, &str)], mut rows: Vec<Value>) -> Value {
+    for row in &mut rows {
+        if let Some(obj) = row.as_object_mut() {
+            for value in obj.values_mut() {
+                if value.is_f64()
+                    && let Some(n) = value.as_f64()
+                {
+                    *value = json!(rounded(n));
+                }
+            }
+        }
+    }
+    json!({"columns":columns.iter().map(|(key,title)|json!({"key":key,"title":title})).collect::<Vec<_>>(),"rows":rows})
+}
+
+fn item(label: &str, value: impl Into<Value>) -> Value {
+    json!({"label":label,"value":value.into()})
+}
+
+#[derive(Default)]
+struct Summary {
+    done: Count,
+    success: Count,
+}
+
+struct Task {
+    ctx: Context,
+    commands: platform::Commands,
+    summary: Summary,
+}
+
+impl Task {
+    async fn log(&self, ok: bool, message: String) {
+        self.summary.done.inc();
+        if ok {
+            self.summary.success.inc();
+        }
+        self.ctx
+            .log(if ok { LogLevel::Info } else { LogLevel::Warn }, message)
+            .await
+    }
+}
+
+const ACTIONS: [&str; 7] = [
+    "local_network",
+    "traffic_usage",
+    "dns_lookup",
+    "tcp_check",
+    "tls_inspect",
+    "ping",
+    "traceroute",
+];
+async fn run(ctx: Context, name: &str, input: Value) -> Result {
+    let task = Task {
+        ctx,
+        commands: Default::default(),
+        summary: Summary::default(),
+    };
+    let work = async {
+        if !input.is_object() {
+            return Err(invalid());
+        }
+        match name {
+            "local_network" => traffic::local(&task).await,
+            "traffic_usage" => traffic::usage(&task, &input).await,
+            "dns_lookup" => dns::lookup(&task, &input).await,
+            "tcp_check" => probe::tcp(&task, &input).await,
+            "tls_inspect" => tls::inspect(&task, &input).await,
+            "ping" => icmp::ping(&task, &input).await,
+            "traceroute" => icmp::trace(&task, &input).await,
+            _ => Err(invalid()),
+        }
+    };
+    let (reason, err) = tokio::select! {
+        biased;
+        _ = task.ctx.cancelled() => ("已取消", task.ctx.cancelled_error()),
+        _ = tokio::time::sleep(LIMIT) => ("动作超时", failed("动作超时")),
+        result = work => return result
+    };
+    task.commands.stop().await;
+    task.ctx
+        .log(
+            LogLevel::Info,
+            format!(
+                "{reason}，已完成 {} 次，成功 {} 次",
+                task.summary.done.get(),
+                task.summary.success.get()
+            ),
+        )
+        .await;
+    Err(err)
+}
+
+fn main() -> std::result::Result<(), custos_protocol::Error> {
+    // SDK 仅启用了计时器。所有调用共用插件自己的 I/O 驱动。
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let mut plugin = Plugin::new("custos.netdiag", env!("CARGO_PKG_VERSION"));
+    for name in ACTIONS {
+        let handle = rt.handle().clone();
+        plugin = plugin.action(name, move |ctx, input| {
+            let job = handle.spawn(run(ctx, name, input));
+            async move { job.await.map_err(|_| failed("诊断任务异常"))? }
+        });
+    }
+    let result = plugin.run();
+    rt.shutdown_background();
+    result
+}
+
+#[derive(Default)]
+struct Count(std::sync::atomic::AtomicU32);
+impl Count {
+    fn get(&self) -> u32 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn inc(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn manifest() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let manifest = custos_protocol::Manifest::parse(include_str!("../plugin.toml"))?;
+    assert_eq!(manifest.id, "custos.netdiag");
+    assert_eq!(manifest.version.to_string(), env!("CARGO_PKG_VERSION"));
+    assert_eq!(manifest.actions.len(), ACTIONS.len());
+    for action in manifest.actions {
+        assert!(ACTIONS.contains(&action.id.as_str()) && action.mobile);
+        assert_eq!(action.risk, custos_protocol::Risk::Safe);
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(action.input_schema);
+        let schema: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        assert_eq!(
+            schema["$schema"],
+            "https://json-schema.org/draft/2020-12/schema"
+        );
+    }
+    Ok(())
+}

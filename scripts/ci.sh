@@ -9,7 +9,7 @@ cargo test --workspace --locked
 
 host=$(rustc -vV | sed -n 's/^host: //p')
 installed=$(rustup target list --installed)
-echo "Cross-target Clippy skips custos-core and custosd (SQLite requires a target C compiler)."
+echo "Cross-target Clippy skips custos-core, custosd and custos-netdiag (SQLite and TLS require a target C compiler)."
 for target in x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc; do
     if [[ "$target" == "$host" ]]; then
         continue
@@ -19,5 +19,5 @@ for target in x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-ms
         exit 1
     fi
     echo "Checking $target"
-    cargo clippy --workspace --exclude custos-core --exclude custosd --all-targets --locked --target "$target" -- -D warnings
+    cargo clippy --workspace --exclude custos-core --exclude custosd --exclude custos-netdiag --all-targets --locked --target "$target" -- -D warnings
 done

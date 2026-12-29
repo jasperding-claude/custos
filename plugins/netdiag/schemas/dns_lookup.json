@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "domain": {
+      "title": "域名",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253
+    },
+    "record_type": {
+      "title": "记录类型",
+      "type": "string",
+      "enum": [
+        "A",
+        "AAAA",
+        "CNAME",
+        "MX",
+        "NS",
+        "TXT",
+        "SOA",
+        "PTR",
+        "SRV"
+      ],
+      "default": "A"
+    },
+    "server": {
+      "title": "服务器 IP",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253
+    }
+  },
+  "required": [
+    "domain"
+  ],
+  "additionalProperties": false
+}

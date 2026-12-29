@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "targets": {
+      "title": "目标端口组合",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "properties": {
+          "host": {
+            "title": "主机名或 IP",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253
+          },
+          "port": {
+            "title": "端口",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          }
+        },
+        "required": [
+          "host",
+          "port"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "timeout_ms": {
+      "title": "单次超时（毫秒）",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 60000,
+      "default": 3000
+    },
+    "count": {
+      "title": "探测次数",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "default": 4
+    },
+    "interval_ms": {
+      "title": "间隔（毫秒）",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 60000,
+      "default": 1000
+    },
+    "loss_percent": {
+      "title": "丢失率阈值（%）",
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100,
+      "default": 1
+    },
+    "jitter_percent": {
+      "title": "抖动占平均延迟阈值（%）",
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1000,
+      "default": 50
+    },
+    "jitter_ms": {
+      "title": "抖动阈值（毫秒）",
+      "type": "number",
+      "minimum": 0,
+      "maximum": 60000,
+      "default": 10
+    }
+  },
+  "required": [
+    "targets"
+  ],
+  "additionalProperties": false
+}
