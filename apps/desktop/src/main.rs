@@ -1,0 +1,179 @@
+// 发布版在 Windows 上不显示控制台窗口。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use custos_desktop::{
+    service::{Failure, Response, Result, Service, Status},
+    streams::Streams,
+};
+use futures_util::StreamExt;
+use serde::Serialize;
+use std::{path::PathBuf, time::Duration};
+use tauri::{
+    Manager, State, WebviewUrl, WebviewWindowBuilder,
+    ipc::{Channel, Response as Bytes},
+    webview::{NewWindowResponse, PageLoadEvent},
+};
+
+// 首次执行随包程序时 macOS 的安全扫描可能耗时数秒。
+const START_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[tauri::command]
+async fn service_status(service: State<'_, Service>) -> Result<Status> {
+    Ok(service.status().await)
+}
+
+#[tauri::command]
+async fn service_start(service: State<'_, Service>) -> Result<Status> {
+    service.start().await
+}
+
+#[tauri::command]
+async fn service_stop(service: State<'_, Service>, confirmed: bool) -> Result<Status> {
+    service.stop(confirmed).await
+}
+
+#[tauri::command]
+async fn service_restart(service: State<'_, Service>, confirmed: bool) -> Result<Status> {
+    service.restart(confirmed).await
+}
+
+#[tauri::command]
+async fn api(
+    service: State<'_, Service>,
+    method: String,
+    path: String,
+    body: Option<String>,
+) -> Result<Response> {
+    service.request(&method, &path, body).await
+}
+
+#[derive(Serialize)]
+struct Opened {
+    status: u16,
+    /// 状态码不是 200 时的错误内容。
+    body: String,
+    id: Option<u32>,
+}
+
+/// 数据块按序发往 `channel`，空数据块表示流已结束。
+#[tauri::command]
+async fn open_events(
+    service: State<'_, Service>,
+    streams: State<'_, Streams>,
+    last: Option<String>,
+    channel: Channel<Bytes>,
+) -> Result<Opened> {
+    let page = streams.page();
+    let (status, mut stream) = service.events(last.as_deref()).await?;
+    if status != 200 {
+        let body = stream.concat().await;
+        return Ok(Opened {
+            status,
+            body: String::from_utf8_lossy(&body).into_owned(),
+            id: None,
+        });
+    }
+    let task = tokio::spawn(async move {
+        while let Some(chunk) = stream.next().await {
+            if !chunk.is_empty() && channel.send(Bytes::new(chunk)).is_err() {
+                return;
+            }
+        }
+        let _ = channel.send(Bytes::new(vec![]));
+    });
+    Ok(Opened {
+        status,
+        body: String::new(),
+        id: streams.register(page, task.abort_handle()),
+    })
+}
+
+#[tauri::command]
+fn close_events(streams: State<'_, Streams>, id: u32) {
+    streams.close(id);
+}
+
+/// 仅调试版允许通过环境变量指定目录，供开发和测试使用。
+fn directory(variable: &str) -> Option<PathBuf> {
+    cfg!(debug_assertions)
+        .then(|| std::env::var_os(variable).map(PathBuf::from))
+        .flatten()
+}
+
+fn internal(url: &tauri::Url) -> bool {
+    // macOS、Linux 使用 tauri://localhost，Windows 使用 http://tauri.localhost。
+    matches!(
+        (url.scheme(), url.host_str()),
+        ("tauri", Some("localhost")) | ("http" | "https", Some("tauri.localhost"))
+    )
+}
+
+fn main() -> std::process::ExitCode {
+    let result = tauri::Builder::default()
+        .manage(Streams::default())
+        .setup(|app| {
+            let data = match directory("CUSTOS_DATA_DIR") {
+                Some(path) => path,
+                None => custos_platform::default_data_dir()?,
+            };
+            let runtime = match directory("CUSTOS_RUNTIME_DIR") {
+                Some(path) => path,
+                None => app.path().resource_dir()?.join("runtime"),
+            };
+            let service = Service::new(data, runtime, START_TIMEOUT)
+                .map_err(|Failure { message, .. }| message)?;
+            app.manage(service);
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
+                .title("Custos")
+                .inner_size(1200., 820.)
+                .min_inner_size(375., 480.)
+                .on_navigation(internal)
+                .on_new_window(|_, _| NewWindowResponse::Deny)
+                .on_page_load(|window, payload| {
+                    if payload.event() == PageLoadEvent::Started {
+                        window.state::<Streams>().reset();
+                    }
+                })
+                .build()?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                window.state::<Streams>().reset();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            service_status,
+            service_start,
+            service_stop,
+            service_restart,
+            api,
+            open_events,
+            close_events
+        ])
+        .run(tauri::generate_context!());
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Custos failed to start: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[test]
+fn only_internal_navigation() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    for ok in ["tauri://localhost/", "http://tauri.localhost/#/tasks"] {
+        assert!(internal(&ok.parse()?), "{ok}");
+    }
+    for bad in [
+        "https://example.com/",
+        "http://localhost/",
+        "http://tauri.localhost.evil.com/",
+        "file:///etc/passwd",
+        "tauri://evil/",
+    ] {
+        assert!(!internal(&bad.parse()?), "{bad}");
+    }
+    Ok(())
+}

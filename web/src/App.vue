@@ -17,6 +17,7 @@ onUnmounted(session.start())
       <span class="status" :class="{ error: session.status !== '已连接' }"
         >● {{ session.status }}</span
       >
+      <slot name="actions" />
     </div>
   </header>
   <main class="wrap">

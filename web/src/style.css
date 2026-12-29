@@ -325,3 +325,24 @@ summary { cursor: pointer; color: var(--accent); padding: 8px 0 }
 [data-state="interrupted"] { color: light-dark(#935000, #ffc569) }
 .logs [data-level="warn"] { color: #ffd37b }
 .logs [data-level="error"] { color: #ff9999 }
+.service {
+  max-width: 560px;
+  padding-top: 15vh;
+}
+.notice {
+  margin: 12px auto;
+  color: var(--bad);
+}
+.stop {
+  font-size: 13px;
+  padding: 5px 10px;
+}
+.danger {
+  color: var(--bad);
+  border-color: var(--bad);
+}
+@media (max-width: 640px) {
+  .stop {
+    order: 4;
+  }
+}

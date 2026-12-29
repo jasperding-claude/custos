@@ -6,9 +6,11 @@ import {
   type Transport,
 } from './api'
 import { stringify } from 'lossless-json'
-async function checked(path: string, init?: RequestInit) {
+/** 与 fetch 语义相同，path 不含 /api/ 前缀。桌面端由 Rust 侧转发。 */
+export type Fetcher = (path: string, init?: RequestInit) => Promise<Response>
+async function checked(send: Fetcher, path: string, init?: RequestInit) {
   try {
-    const response = await fetch('/api/' + path, init)
+    const response = await send(path, init)
     if (response.ok) return response
     const detail = (await response.json().catch(() => null))?.error
     throw new ApiError(
@@ -23,8 +25,12 @@ async function checked(path: string, init?: RequestInit) {
     throw new ApiError(0, 'offline', '无法连接服务')
   }
 }
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await checked(path, init)
+async function request<T>(
+  send: Fetcher,
+  path: string,
+  init?: RequestInit,
+): Promise<T> {
+  const response = await checked(send, path, init)
   try {
     const raw = await response.text()
     return (raw ? decode(raw) : undefined) as T
@@ -65,7 +71,7 @@ export function parser(dispatch: (id: string, data: string) => void) {
     }
   }
 }
-export function subscribe(observer: Observer) {
+function subscribe(send: Fetcher, observer: Observer) {
   let cursor: string | undefined,
     stopped = false,
     resetting = false,
@@ -90,7 +96,7 @@ export function subscribe(observer: Observer) {
       }
     })
     try {
-      const response = await checked('events', {
+      const response = await checked(send, 'events', {
         signal: controller.signal,
         headers: cursor ? { 'Last-Event-ID': cursor } : {},
       })
@@ -151,18 +157,22 @@ export function subscribe(observer: Observer) {
     globalThis.document?.removeEventListener('visibilitychange', resume)
   }
 }
-export const http: Transport = {
-  plugins: () => request('plugins'),
-  tasks: (before) => request('tasks' + (before ? '?before=' + before : '')),
-  task: (id) => request('tasks/' + id),
-  create: (plugin, action, input) =>
-    request('tasks', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: stringify({ plugin, action, input }),
-    }),
-  cancel: (id) => request('tasks/' + id + '/cancel', { method: 'POST' }),
-  history: (id, after, limit) =>
-    request('tasks/' + id + '/events?after=' + after + '&limit=' + limit),
-  subscribe,
+export function createTransport(send: Fetcher): Transport {
+  return {
+    plugins: () => request(send, 'plugins'),
+    tasks: (before) =>
+      request(send, 'tasks' + (before ? '?before=' + before : '')),
+    task: (id) => request(send, 'tasks/' + id),
+    create: (plugin, action, input) =>
+      request(send, 'tasks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: stringify({ plugin, action, input }),
+      }),
+    cancel: (id) => request(send, 'tasks/' + id + '/cancel', { method: 'POST' }),
+    history: (id, after, limit) =>
+      request(send, 'tasks/' + id + '/events?after=' + after + '&limit=' + limit),
+    subscribe: (observer) => subscribe(send, observer),
+  }
 }
+export const http = createTransport((path, init) => fetch('/api/' + path, init))

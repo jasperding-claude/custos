@@ -22,8 +22,16 @@ const router = createRouter({
     },
   ],
 })
-createApp(App)
-  .provide(transport, http)
-  .use(createPinia())
-  .use(router)
-  .mount('#app')
+async function start() {
+  // 桌面端的代码单独打包，浏览器不加载。
+  const desktop =
+    '__TAURI_INTERNALS__' in window
+      ? await Promise.all([import('./desktop'), import('./Desktop.vue')])
+      : undefined
+  createApp(desktop ? desktop[1].default : App)
+    .provide(transport, desktop ? desktop[0].transport : http)
+    .use(createPinia())
+    .use(router)
+    .mount('#app')
+}
+void start()
