@@ -9,6 +9,10 @@ Claude 负责规划与审核，Codex 负责代码实施，所有变更走 PR。�
 - 只为当前阶段写详细任务单，后续阶段在 `docs/roadmap.md` 保留概要。
 - 协议或架构变更先改文档，再派生任务。
 
+## 启动 Codex
+
+一律通过 `scripts/codex.sh` 启动，它读取环境变量 `CLAUDE_EFFORT`，使 Codex 的推理深度与 Claude 当前一致。不要在 Codex 配置或命令中写死推理深度。
+
 ## 审核
 
 按以下顺序检查 PR：
