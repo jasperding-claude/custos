@@ -33,7 +33,20 @@ input_schema = "schemas/tcp_check.json"
 result_view = "table"          # table | keyvalue | chart | text | topology
 mobile = true                  # 缺省 false
 # implements = "backup.create/v1"  可选，标准能力
+# connection = true                 可选，执行时需要选择一个连接（第二阶段）
+# preview = "restore_preview"       可选，危险动作执行前用于展示影响范围的安全动作
 ```
+
+需要连接的插件另外声明连接的结构：
+
+```toml
+[connection]
+schema = "schemas/connection.json"
+test = "test_connection"       # 用于测试连接的安全动作
+```
+
+- 连接 schema 中标记 `"writeOnly": true` 的字段为**敏感字段**，只能是顶层字符串。核心将其与其他字段分开、加密保存，任何接口都不返回其内容。
+- `preview` 指向的动作须为 `safe`，与原动作使用相同的输入 schema。
 
 - 插件和动作的 `id` 只允许小写字母、数字、`.`、`_`、`-`，须以字母开头，且不得以 `.` 结尾。
 - `version` 须为合法的语义化版本（SemVer 2.0），它与 `id` 一起构成安装目录名。
@@ -98,7 +111,15 @@ mobile = true                  # 缺省 false
 ```
 
 - 动作结束时才响应 `{"output":{…}}`；同一插件可并发执行多个调用。
-- `connection` 供需要连接的插件使用，结构在第二阶段定义，其中的敏感字段不得写入日志。
+- `connection` 仅在动作声明 `connection = true` 时提供，否则为 `null`。敏感字段只出现在 `secrets` 与 `staged` 中，不得写入日志、错误、结果或命令行参数：
+
+```json
+{"id":3,"name":"生产库","config":{"host":"10.0.0.8","port":3306,"user":"ops"},
+ "secrets":{"password":"…"},"staged":null}
+```
+
+- `staged` 仅用于改密码：核心先把新的敏感字段加密暂存，再随调用一并传给插件。
+- `workspace` 为核心分配给本次任务的空目录，仅在动作实现了产出或读取文件的标准能力时提供；`artifacts` 为只读的输入文件。见下文「标准能力」。
 
 ### `action.cancel`（通知）
 
@@ -118,6 +139,33 @@ stdin 关闭表示核心已退出，插件按同样方式清理后自行退出�
 - `task.log`：`{"task_id","level":"debug|info|warn|error","message"}`
 
 某任务的通知必须先于该任务的响应发出；响应之后到达的通知被丢弃。
+
+## 标准能力
+
+动作以 `implements` 声明遵循某个约定，核心据此复用调度、清理和凭据管理，不识别具体产品。约定只增加字段，不兼容的变化使用新的版本号。
+
+### `backup.create/v1`
+
+- 核心提供 `workspace`。插件只在其中写文件，成功时返回：
+
+```json
+{"artifacts":[{"path":"shop.sql.gz","sha256":"…","size":1048576}],
+ "summary":{"databases":["shop"],"server_version":"8.0.46","tool":"mysqldump 8.0.46"}}
+```
+
+- `path` 相对 `workspace`。核心核对路径、大小和校验值后才登记为备份；失败、取消或核对不符时删除整个目录。
+- 输出须同时满足该动作的 `result_view`，附加字段不影响展示。
+
+### `backup.restore/v1`
+
+- 输入 schema 中有一个标记 `"format":"custos-backup"` 的整数字段，值为备份编号。核心核对备份属于同一插件且校验值一致，然后以 `artifacts`（绝对路径、校验值、大小、创建时的 `summary`）传给插件。
+- 须为 `dangerous`，并声明 `preview`。
+
+### `credential.rotate/v1`
+
+- 输入不含新密码。新密码由核心暂存并通过 `connection.staged` 提供。
+- 插件修改密码后，**必须用新密码重新登录验证成功**才能返回成功。核心随后用暂存值替换当前值。
+- 任何其他结果都不代表密码没有改变。核心同时保留新旧两份，并把连接标为「待确认」，由用户分别测试后选定。
 
 ## 错误
 
