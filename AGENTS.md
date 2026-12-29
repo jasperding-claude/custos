@@ -29,7 +29,7 @@ Custos 是项目现场运维工具。本文件面向代码实施者（Codex）�
 - 认识具体产品（MySQL、Redis 等）的代码只能放在 `plugins/`，核心只放通用机制。
 - 插件只依赖 `custos-protocol` 与 `custos-plugin-sdk`，不得依赖 `custos-core`。
 - 界面只能通过 HTTP + SSE 访问核心，业务逻辑不得写进 Tauri command。
-- 操作系统差异集中在 `custos-platform`，其他 crate 不写 `#[cfg(windows)]` 等条件编译（测试除外）。
+- 操作系统差异集中在 `custos-platform`，其他 crate 不写 `#[cfg(windows)]` 等条件编译（测试除外）。插件不依赖 `custos-platform`，自身的系统差异集中在该插件的 `platform` 模块。
 - 密码等敏感值不得出现在命令行参数、日志、错误信息、事件或 `Debug` 输出中。
 - 插件的 stdout 只用于协议消息，日志走协议或 stderr。
 
