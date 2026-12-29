@@ -1,0 +1,68 @@
+id = "custos.netdiag"
+name = "网络诊断"
+version = "0.1.0"
+protocol = 0
+
+[entry]
+linux-x86_64 = "bin/custos-netdiag"
+linux-aarch64 = "bin/custos-netdiag"
+macos-aarch64 = "bin/custos-netdiag"
+macos-x86_64 = "bin/custos-netdiag"
+windows-x86_64 = "bin/custos-netdiag.exe"
+
+[[actions]]
+id = "local_network"
+title = "本机网络"
+risk = "safe"
+input_schema = "schemas/local_network.json"
+result_view = "keyvalue"
+mobile = true
+
+[[actions]]
+id = "traffic_usage"
+title = "网卡流量"
+risk = "safe"
+input_schema = "schemas/traffic_usage.json"
+result_view = "table"
+mobile = true
+
+[[actions]]
+id = "dns_lookup"
+title = "域名解析"
+risk = "safe"
+input_schema = "schemas/dns_lookup.json"
+result_view = "table"
+mobile = true
+
+[[actions]]
+id = "tcp_check"
+title = "端口检测"
+risk = "safe"
+input_schema = "schemas/tcp_check.json"
+result_view = "table"
+mobile = true
+
+[[actions]]
+id = "tls_inspect"
+title = "TLS 证书检查"
+risk = "safe"
+input_schema = "schemas/tls_inspect.json"
+result_view = "keyvalue"
+mobile = true
+
+[[actions]]
+id = "ping"
+title = "连通性检测"
+risk = "safe"
+input_schema = "schemas/ping.json"
+result_view = "table"
+mobile = true
+
+[[actions]]
+id = "traceroute"
+title = "路由追踪"
+risk = "safe"
+input_schema = "schemas/traceroute.json"
+result_view = "table"
+mobile = true
+

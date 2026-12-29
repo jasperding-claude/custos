@@ -1,0 +1,43 @@
+[package]
+name = "custos-netdiag"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+custos-plugin-sdk.workspace = true
+custos-protocol.workspace = true
+serde_json.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tokio = { workspace = true, features = ["time", "macros", "rt-multi-thread", "process", "net", "fs"] }
+
+[lints]
+workspace = true
+
+[dependencies.tokio-rustls]
+version = "0.26"
+default-features = false
+features = ["ring", "tls12"]
+
+[dependencies.hickory-resolver]
+version = "0.26.4"
+default-features = false
+features = ["system-config", "tokio"]
+
+[dependencies.sysinfo]
+version = "0.37"
+default-features = false
+features = ["network"]
+
+[dependencies.webpki-roots]
+version = "1"
+
+[dependencies.x509-parser]
+version = "0.18"
+features = ["verify"]
+
+[dependencies.encoding_rs]
+version = "0.8"
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
