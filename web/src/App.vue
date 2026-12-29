@@ -12,7 +12,9 @@ onUnmounted(session.start())
       <RouterLink class="brand" to="/">◈ Custos</RouterLink>
       <nav :class="{ open }" @click="open = false">
         <RouterLink to="/">插件与动作</RouterLink
-        ><RouterLink to="/tasks">任务记录</RouterLink>
+        ><RouterLink to="/connections">连接</RouterLink
+        ><RouterLink to="/tasks">任务记录</RouterLink
+        ><RouterLink to="/audit">审计</RouterLink>
       </nav>
       <span class="status" :class="{ error: session.status !== '已连接' }"
         >● {{ session.status }}</span

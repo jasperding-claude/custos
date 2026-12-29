@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { http, parser } from './http'
+import { createTransport, http, parser } from './http'
 import { ApiError } from './api'
 const encode = (s: string) => new TextEncoder().encode(s)
 it('逐字节切开 UTF-8、CRLF、心跳和多行数据', () => {
@@ -105,6 +105,23 @@ it('统一请求错误并保留 JSON Pointer', async () => {
     ),
   )
   await expect(http.create('p', 'a', {})).rejects.toEqual(
-    new ApiError(422, 'invalid_input', '无效', '/a', 'minimum'),
+    new ApiError(422, 'invalid_input', '无效', '/a', 'minimum', {
+      message: '无效',
+      code: 'invalid_input',
+      path: '/a',
+      rule: 'minimum',
+    } as object),
   )
+})
+it('查询参数只含已设置的条件', async () => {
+  const send = vi.fn(async () => new Response('{}'))
+  const api = createTransport(send)
+  await api.tasks()
+  await api.tasks(3, 1)
+  await api.audit({ event: 'task.created', connection_id: undefined })
+  expect(send.mock.calls.map((c) => (c as unknown[])[0])).toEqual([
+    'tasks',
+    'tasks?before=3&connection_id=1',
+    'audit?event=task.created',
+  ])
 })

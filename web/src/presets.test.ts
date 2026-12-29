@@ -75,10 +75,10 @@ it('保存、更新与另存为', async () => {
   await click('保存')
   expect(api.createPreset).toHaveBeenCalledWith({
     name: '机房', plugin: 'p', action: 'a', input: { x: 1 },
-  })
+  }, undefined)
   read.mockReturnValue({ x: 2 })
   await click('更新')
-  expect(api.updatePreset).toHaveBeenLastCalledWith(2, 1, '机房', { x: 2 })
+  expect(api.updatePreset).toHaveBeenLastCalledWith(2, 1, '机房', { x: 2 }, undefined)
   await type('[aria-label="配置名称"]', '机房 B')
   await click('保存')
   expect(stored.map((p) => p.name)).toEqual(['其他动作的配置', '机房', '机房 B'])
@@ -95,7 +95,7 @@ it('他人修改后更新会被拒绝，重新载入后可以保存', async () =
   await click('更新')
   expect(root.textContent).toContain('配置已被修改')
   await click('载入')
-  expect(loaded).toHaveBeenLastCalledWith({ x: 9 })
+  expect(loaded).toHaveBeenLastCalledWith({ x: 9 }, undefined)
   await click('更新')
   expect(root.textContent).toContain('已保存')
 })

@@ -20,7 +20,7 @@ export const labels: Record<string, string> = {
 export const useSession = defineStore('session', () => {
   const api = inject(transport)!
   const catalog = shallowRef<Catalog>(),
-    repeat = shallowRef<Pick<Task, 'plugin' | 'action' | 'input'>>()
+    repeat = shallowRef<Pick<Task, 'plugin' | 'action' | 'input' | 'connection_id'>>()
   const status = ref<Connection>('连接中'),
     epoch = ref(0),
     reset = ref(0),
@@ -62,7 +62,33 @@ export const useSession = defineStore('session', () => {
     listeners.add(fn)
     return () => listeners.delete(fn)
   }
+  /** 等待任务结束。alive 返回 false 后放弃等待，返回 undefined。 */
+  async function settled(id: number, alive: () => boolean) {
+    let changed = false
+    let wake: (() => void) | undefined
+    const stop = listen((e) => {
+      if (e.task_id !== id || e.kind !== 'state') return
+      changed = true
+      wake?.()
+    })
+    try {
+      while (alive()) {
+        changed = false
+        const task = await api.task(id)
+        if (task.ended_at) return alive() ? task : undefined
+        // 事件流可能正在重连，因此仍定时查询。
+        if (!changed)
+          await new Promise<void>((resolve) => {
+            wake = resolve
+            setTimeout(resolve, 2000)
+          })
+      }
+    } finally {
+      stop()
+    }
+  }
   return {
+    settled,
     api,
     catalog,
     repeat,

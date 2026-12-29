@@ -58,11 +58,13 @@ test = "test_connection"       # 用于测试连接的安全动作
 
 | 值 | 输出结构 |
 |---|---|
-| `table` | `{"columns":[{"key","title"}],"rows":[{…}]}`，可选 `notes`（字符串数组，显示在表格下方） |
+| `table` | `{"columns":[{"key","title"}],"rows":[{…}]}`，可选 `notes`（字符串数组，显示在表格下方）；行内可选 `actions` 见下文 |
 | `keyvalue` | `{"items":[{"label","value"}]}` |
 | `chart` | `{"series":[{"name","points":[[毫秒时间戳, 数值]]}]}` |
 | `text` | `{"text":"…"}` |
 | `topology` | 见下文「网络图」（T010 起支持） |
+
+表格的行可带 `actions`：`[{"id":"kill_session","input":{…}}]`，`id` 为同一插件的动作。界面在该行提供进入该动作的按钮，并填好 `input` 和当前连接，用户仍须自行执行或确认。
 
 ### 网络图
 

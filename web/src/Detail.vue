@@ -132,7 +132,10 @@ import StateLabel from './StateLabel.vue'
       </div>
       <small
         >{{ task.plugin }} · {{ task.plugin_version }} /
-        {{ new Date(task.created_at).toLocaleString() }}</small
+        {{ new Date(task.created_at).toLocaleString()
+        }}<template v-if="task.connection_name">
+          / 连接：{{ task.connection_name }}</template
+        ></small
       >
       <template v-if="progress"
         ><p>
@@ -158,7 +161,7 @@ import StateLabel from './StateLabel.vue'
     </section>
     <section v-if="task.state === 'succeeded'" class="panel">
       <h2>执行结果</h2>
-      <Result :view="action?.result_view" :data="task.result" :logs="entries" />
+      <Result :view="action?.result_view" :data="task.result" :logs="entries" :source="task" />
     </section>
     <section class="panel">
       <h2>实时日志</h2>

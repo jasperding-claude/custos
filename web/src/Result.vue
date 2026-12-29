@@ -1,11 +1,35 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { isLosslessNumber } from 'lossless-json'
-import { pretty, type Entry } from './api'
+import { useRouter } from 'vue-router'
+import { pretty, type Entry, type Task } from './api'
+import { useSession } from './session'
 import { object } from './schema'
 import { isGraph } from './topology'
 import TopologyResult from './TopologyResult.vue'
-const props = defineProps<{ view?: string; data: unknown; logs?: Entry[] }>()
+const props = defineProps<{
+  view?: string
+  data: unknown
+  logs?: Entry[]
+  /** 产生此结果的任务，用于从表格行进入后续动作。 */
+  source?: Pick<Task, 'plugin' | 'connection_id'>
+}>()
+const session = useSession(),
+  router = useRouter()
+/** 行内可用的后续动作，忽略不存在的动作。 */
+function actions(row: Record<string, unknown>) {
+  if (!props.source || !Array.isArray(row.actions)) return []
+  const known = session.catalog?.plugins.find((p) => p.id === props.source!.plugin)
+  return row.actions.flatMap((a) => {
+    const action = object(a) && known?.actions.find((x) => x.id === a.id)
+    return action ? [{ action, input: a.input }] : []
+  })
+}
+function follow(id: string, input: unknown) {
+  const { plugin, connection_id } = props.source!
+  session.repeat = { plugin, action: id, input, connection_id }
+  void router.push('/action/' + plugin + '/' + id)
+}
 function cell(v: unknown) {
   return (
     v === null ||
@@ -125,6 +149,11 @@ const result = computed(() => {
     } as const
   }
 })
+const followed = computed(
+  () =>
+    result.value?.type === 'table' &&
+    result.value.rows.some((r) => actions(r).length),
+)
 </script>
 <template>
   <pre v-if="!result">{{ pretty(data) }}</pre>
@@ -147,12 +176,24 @@ const result = computed(() => {
       <thead>
         <tr>
           <th v-for="c in result.columns" :key="c.key">{{ c.title }}</th>
+          <th v-if="followed">操作</th>
         </tr>
       </thead>
       <tbody>
         <tr v-for="(row, i) in result.rows" :key="i">
           <td v-for="c in result.columns" :key="c.key" :data-label="c.title">
             <span class="cell">{{ Object.hasOwn(row, c.key) ? display(row[c.key], c.key) : "—" }}</span>
+          </td>
+          <td v-if="followed" :data-label="actions(row).length ? '操作' : undefined">
+            <button
+              v-for="a in actions(row)"
+              :key="a.action.id"
+              type="button"
+              :class="{ danger: a.action.risk === 'dangerous' }"
+              @click="follow(a.action.id, a.input)"
+            >
+              {{ a.action.title }}
+            </button>
           </td>
         </tr>
       </tbody>

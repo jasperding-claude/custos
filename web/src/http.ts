@@ -19,6 +19,7 @@ async function checked(send: Fetcher, path: string, init?: RequestInit) {
       detail?.message ?? '服务请求失败',
       detail?.path,
       detail?.rule,
+      detail ?? {},
     )
   } catch (e) {
     if (e instanceof ApiError) throw e
@@ -157,6 +158,12 @@ function subscribe(send: Fetcher, observer: Observer) {
     globalThis.document?.removeEventListener('visibilitychange', resume)
   }
 }
+function query(values: Record<string, string | number | undefined>) {
+  const parts = Object.entries(values)
+    .filter(([, v]) => v !== undefined && v !== '')
+    .map(([k, v]) => k + '=' + encodeURIComponent(v!))
+  return parts.length ? '?' + parts.join('&') : ''
+}
 export function createTransport(send: Fetcher): Transport {
   const json = (method: string, body: unknown) => ({
     method,
@@ -165,24 +172,51 @@ export function createTransport(send: Fetcher): Transport {
   })
   return {
     plugins: () => request(send, 'plugins'),
-    tasks: (before) =>
-      request(send, 'tasks' + (before ? '?before=' + before : '')),
+    tasks: (before, connection_id) =>
+      request(send, 'tasks' + query({ before, connection_id })),
     task: (id) => request(send, 'tasks/' + id),
-    create: (plugin, action, input) =>
-      request(send, 'tasks', json('POST', { plugin, action, input })),
+    create: (plugin, action, input, connection_id, confirm) =>
+      request(
+        send,
+        'tasks',
+        json('POST', { plugin, action, input, connection_id, confirm }),
+      ),
     cancel: (id) => request(send, 'tasks/' + id + '/cancel', { method: 'POST' }),
     history: (id, after, limit) =>
       request(send, 'tasks/' + id + '/events?after=' + after + '&limit=' + limit),
     presets: () => request(send, 'presets'),
     preset: (id) => request(send, 'presets/' + id),
-    createPreset: (content) =>
-      request(send, 'presets', json('POST', content)),
-    updatePreset: (id, version, name, input) =>
-      request(send, 'presets/' + id, json('PUT', { version, name, input })),
+    createPreset: (content, connection_id) =>
+      request(send, 'presets', json('POST', { ...content, connection_id })),
+    updatePreset: (id, version, name, input, connection_id) =>
+      request(
+        send,
+        'presets/' + id,
+        json('PUT', { version, name, input, connection_id }),
+      ),
     deletePreset: (id, version) =>
       request(send, 'presets/' + id + '?version=' + version, {
         method: 'DELETE',
       }),
+    connections: () => request(send, 'connections'),
+    connection: (id) => request(send, 'connections/' + id),
+    createConnection: (draft) =>
+      request(send, 'connections', json('POST', draft)),
+    updateConnection: (id, version, { name, config, secrets }) =>
+      request(
+        send,
+        'connections/' + id,
+        json('PUT', { version, name, config, secrets }),
+      ),
+    deleteConnection: (id, version) =>
+      request(send, 'connections/' + id + '?version=' + version, {
+        method: 'DELETE',
+      }),
+    testConnection: (id) =>
+      request(send, 'connections/' + id + '/test', { method: 'POST' }),
+    testDraft: (draft, id) =>
+      request(send, 'connections/test', json('POST', { ...draft, id })),
+    audit: (filter) => request(send, 'audit' + query({ ...filter })),
     subscribe: (observer) => subscribe(send, observer),
   }
 }

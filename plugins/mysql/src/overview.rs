@@ -67,7 +67,7 @@ pub async fn test(db: &mut Db) -> Result {
     let latency = times.get(1).copied().unwrap_or_default().as_secs_f64() * 1000.;
     Ok(json!({"items":[
         item("结果", "连接成功"),
-        item("版本", format!("{}（{}）", db.version, text(who, 2).unwrap_or_default())),
+        item("版本", format!("{}（{}）", db.version, text(who, 2).unwrap_or_default().trim_matches(['(', ')']))),
         item("登录账号", text(who, 1)),
         item("匹配的权限账号", text(who, 0)),
         item("加密", encryption(db, cipher)),

@@ -428,6 +428,8 @@ async fn shutdown(State(app): State<Shared>) -> Status {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Page {
+    /// 仅用于任务列表。
+    connection_id: Option<i64>,
     before: Option<i64>,
     after: Option<i64>,
     limit: Option<u32>,
@@ -456,7 +458,13 @@ async fn list(State(app): State<Shared>, Query(p): Query<Page>) -> Reply<Respons
     else {
         return Ok(framework(Status::BAD_REQUEST));
     };
-    Ok(page(app.engine.list(p.before, n + 1).await?, n, |t| t.id))
+    Ok(page(
+        app.engine
+            .list_for(p.connection_id, p.before, n + 1)
+            .await?,
+        n,
+        |t| t.id,
+    ))
 }
 
 async fn audit(

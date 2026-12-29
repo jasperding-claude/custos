@@ -74,7 +74,8 @@ pub async fn list(db: &mut Db, input: &Value) -> Result {
             json!({
                 "id": count(r, 0), "user": text(r, 1), "host": text(r, 2), "db": text(r, 3),
                 "command": text(r, 4), "seconds": count(r, 5), "state": text(r, 6),
-                "statement": statement, "truncated": truncated
+                "statement": statement, "truncated": truncated,
+                "actions": kill_action(count(r, 0), text(r, 1), text(r, 2))
             })
         })
         .collect();
@@ -92,6 +93,20 @@ pub async fn list(db: &mut Db, input: &Value) -> Result {
         rows,
         notes,
     ))
+}
+
+/// 供界面从结果行直接进入终止会话，并填好需要核对的三项。
+fn kill_action(id: Option<u64>, user: Option<String>, host: Option<String>) -> Value {
+    match (id, user, host) {
+        (Some(id), Some(user), Some(host)) if !system(&user) && !host.is_empty() => {
+            json!([{"id":"kill_session","input":{"session_id":id,"user":user,"host":host}}])
+        }
+        _ => json!([]),
+    }
+}
+
+fn system(user: &str) -> bool {
+    matches!(user, "system user" | "event_scheduler")
 }
 
 /// 无法判断时按没有处理，提示中写明“可能”。通过角色授予的权限不在此表中。
@@ -149,7 +164,8 @@ pub async fn locks(db: &mut Db) -> Result {
                         "waiting_host": text(r, 2), "seconds": count(r, 3), "object": text(r, 4),
                         "blocking_id": count(r, 5), "blocking_user": text(r, 6),
                         "blocking_host": text(r, 7), "blocking_seconds": count(r, 8),
-                        "statement": statement, "truncated": truncated
+                        "statement": statement, "truncated": truncated,
+                        "actions": kill_action(count(r, 5), text(r, 6), text(r, 7))
                     })
                 }));
                 if kind == "元数据锁" && !found.is_empty() {
@@ -291,11 +307,7 @@ pub async fn check(db: &mut Db, input: &Value) -> Result {
             "不能终止本次操作自身的会话",
         ));
     }
-    if matches!(
-        session["user"].as_str(),
-        Some("system user" | "event_scheduler")
-    ) || session["command"] == "Daemon"
-    {
+    if session["user"].as_str().is_some_and(system) || session["command"] == "Daemon" {
         return Err(Fault::new("session_protected", "不能终止服务端的系统线程"));
     }
     if !same(&session, input) {
