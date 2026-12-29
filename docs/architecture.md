@@ -70,6 +70,9 @@ plugins/              各产品插件
 - 状态：`queued → running → succeeded | failed | cancelled | interrupted`。排队中的任务可直接进入 `cancelled`。
 - custosd 重启后，遗留的 `running` 任务标记为 `interrupted`，不自动重跑。
 - 任务状态、进度和日志写入 `events` 表，以自增 `id` 作为 SSE 事件 ID；重连时按 `Last-Event-ID` 补发。
+- `cancelled` 只用于用户取消且插件确认中止。取消超时、插件被强制终止时结果未知，记为 `failed` 并说明原因。
+- custosd 正常退出时，插件在清理期内返回的真实结果照常记录；因退出而中止的任务记为 `interrupted`，排队任务保留到下次启动。
+- 任务输入随任务落库，因此**敏感值不得通过输入传递**，第二阶段起由凭据引用提供。数据库文件仅当前用户可读写。
 - 高频指标不入 `events` 表，推送时不带 ID，断线不补发。
 - 每个页面只建一条 SSE 连接，按主题区分内容。
 - 页面加载历史事件时，先订阅 SSE，再拉取历史，最后按事件 ID 去重，避免两步之间漏事件。
