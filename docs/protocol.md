@@ -30,7 +30,7 @@ id = "tcp_check"
 title = "端口检测"
 risk = "safe"                  # safe | caution | dangerous
 input_schema = "schemas/tcp_check.json"
-result_view = "table"          # table | keyvalue | chart | text
+result_view = "table"          # table | keyvalue | chart | text | topology
 mobile = true                  # 缺省 false
 # implements = "backup.create/v1"  可选，标准能力
 ```
@@ -49,6 +49,26 @@ mobile = true                  # 缺省 false
 | `keyvalue` | `{"items":[{"label","value"}]}` |
 | `chart` | `{"series":[{"name","points":[[毫秒时间戳, 数值]]}]}` |
 | `text` | `{"text":"…"}` |
+| `topology` | 见下文「网络图」（T010 起支持） |
+
+### 网络图
+
+`topology` 结果与网络图输入共用同一结构：
+
+```json
+{
+  "nodes": [{"id":"local","label":"本机","address":"10.0.0.5","kind":"local"}],
+  "edges": [{
+    "id":"e1","source":"local","target":"db","protocol":"tcp","port":5432,
+    "status":"ok","metrics":{"loss_percent":0,"avg_ms":1.2,"p95_ms":2.0,"jitter_ms":0.3},
+    "message":""
+  }]
+}
+```
+
+- `kind`：`local`、`host`、`gateway`、`hop`。`address` 可缺省，例如不响应的路由跳。
+- `status`：`ok`、`unstable`、`failed`、`unverified`；作为输入时省略 `status` 与 `metrics`。
+- 输入 schema 中标记 `"format":"custos-topology"` 的字段，由前端以网络图编辑器呈现，不支持时退化为 JSON 编辑框。
 
 ## 方法：核心 → 插件
 
