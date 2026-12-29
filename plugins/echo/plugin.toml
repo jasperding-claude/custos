@@ -1,0 +1,38 @@
+id = "custos.echo"
+name = "回显示例"
+version = "0.1.0"
+protocol = 0
+
+[entry]
+linux-x86_64 = "bin/custos-echo"
+macos-aarch64 = "bin/custos-echo"
+macos-x86_64 = "bin/custos-echo"
+windows-x86_64 = "bin/custos-echo.exe"
+
+[[actions]]
+id = "echo"
+title = "回显"
+risk = "safe"
+input_schema = "schemas/echo.json"
+result_view = "text"
+
+[[actions]]
+id = "count"
+title = "计数"
+risk = "safe"
+input_schema = "schemas/count.json"
+result_view = "text"
+
+[[actions]]
+id = "crash"
+title = "异常退出"
+risk = "dangerous"
+input_schema = "schemas/crash.json"
+result_view = "text"
+
+[[actions]]
+id = "hang"
+title = "挂起"
+risk = "dangerous"
+input_schema = "schemas/hang.json"
+result_view = "text"
