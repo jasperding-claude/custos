@@ -1,4 +1,9 @@
 //! 持久化任务队列。时间戳为 Unix 毫秒，游标不包含当前位置。
+mod audit;
+pub use audit::{AuditEntry, AuditFilter, DEFAULT_AUDIT_DAYS};
+mod confirm;
+pub use confirm::Confirmation;
+use custos_protocol::Risk;
 mod connections;
 pub(crate) use connections::needed as needs_connection;
 mod crypto;
@@ -25,6 +30,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum TaskError {
+    #[error("危险动作需要有效确认")]
+    ConfirmationRequired(&'static str),
     #[error("找不到插件或动作")]
     Unknown,
     #[error("输入字段 {path} 不符合规则 {rule}")]
@@ -109,6 +116,10 @@ pub struct TaskSummary {
 
 #[derive(Serialize)]
 pub struct Task {
+    #[serde(skip)]
+    risk: Option<String>,
+    #[serde(skip)]
+    connection_version: Option<i64>,
     #[serde(flatten)]
     pub summary: TaskSummary,
     pub input: Value,
@@ -184,19 +195,35 @@ pub struct TaskEngine {
     stop: watch::Sender<bool>,
 }
 
+type Clock = Arc<dyn Fn() -> (i64, i64) + Send + Sync>;
+
+fn system_clock() -> Clock {
+    let origin = std::time::Instant::now();
+    Arc::new(move || {
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        (wall.as_millis() as i64, origin.elapsed().as_millis() as i64)
+    })
+}
+
+struct Submission {
+    plugin: String,
+    version: String,
+    action: String,
+    input: Value,
+    connection_id: Option<i64>,
+    transient: Option<Box<Credentials>>,
+    risk: Risk,
+    title: String,
+    preview: Option<String>,
+    test: bool,
+    confirm: Option<Confirmation>,
+}
+
 enum Request {
-    Connection(
-        Box<connections::Edit>,
-        oneshot::Sender<Result<SavedConnection>>,
-    ),
-    Create(
-        String,
-        String,
-        Box<InvokeParams>,
-        Option<i64>,
-        Option<Box<Credentials>>,
-        oneshot::Sender<Result<Task>>,
-    ),
+    Connection(connections::Edit, oneshot::Sender<Result<SavedConnection>>),
+    Create(Box<Submission>, oneshot::Sender<Result<Task>>),
     Cancel(i64, oneshot::Sender<Result<()>>),
     Preset(Box<Change>, oneshot::Sender<Result<Preset>>),
 }
@@ -224,6 +251,8 @@ impl TaskEngine {
             concurrency,
             retry_limit,
             Arc::new(KeyStore::default_for(dir)),
+            DEFAULT_AUDIT_DAYS,
+            system_clock(),
         )
         .await
     }
@@ -234,7 +263,26 @@ impl TaskEngine {
         concurrency: Option<usize>,
         provider: Arc<dyn KeyProvider>,
     ) -> Result<Self> {
-        Self::initialize(path, host, concurrency, Duration::from_secs(30), provider).await
+        Self::open_with_retention(path, host, concurrency, provider, DEFAULT_AUDIT_DAYS).await
+    }
+
+    pub async fn open_with_retention(
+        path: &Path,
+        host: Arc<PluginHost>,
+        concurrency: Option<usize>,
+        provider: Arc<dyn KeyProvider>,
+        days: u32,
+    ) -> Result<Self> {
+        Self::initialize(
+            path,
+            host,
+            concurrency,
+            Duration::from_secs(30),
+            provider,
+            days,
+            system_clock(),
+        )
+        .await
     }
 
     async fn initialize(
@@ -243,12 +291,16 @@ impl TaskEngine {
         concurrency: Option<usize>,
         retry_limit: Duration,
         provider: Arc<dyn KeyProvider>,
+        days: u32,
+        clock: Clock,
     ) -> Result<Self> {
         let limit = concurrency.unwrap_or(4);
         if limit == 0 {
             return Err(TaskError::InvalidConcurrency);
         }
         let (mut store, readers) = Store::open(path).await?;
+        store.clock = clock;
+        store.cleanup(days).await?;
         store.recover().await?;
         let keys = Arc::new(crypto::Keys::new(&mut store.db, provider).await?);
         let (requests, inbox) = mpsc::channel(32);
@@ -272,9 +324,12 @@ impl TaskEngine {
                 retry_limit,
                 closing: closing.clone(),
             };
-            let result = runner.run(inbox, closing, limit).await;
+            let mut result = runner.run(inbox, closing, limit, days).await;
             // 写失败时先释放事件接收端，再等插件退出。遗留 running 由下次启动恢复。
             runner.host.shutdown().await;
+            if result.is_ok() {
+                result = runner.persist(async |db| db.stopped().await).await;
+            }
             let closed = runner.store.db.close().await;
             runner
                 .store
@@ -300,7 +355,17 @@ impl TaskEngine {
         input: Value,
         id: Option<i64>,
     ) -> Result<Task> {
-        self.queue(plugin, action, input, id, None).await
+        self.create_confirmed(plugin, action, input, id, None).await
+    }
+    pub async fn create_confirmed(
+        &self,
+        plugin: &str,
+        action: &str,
+        input: Value,
+        id: Option<i64>,
+        confirm: Option<Confirmation>,
+    ) -> Result<Task> {
+        self.queue(plugin, action, input, id, None, confirm).await
     }
     async fn queue(
         &self,
@@ -309,24 +374,43 @@ impl TaskEngine {
         input: Value,
         id: Option<i64>,
         data: Option<Credentials>,
+        confirm: Option<Confirmation>,
     ) -> Result<Task> {
         let (version, params) = self.validate(plugin, action, input).await?;
         if connections::needed(&self.host, plugin, action) != (id.is_some() || data.is_some()) {
             return Err(TaskError::ConnectionInvalid);
         }
+        let manifest = &self
+            .host
+            .clients
+            .get(plugin)
+            .ok_or(TaskError::Unknown)?
+            .plugin
+            .manifest;
+        let spec = manifest
+            .actions
+            .iter()
+            .find(|a| a.id == action)
+            .ok_or(TaskError::Unknown)?;
+        let submission = Submission {
+            plugin: plugin.into(),
+            version,
+            action: params.action,
+            input: params.input,
+            connection_id: id,
+            transient: data.map(Box::new),
+            risk: spec.risk,
+            title: spec.title.clone(),
+            preview: spec.preview.clone(),
+            test: manifest
+                .connection
+                .as_ref()
+                .is_some_and(|c| c.test == action),
+            confirm,
+        };
         let (tx, rx) = oneshot::channel();
-        self.submit(
-            Request::Create(
-                plugin.into(),
-                version,
-                Box::new(params),
-                id,
-                data.map(Box::new),
-                tx,
-            ),
-            rx,
-        )
-        .await?
+        self.submit(Request::Create(Box::new(submission), tx), rx)
+            .await?
     }
 
     /// 检查插件、动作和输入，返回插件版本和调用参数。
@@ -460,7 +544,11 @@ impl Runner {
         mut inbox: mpsc::Receiver<Request>,
         mut stop: watch::Receiver<bool>,
         limit: usize,
+        days: u32,
     ) -> Result<()> {
+        let mut daily =
+            tokio::time::interval_at(tokio::time::Instant::now() + audit::DAY, audit::DAY);
+        daily.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let (updates, mut stream) = mpsc::channel(8);
         let mut closing = false;
         let mut queued = true;
@@ -510,12 +598,14 @@ impl Runner {
             }
             tokio::select! {
                 _ = stop.changed(), if !closing => (),
+                _ = daily.tick(), if !closing => self.persist(async move |db|db.cleanup(days).await).await?,
                 Some(request) = inbox.recv(), if !closing => match request {
                     Request::Connection(change, tx) => {
-                        let _ = tx.send(self.store.edit(*change).await);
+                        let _ = tx.send(self.store.edit(change).await);
                     }
-                    Request::Create(plugin, version, params, id, data, tx) => {
-                        let task = self.store.insert(plugin, version, *params, id, data.as_deref()).await;
+                    Request::Create(submission,tx) => {
+                        let task = self.store.insert(&submission).await;
+                        let data=submission.transient;
                         if let (Ok(t), Some(data)) = (&task, data) {
                             self.transient.insert(t.summary.id, data);
                         }
@@ -559,6 +649,7 @@ impl Runner {
                 return self.finish(id, End::plain("cancelled")).await;
             }
             if !task.cancelled {
+                self.store.cancel_requested(id).await?;
                 if self
                     .host
                     .cancel(&task.plugin, &id.to_string())
@@ -611,6 +702,22 @@ impl Runner {
         {
             return self.complete(id, Err(Error::Unknown), false).await;
         }
+        // 旧队列没有确认记录，且同版本清单也可能被替换。
+        if self
+            .host
+            .clients
+            .get(&plugin)
+            .and_then(|c| {
+                c.plugin
+                    .manifest
+                    .actions
+                    .iter()
+                    .find(|a| a.id == task.summary.action)
+            })
+            .is_some_and(|a| a.risk == Risk::Dangerous && task.risk.as_deref() != Some("dangerous"))
+        {
+            return self.complete(id, Err(Error::Unknown), false).await;
+        }
         if connections::needed(&self.host, &plugin, &task.summary.action)
             != (saved.is_some() || data.is_some())
         {
@@ -625,6 +732,13 @@ impl Runner {
                     Ok(s) => s,
                     Err(e) => return self.connection_failed(id, e).await,
                 };
+            if task.risk.as_deref() == Some("dangerous")
+                && task.connection_version != Some(snapshot.data.version)
+            {
+                return self
+                    .connection_failed(id, TaskError::ConnectionConflict)
+                    .await;
+            }
             let keys = self.keys.clone();
             if !snapshot.requires_key() || keys.cached().await {
                 return self.invoke_saved(task, snapshot, updates).await;
@@ -704,14 +818,15 @@ impl Runner {
             .await
     }
     async fn finish(&mut self, id: i64, end: End) -> Result<()> {
-        if let Some(waiter) = self.active.remove(&id).and_then(|t| t.preparing) {
-            waiter.abort();
-        }
         if !self
             .persist(async move |db| db.finish(id, "running", &end).await)
             .await?
         {
             return Err(TaskError::Storage);
+        }
+        // 终态和审计提交后才移除，准备期间取消写入失败仍可重试。
+        if let Some(waiter) = self.active.remove(&id).and_then(|t| t.preparing) {
+            waiter.abort();
         }
         Ok(())
     }

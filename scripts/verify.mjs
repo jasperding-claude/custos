@@ -333,6 +333,24 @@ async function verifyConnections(mode) {
       await api(route + '?version=' + edited.version, 'DELETE')
       if ((await api('connections')).items.length) throw new Error('删除连接失败')
     }
+    if (!keychain) {
+      const run = async (action, confirm) => {
+        const { id } = await api('tasks', 'POST', { plugin, action, input: {}, confirm })
+        return until(async () => {
+          const task = await api('tasks/' + id)
+          return task.ended_at && task
+        }, 60, '完成危险操作验证')
+      }
+      const preview = await run('crash_preview')
+      if (preview.state !== 'succeeded') throw new Error('预览失败')
+      const crash = await run('crash', { name: '异常退出', preview_task: preview.id })
+      const { items } = await api('audit?action=crash')
+      if (crash.error_code !== 'exited' || items.length !== 2 ||
+          items[0].task_id !== crash.id || items[0].result !== 'failed' ||
+          items[1].event !== 'task.created') throw new Error('确认或审计验证失败')
+    }
+    const audit = JSON.stringify(await api('audit'))
+    if (audit.includes(password) || audit.includes(replacement)) throw new Error('审计中存在明文凭据')
     for (const ext of ['', '-wal', '-shm']) {
       if (ext && !existsSync(dbPath + ext)) continue
       const bytes = readFileSync(dbPath + ext)

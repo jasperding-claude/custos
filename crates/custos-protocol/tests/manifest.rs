@@ -169,6 +169,7 @@ fn connection_and_preview_references() -> Result<(), Error> {
             "id='apply'\nconnection=true",
             "id='apply'\nconnection=false",
         ),
+        preview.replace("preview='tcp_check'", ""),
         preview.replace("preview='tcp_check'", "preview='gone'"),
         preview.replace("preview='tcp_check'", "preview='apply'"),
         preview.replace("'schemas/tcp_check.json'", "'other.json'"),

@@ -129,6 +129,7 @@ impl Store {
         if taken {
             return Err(TaskError::PresetExists);
         }
+        let deleting = matches!(change, Change::Delete { .. });
         let row = match change {
             Change::Create {
                 name,
@@ -185,6 +186,18 @@ impl Store {
             }
         };
         let preset = detail(&row)?;
+        if deleting {
+            let p = &preset.summary;
+            let connection = connections::reference(&mut tx, &p.plugin, p.connection_id).await?;
+            audit::Record {
+                plugin: Some(&p.plugin),
+                action: Some(&p.action),
+                connection_id: p.connection_id,
+                connection_name: connection.as_ref().map(|c| c.0.as_str()),
+            }
+            .write(&mut tx, "preset.deleted", &format!("preset {}", p.id))
+            .await?;
+        }
         tx.commit().await?;
         Ok(preset)
     }

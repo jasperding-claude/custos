@@ -12,7 +12,7 @@ use axum::{
 };
 use custos_core::{
     PluginHost,
-    tasks::{ConnectionInput, SecretPatch, TaskEngine, TaskError},
+    tasks::{AuditFilter, Confirmation, ConnectionInput, SecretPatch, TaskEngine, TaskError},
 };
 use custos_protocol::{ResultView, Risk};
 use serde::{Deserialize, Serialize};
@@ -88,6 +88,7 @@ pub fn router(
         )
         .route("/api/connections/{id}/test", post(test_saved))
         .route("/api/connections/test", post(test_unsaved))
+        .route("/api/audit", get(audit))
         .route("/api/tasks", get(list).post(create))
         .route("/api/tasks/{id}", get(detail))
         .route("/api/tasks/{id}/cancel", post(cancel))
@@ -134,6 +135,10 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let code = self.0.connection_code();
         match self.0 {
+            TaskError::ConfirmationRequired(detail) => failure(
+                Status::PRECONDITION_REQUIRED,
+                json!({"code":"confirmation_required","message":self.0.to_string(),"detail":detail}),
+            ),
             TaskError::Referenced { tasks, presets } => failure(
                 Status::CONFLICT,
                 json!({"code":code,"message":"连接仍被引用","tasks":tasks,"presets":presets}),
@@ -268,6 +273,7 @@ async fn plugins(State(app): State<Shared>) -> Json<Value> {
 
 #[derive(Deserialize)]
 struct Create {
+    confirm: Option<Value>,
     plugin: String,
     action: String,
     input: Value,
@@ -275,7 +281,15 @@ struct Create {
 }
 
 async fn create(State(app): State<Shared>, Json(c): Json<Create>) -> Reply<Response> {
-    launch(&app, &c.plugin, &c.action, c.input, c.connection_id).await
+    launch(
+        &app,
+        &c.plugin,
+        &c.action,
+        c.input,
+        c.connection_id,
+        c.confirm,
+    )
+    .await
 }
 
 /// 创建任务。直接执行与按已存配置执行共用同一套限制。
@@ -285,23 +299,16 @@ async fn launch(
     action: &str,
     input: Value,
     connection_id: Option<i64>,
+    confirm: Option<Value>,
 ) -> Reply<Response> {
-    if app
-        .host
-        .plugins()
-        .find(|p| p.id == plugin)
-        .and_then(|p| p.actions.iter().find(|a| a.id == action))
-        .is_some_and(|a| a.risk == Risk::Dangerous)
-    {
-        return Ok(error(
-            Status::FORBIDDEN,
-            "dangerous_action",
-            "暂不允许执行危险动作",
-        ));
-    }
+    // 类型不符的确认字段视为缺失，两个入口统一由核心返回具体原因。
+    let confirm = confirm.map(|v| Confirmation {
+        name: v["name"].as_str().map(str::to_owned),
+        preview_task: v["preview_task"].as_i64(),
+    });
     let task = app
         .engine
-        .create_with_connection(plugin, action, input, connection_id)
+        .create_confirmed(plugin, action, input, connection_id, confirm)
         .await?;
     Ok((Status::CREATED, Json(task)).into_response())
 }
@@ -374,7 +381,24 @@ async fn delete_preset(
     Ok(Status::NO_CONTENT)
 }
 
-async fn run_preset(State(app): State<Shared>, Path(id): Path<i64>) -> Reply<Response> {
+async fn run_preset(
+    State(app): State<Shared>,
+    Path(id): Path<i64>,
+    body: axum::body::Bytes,
+) -> Reply<Response> {
+    #[derive(Deserialize)]
+    struct Run {
+        confirm: Option<Value>,
+    }
+    // 兼容已有客户端发送的空请求体或 JSON null。
+    let confirm = if body.is_empty() {
+        None
+    } else {
+        let Ok(run) = serde_json::from_slice::<Option<Run>>(&body) else {
+            return Ok(framework(Status::BAD_REQUEST));
+        };
+        run.and_then(|r| r.confirm)
+    };
     let preset = app.engine.preset(id).await?;
     let summary = preset.summary;
     launch(
@@ -383,6 +407,7 @@ async fn run_preset(State(app): State<Shared>, Path(id): Path<i64>) -> Reply<Res
         &summary.action,
         preset.input,
         summary.connection_id,
+        confirm,
     )
     .await
 }
@@ -432,6 +457,22 @@ async fn list(State(app): State<Shared>, Query(p): Query<Page>) -> Reply<Respons
         return Ok(framework(Status::BAD_REQUEST));
     };
     Ok(page(app.engine.list(p.before, n + 1).await?, n, |t| t.id))
+}
+
+async fn audit(
+    State(app): State<Shared>,
+    Query(mut filter): Query<AuditFilter>,
+) -> Reply<Response> {
+    let n = filter.limit.unwrap_or(50);
+    if !(1..=100).contains(&n)
+        || filter.before.is_some_and(|id| id <= 0)
+        || filter.connection_id.is_some_and(|id| id <= 0)
+        || filter.from.zip(filter.to).is_some_and(|(a, b)| a > b)
+    {
+        return Ok(framework(Status::BAD_REQUEST));
+    }
+    filter.limit = Some(n + 1);
+    Ok(page(app.engine.audit(&filter).await?, n, |a| a.id))
 }
 
 async fn history(

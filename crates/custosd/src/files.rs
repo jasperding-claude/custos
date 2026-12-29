@@ -11,12 +11,14 @@ pub struct Config {
     pub data: PathBuf,
     pub plugins: PathBuf,
     pub port: u16,
+    pub audit_days: u32,
     pub key_store: custos_platform::KeyStore,
 }
 
 impl Config {
     pub fn parse() -> Result<Self> {
         let (mut data, mut plugins, mut port) = (None, None, 0);
+        let mut audit_days = custos_core::tasks::DEFAULT_AUDIT_DAYS;
         let mut key_store = None;
         let mut args = env::args_os().skip(1);
         while let Some(key) = args.next() {
@@ -31,10 +33,17 @@ impl Config {
                         _ => return Err("invalid --key-store (expected keychain or file)".into()),
                     })
                 }
+                Some("--audit-retention-days") => {
+                    audit_days = value
+                        .to_str()
+                        .ok_or("invalid retention")?
+                        .parse::<std::num::NonZeroU32>()?
+                        .get()
+                }
                 Some("--port") => port = value.to_str().ok_or("invalid port")?.parse()?,
                 _ => {
                     return Err(
-                        "usage: custosd [--data-dir DIR] [--plugin-dir DIR] [--port PORT] [--key-store keychain|file]".into(),
+                        "usage: custosd [--data-dir DIR] [--plugin-dir DIR] [--port PORT] [--audit-retention-days DAYS] [--key-store keychain|file]".into(),
                     );
                 }
             }
@@ -53,6 +62,7 @@ impl Config {
             },
             data,
             plugins,
+            audit_days,
             port,
         })
     }

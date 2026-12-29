@@ -158,9 +158,13 @@ fn peer(exe: &Path) -> Result {
 }
 
 async fn invoke(host: &PluginHost, plugin: &str, task: &str) -> std::result::Result<Value, Error> {
-    host.invoke(plugin, params(task, "hang", json!({})), mpsc::channel(1).0)
-        .await
-        .map(|v| v.output)
+    host.invoke(
+        plugin,
+        params(task, "hang_preview", json!({})),
+        mpsc::channel(1).0,
+    )
+    .await
+    .map(|v| v.output)
 }
 
 async fn ready(
@@ -170,7 +174,7 @@ async fn ready(
     let (tx, mut rx) = mpsc::channel(1);
     let h = host.clone();
     let job = tokio::spawn(async move {
-        h.invoke(plugin, params("wait", "hang", json!({})), tx)
+        h.invoke(plugin, params("wait", "hang_preview", json!({})), tx)
             .await
             .map(|v| v.output)
     });
@@ -259,10 +263,15 @@ async fn check(host: Arc<PluginHost>) -> Result {
     host.cancel("blocked", "wait").await?;
     assert!(matches!(wait.await?, Err(Error::CancelTimeout)));
     assert!(matches!(large.await?, Err(Error::CancelTimeout)));
+    // 丢弃调用 future 也必须触发取消，超时时同一进程的其他调用一并失败。
+    let abandoned = ready(&host, "blocked").await?;
+    let sibling = fill_pipe(&host, "blocked").await;
+    abandoned.abort();
+    assert!(matches!(sibling.await?, Err(Error::CancelTimeout)));
     for i in 0..12 {
         let name = format!("burst{i}");
         let (tx, mut rx) = mpsc::channel(1);
-        let call = host.invoke(&name, params("burst", "hang", json!({})), tx);
+        let call = host.invoke(&name, params("burst", "hang_preview", json!({})), tx);
         let consume = async {
             for n in 0..500 {
                 tokio::task::yield_now().await;
@@ -277,7 +286,7 @@ async fn check(host: Arc<PluginHost>) -> Result {
     let (tx, rx) = mpsc::channel(1);
     let h = host.clone();
     let unread = tokio::spawn(async move {
-        h.invoke("unread", params("full", "hang", json!({})), tx)
+        h.invoke("unread", params("full", "hang_preview", json!({})), tx)
             .await
     });
     while rx.is_empty() {

@@ -160,6 +160,11 @@ impl TryFrom<RawManifest> for Manifest {
                     "actions[{i}].connection: missing [connection]"
                 )));
             }
+            if a.risk == Risk::Dangerous && a.preview.is_none() {
+                return Err(Error::InvalidManifest(format!(
+                    "actions[{i}].preview: required for dangerous actions"
+                )));
+            }
             if let Some(id) = &a.preview
                 && !raw.actions.iter().any(|p| {
                     &p.id == id

@@ -9,7 +9,7 @@ ring = { version = "0.17", default-features = false, features = ["alloc"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
 serde.workspace = true
 jsonschema = { version = "0.68", default-features = false }
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "time", "macros"] }
 custos-protocol.workspace = true
@@ -19,6 +19,7 @@ custos-platform.workspace = true
 workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
 
 [[test]]

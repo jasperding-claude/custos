@@ -80,11 +80,12 @@ async fn serve(config: files::Config, token: Vec<u8>) -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", config.port)).await?;
     let port = listener.local_addr()?.port();
     let engine = Arc::new(
-        TaskEngine::open_with_keys(
+        TaskEngine::open_with_retention(
             &config.data.join("tasks.db"),
             host.clone(),
             None,
             Arc::new(config.key_store),
+            config.audit_days,
         )
         .await?,
     );

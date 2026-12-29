@@ -6,6 +6,7 @@ use sqlx::{
 
 pub(super) struct Store {
     pub db: SqliteConnection,
+    pub clock: Clock,
     pub signal: watch::Sender<Status>,
 }
 
@@ -36,6 +37,7 @@ impl Store {
             include_str!("001.sql"),
             include_str!("002.sql"),
             include_str!("003.sql"),
+            include_str!("004.sql"),
         ];
         // 数据库由更新的版本创建时拒绝打开，避免破坏数据。
         let pending = usize::try_from(applied)
@@ -46,6 +48,14 @@ impl Store {
             sqlx::raw_sql(script).execute(&mut *tx).await?;
         }
         tx.commit().await?;
+        sqlx::query(
+            "CREATE TEMP TABLE preview_times(id INTEGER PRIMARY KEY,tick INTEGER NOT NULL)",
+        )
+        .execute(&mut db)
+        .await?;
+        sqlx::query("CREATE INDEX preview_expiry ON preview_times(tick)")
+            .execute(&mut db)
+            .await?;
         let readers = SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(opts.read_only(true))
@@ -53,6 +63,7 @@ impl Store {
         Ok((
             Self {
                 db,
+                clock: system_clock(),
                 signal: watch::channel(Status::Active).0,
             },
             readers,
@@ -61,6 +72,22 @@ impl Store {
 
     pub async fn recover(&mut self) -> Result<()> {
         let mut tx = self.db.begin().await?;
+        let previous = sqlx::query("INSERT OR IGNORE INTO service_session VALUES(1)")
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            == 0;
+        audit::Record::default()
+            .write(
+                &mut tx,
+                "service.started",
+                if previous {
+                    "previous_unclean_shutdown"
+                } else {
+                    "startup"
+                },
+            )
+            .await?;
         let lost = sqlx::query_scalar(
             "UPDATE tasks SET state='interrupted',ended_at=CAST(unixepoch('subsec')*1000 AS INTEGER),
              error_code='unsaved_connection_lost',error_message='服务重启，未保存的连接已丢失'
@@ -80,32 +107,31 @@ impl Store {
         Ok(())
     }
 
-    pub async fn insert(
-        &mut self,
-        plugin: String,
-        version: String,
-        params: InvokeParams,
-        connection_id: Option<i64>,
-        transient: Option<&Credentials>,
-    ) -> Result<Task> {
+    pub async fn insert(&mut self, s: &Submission) -> Result<Task> {
         let mut tx = self.db.begin().await?;
-        let name = connections::reference(&mut tx, &plugin, connection_id)
+        let (name, version) = connections::reference(&mut tx, &s.plugin, s.connection_id)
             .await?
-            .or_else(|| transient.map(|c| c.name.clone()));
+            .unzip();
+        let preview = s
+            .check(&mut tx, name.as_deref(), version, &self.clock)
+            .await?;
+        let risk = match s.risk {
+            Risk::Safe => "safe",
+            Risk::Caution => "caution",
+            Risk::Dangerous => "dangerous",
+        };
         let row = sqlx::query(
-            "INSERT INTO tasks(plugin,plugin_version,action,input,connection_id,connection_name,transient,state,created_at)
-             VALUES(?,?,?,?,?,?,?,'queued',CAST(unixepoch('subsec')*1000 AS INTEGER)) RETURNING *",
-        )
-        .bind(plugin)
-        .bind(version)
-        .bind(params.action)
-        .bind(params.input.to_string())
-        .bind(connection_id)
-        .bind(name)
-        .bind(transient.is_some())
-        .fetch_one(&mut *tx)
-        .await?;
+            "INSERT INTO tasks(plugin,plugin_version,action,input,connection_id,connection_name,transient,state,created_at,risk,connection_version,connection_test)
+             VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?) RETURNING *")
+            .bind(&s.plugin).bind(&s.version).bind(&s.action).bind(s.input.to_string())
+            .bind(s.connection_id).bind(name.as_deref().or_else(||s.transient.as_ref().map(|c|c.name.as_str())))
+            .bind(s.transient.is_some()).bind((self.clock)().0).bind(risk).bind(version).bind(s.test)
+            .fetch_one(&mut *tx).await?;
         let task = detail(row)?;
+        if let Some(id) = preview {
+            sqlx::query("UPDATE tasks SET preview_used_by=? WHERE id=? AND preview_used_by IS NULL RETURNING id")
+                .bind(task.summary.id).bind(id).fetch_one(&mut *tx).await?;
+        }
         state_event(&mut tx, task.summary.id, "queued").await?;
         tx.commit().await?;
         self.signal.send_replace(Status::Active);
@@ -140,15 +166,17 @@ impl Store {
             .as_ref()
             .map(|(c, m)| (c.as_str(), m.as_str()))
             .unzip();
+        let (now, tick) = (self.clock)();
         let changed = sqlx::query(
             "UPDATE tasks SET state=?,result=?,error_code=?,error_message=?,
-             ended_at=CAST(unixepoch('subsec')*1000 AS INTEGER)
+             ended_at=?
              WHERE id=? AND state=?",
         )
         .bind(end.state)
         .bind(end.output.as_ref().map(|v| v.to_string()))
         .bind(code)
         .bind(message)
+        .bind(now)
         .bind(id)
         .bind(from)
         .execute(&mut *tx)
@@ -156,6 +184,19 @@ impl Store {
         .rows_affected()
             == 1;
         if changed {
+            if end.state == "succeeded" {
+                sqlx::query("DELETE FROM preview_times WHERE tick<?")
+                    .bind(tick - confirm::TTL)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(
+                    "INSERT INTO preview_times SELECT id,? FROM tasks WHERE id=? AND risk='safe'",
+                )
+                .bind(tick)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            }
             state_event(&mut tx, id, end.state).await?;
         }
         tx.commit().await?;
@@ -220,6 +261,8 @@ fn summary(r: &SqliteRow) -> Result<TaskSummary> {
 
 fn detail(r: SqliteRow) -> Result<Task> {
     Ok(Task {
+        risk: r.try_get("risk")?,
+        connection_version: r.try_get("connection_version")?,
         summary: summary(&r)?,
         input: serde_json::from_str(r.try_get("input")?)?,
         result: r
