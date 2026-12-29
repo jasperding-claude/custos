@@ -67,7 +67,7 @@ mobile = true                  # 缺省 false
 ```
 
 - `kind`：`local`、`host`、`gateway`、`hop`。`address` 可缺省，例如不响应的路由跳。
-- `metrics` 的各字段均可缺省，另有可选的 `up_mbps`、`down_mbps`。
+- `metrics` 的各字段均可缺省，另有可选的 `up_mbps`、`down_mbps`（实测可用）和 `used_up_mbps`、`used_down_mbps`（现有流量）。
 - `status`：`ok`、`unstable`、`failed`、`unverified`；作为输入时省略 `status` 与 `metrics`。
 - 输入 schema 中标记 `"format":"custos-topology"` 的字段，由前端以网络图编辑器呈现，不支持时退化为 JSON 编辑框。
 
