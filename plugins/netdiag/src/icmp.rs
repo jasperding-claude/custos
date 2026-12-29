@@ -168,7 +168,18 @@ pub async fn ping(task: &Task, v: &Value) -> Result {
     row["host"] = json!(name);
     row["ip"] = json!(ip);
     row["resolve_ms"] = json!(elapsed);
-    row["message"] = json!(NOTE);
+    // 全部成功时不提防火墙，避免与不稳定的原因混在一起。
+    let note = if samples.len() as u64 == opt.count {
+        ""
+    } else {
+        NOTE
+    };
+    let why = row["message"].as_str().unwrap_or_default();
+    row["message"] = json!(match (why, note) {
+        ("", note) => note.to_owned(),
+        (why, "") => why.to_owned(),
+        (why, note) => format!("{why}。{note}"),
+    });
     let extra: &[_] = if unknown {
         &[("raw", "未能解析，原始输出")]
     } else {

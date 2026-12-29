@@ -473,3 +473,114 @@ fn finds_loopback_network() -> Result {
     assert_eq!(progress.last(), Some(&100));
     p.finish()
 }
+
+#[test]
+fn verifies_topology() -> Result {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let open = listener.local_addr()?.port();
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+        l.local_addr()?.port()
+    };
+    let graph = json!({
+        "nodes":[
+            {"id":"me","label":"本机","kind":"local"},
+            {"id":"svc","label":"服务","address":"127.0.0.1","x":3},
+            {"id":"far","label":"远端","address":"192.0.2.9"},
+            {"id":"dns","address":"custos-missing.invalid"}
+        ],
+        "edges":[
+            {"id":"up","source":"me","target":"svc","protocol":"tcp","port":open},
+            {"id":"down","source":"me","target":"svc","protocol":"tcp","port":closed},
+            {"id":"other","source":"far","target":"svc","protocol":"tcp","port":open},
+            {"id":"name","source":"me","target":"dns","protocol":"tcp","port":1}
+        ]
+    });
+    let mut p = Process::start()?;
+    p.invoke(
+        "verify_topology",
+        json!({"topology":graph,"count":2,"interval_ms":0,"timeout_ms":2000}),
+    )?;
+    let (logs, progress, reply) = p.collect()?;
+    let output = &reply["result"]["output"];
+    let edges = output["edges"]
+        .as_array()
+        .ok_or_else(|| reply.to_string())?;
+    let states: Vec<_> = edges.iter().map(|e| e["status"].as_str()).collect();
+    assert_eq!(
+        states,
+        [
+            Some("ok"),
+            Some("failed"),
+            Some("unverified"),
+            Some("failed")
+        ]
+    );
+    let says = |i: usize, text: &str| {
+        let message = edges[i]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(text), "{message}");
+    };
+    says(1, "主机可达但端口被拒绝");
+    says(2, "源端不是本机");
+    says(3, "无法解析 custos-missing.invalid");
+    assert_eq!(edges[0]["metrics"]["loss_percent"], 0.0);
+    assert_eq!(output["nodes"][1]["x"], 3);
+    assert_eq!(
+        (&output["summary"]["ok"], &output["summary"]["failed"]),
+        (&json!(1), &json!(2))
+    );
+    // 每次探测都有日志，并标明所属连线。
+    let probes = logs
+        .iter()
+        .filter(|(_, m)| m.starts_with(&format!("[本机 → 服务:{open}]")) && m.contains("连通"))
+        .count();
+    assert_eq!(probes, 2, "{logs:?}");
+    assert!(
+        logs.iter()
+            .any(|(_, m)| m.contains("连通 1 条，不稳定 0 条，不通 2 条，未验证 1 条"))
+    );
+    assert!(progress.is_sorted() && progress.last() == Some(&100));
+
+    // 输出可以直接作为下一次的输入；按时长探测时忽略次数。
+    let mut again = output.clone();
+    again["edges"] = json!([again["edges"][0]]);
+    let start = Instant::now();
+    p.invoke(
+        "verify_topology",
+        json!({"topology":again,"count":1,"interval_ms":100,"duration_s":1}),
+    )?;
+    let (logs, _, reply) = p.collect()?;
+    assert_eq!(reply["result"]["output"]["summary"]["ok"], 1, "{reply}");
+    assert!((900..5000).contains(&(start.elapsed().as_millis() as u64)));
+    assert!(
+        logs.iter()
+            .filter(|(_, m)| m.contains("连通 0") || m.contains("连通 1"))
+            .count()
+            >= 5
+    );
+
+    for (input, expected) in [
+        (
+            json!({"topology":{"nodes":[],"edges":[{"id":"a","source":"b","target":"c"}]}}),
+            "不存在",
+        ),
+        (
+            json!({"topology":again,"count":100,"timeout_ms":60000}),
+            "超过 600 秒",
+        ),
+        (
+            json!({"topology":again,"duration_s":5,"interval_ms":1}),
+            "100 毫秒",
+        ),
+    ] {
+        p.invoke("verify_topology", input)?;
+        let reply = p.read()?;
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(expected)),
+            "{reply}"
+        );
+    }
+    p.finish()
+}

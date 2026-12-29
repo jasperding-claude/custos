@@ -52,6 +52,20 @@ export interface Task extends Summary {
   error_code: string | null
   error_message: string | null
 }
+export interface PresetSummary {
+  id: number
+  name: string
+  plugin: string
+  action: string
+  version: number
+  created_at: number
+  updated_at: number
+}
+export interface Preset extends PresetSummary {
+  input: unknown
+}
+/** 导入导出的内容，不含编号和版本。 */
+export type PresetContent = Pick<Preset, 'name' | 'plugin' | 'action' | 'input'>
 export interface Entry {
   id: number
   task_id: number
@@ -86,6 +100,16 @@ export interface Transport {
   create(plugin: string, action: string, input: unknown): Promise<Task>
   cancel(id: number): Promise<void>
   history(id: number, after: number, limit: number): Promise<Page<Entry>>
+  presets(): Promise<{ items: PresetSummary[] }>
+  preset(id: number): Promise<Preset>
+  createPreset(content: PresetContent): Promise<Preset>
+  updatePreset(
+    id: number,
+    version: number,
+    name: string,
+    input: unknown,
+  ): Promise<Preset>
+  deletePreset(id: number, version: number): Promise<void>
   subscribe(observer: Observer): () => void
 }
 export class ApiError extends Error {

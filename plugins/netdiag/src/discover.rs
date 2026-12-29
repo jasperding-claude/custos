@@ -12,7 +12,7 @@ use std::{
 const MAX_HOSTS: u64 = 1024;
 const MAX_PROBES: u64 = 65535;
 /// 判断主机是否存活时尝试的端口。开放或拒绝都说明主机存在。
-const LIVENESS: [u16; 5] = [22, 80, 443, 445, 3389];
+pub const LIVENESS: [u16; 5] = [22, 80, 443, 445, 3389];
 /// 探查网关时的端口。范围大得多，只试最常见的管理端口。
 const GATEWAY: [u16; 3] = [443, 80, 22];
 // 各阶段从动作开始计算的截止时间，保证总时限前能给出已有结果。
@@ -189,13 +189,20 @@ impl Options {
 }
 
 /// 只增不减的进度。各阶段占用固定区间。
-struct Progress<'a> {
+pub struct Progress<'a> {
     task: &'a Task,
     last: AtomicU8,
 }
 
-impl Progress<'_> {
-    async fn set(&self, range: (u8, u8), done: usize, total: usize, stage: &str) {
+impl<'a> Progress<'a> {
+    pub fn new(task: &'a Task) -> Self {
+        Self {
+            task,
+            last: AtomicU8::new(0),
+        }
+    }
+
+    pub async fn set(&self, range: (u8, u8), done: usize, total: usize, stage: &str) {
         let span = usize::from(range.1 - range.0);
         let percent = range.0 + (span * done.min(total) / total.max(1)) as u8;
         if self.last.fetch_max(percent, Ordering::Relaxed) < percent {
@@ -366,10 +373,7 @@ pub async fn discover(task: &Task, v: &Value) -> Result {
         task.ctx.log(LogLevel::Warn, note.clone()).await;
     }
 
-    let progress = Progress {
-        task,
-        last: AtomicU8::new(0),
-    };
+    let progress = Progress::new(task);
     let hosts = alive(task, &options, &progress, &targets, &LIVENESS, &env).await;
 
     // 按端口轮询各主机，避免短时间集中探测同一台设备。
@@ -505,12 +509,7 @@ async fn measure(
     let mut done = 0;
     while let Some((i, (ip, port, row))) = results.next().await {
         done = i + 1;
-        let mut metrics = json!({});
-        for key in ["loss_percent", "avg_ms", "p95_ms", "jitter_ms"] {
-            if let Some(n) = row[key].as_f64() {
-                metrics[key] = json!(rounded(n));
-            }
-        }
+        let metrics = graph::metrics(&row);
         // 扫描时已证实开放，复测全部失败说明不稳定，而不是从未连通。
         let status = if row["status"] == "ok" {
             "ok"
@@ -518,7 +517,12 @@ async fn measure(
             "unstable"
         };
         if let Some(slot) = open.get_mut(&ip).and_then(|p| p.get_mut(&port)) {
-            *slot = json!({"status":status,"metrics":metrics});
+            let message = if row["status"] == "failed" {
+                json!("扫描时开放，复测全部失败")
+            } else {
+                row["message"].clone()
+            };
+            *slot = json!({"status":status,"metrics":metrics,"message":message});
         }
         progress.set((80, 90), done, total, "测量稳定性").await;
     }
@@ -730,10 +734,7 @@ pub async fn networks(task: &Task, v: &Value) -> Result {
             ),
         )
         .await;
-    let progress = Progress {
-        task,
-        last: AtomicU8::new(0),
-    };
+    let progress = Progress::new(task);
     let ips: Vec<_> = targets.iter().map(|(ip, _)| *ip).collect();
     let evidence = alive(task, &options, &progress, &ips, &GATEWAY, &env).await;
     let owner: HashMap<_, _> = targets.into_iter().collect();

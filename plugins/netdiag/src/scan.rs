@@ -334,7 +334,7 @@ pub async fn sweep<F: Future<Output = ()>>(
         // 固定住许可，收到响应时不丢弃已排到的发送时刻。
         let mut permit = Box::pin(limiter.acquire());
         // 发送与接收交替进行，避免大量响应积压在套接字缓冲区中丢失。
-        while next.is_some() || Instant::now() < deadline {
+        while next.is_some() || (Instant::now() < deadline && alive.len() < targets.len()) {
             tokio::select! {
                 _ = &mut permit, if next.is_some() => {
                     if let Some((i, ip)) = next {

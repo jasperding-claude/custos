@@ -82,3 +82,11 @@ risk = "caution"
 input_schema = "schemas/discover.json"
 result_view = "topology"
 mobile = true
+
+[[actions]]
+id = "verify_topology"
+title = "按网络图验证"
+risk = "safe"
+input_schema = "schemas/verify_topology.json"
+result_view = "topology"
+mobile = true

@@ -93,6 +93,7 @@ async fn routes() -> Result<()> {
         );
         security(&app).await?;
         tasks(&app, tmp.path()).await?;
+        presets(&app).await?;
         let stream = subscribe(&app).await?;
         post(&app, "/api/shutdown", Value::Null, 202).await?;
         assert!(*rx.borrow());
@@ -137,6 +138,9 @@ async fn security(app: &Router) -> Result<()> {
         "/api/tasks/1/cancel",
         "/api/shutdown",
         "/api/events",
+        "/api/presets",
+        "/api/presets/1",
+        "/api/presets/1/run",
     ] {
         let req = Request::builder()
             .uri(path)
@@ -254,6 +258,79 @@ async fn tasks(app: &Router, dir: &Path) -> Result<()> {
         get(app, "/api/tasks/1/events?after=1", 200).await?["items"][0]["id"],
         2
     );
+    Ok(())
+}
+
+async fn send(app: &Router, method: &str, url: &str, body: Value, status: u16) -> Result<Value> {
+    let req = request(url)
+        .method(method)
+        .header("content-type", "application/json")
+        .body(body.to_string().into())?;
+    check(app, req, status).await
+}
+
+async fn presets(app: &Router) -> Result<()> {
+    let url = "/api/presets";
+    let echo = |name: &str, text: Value| json!({"name":name,"plugin":"custos.echo","action":"echo","input":{"text":text}});
+    assert_eq!(get(app, url, 200).await?["items"], json!([]));
+    let made = post(app, url, echo("机房", json!("hi")), 201).await?;
+    let one = format!("{url}/{}", made["id"]);
+    assert_eq!(made["version"], 1);
+    let listed = get(app, url, 200).await?;
+    assert_eq!(listed["items"][0]["name"], "机房");
+    assert!(listed["items"][0].get("input").is_none());
+
+    let code = |v: Value| v["error"]["code"].clone();
+    assert_eq!(
+        code(post(app, url, echo("机房", json!("x")), 409).await?),
+        "preset_exists"
+    );
+    assert_eq!(
+        code(post(app, url, echo(" ", json!("x")), 422).await?),
+        "invalid_name"
+    );
+    let bad = post(app, url, echo("b", json!(42)), 422).await?;
+    assert_eq!(
+        (&bad["error"]["code"], &bad["error"]["path"]),
+        (&json!("invalid_input"), &json!("/text"))
+    );
+    let gone = json!({"name":"c","plugin":"custos.echo","action":"gone","input":{}});
+    assert_eq!(code(post(app, url, gone, 404).await?), "unknown_action");
+    post(app, url, json!({"name":"缺少字段"}), 422).await?;
+
+    // 导出即读取，改名后原样提交即为导入，得到等价配置。
+    let mut exported = get(app, &one, 200).await?;
+    exported["name"] = json!("副本");
+    let copy = post(app, url, exported.clone(), 201).await?;
+    assert_ne!(copy["id"], made["id"]);
+    for key in ["plugin", "action", "input"] {
+        assert_eq!(copy[key], made[key]);
+    }
+
+    let edit = |version: i64| json!({"version":version,"name":"机房 A","input":{"text":"new"}});
+    assert_eq!(send(app, "PUT", &one, edit(1), 200).await?["version"], 2);
+    assert_eq!(
+        code(send(app, "PUT", &one, edit(1), 409).await?),
+        "preset_conflict"
+    );
+    let task = post(app, &format!("{one}/run"), Value::Null, 201).await?;
+    assert_eq!(task["input"]["text"], "new");
+    let dangerous = json!({"name":"d","plugin":"custos.echo","action":"crash","input":{}});
+    let id = post(app, url, dangerous, 201).await?["id"].clone();
+    assert_eq!(
+        code(post(app, &format!("{url}/{id}/run"), Value::Null, 403).await?),
+        "dangerous_action"
+    );
+
+    let remove = |version| format!("{one}?version={version}");
+    send(app, "DELETE", &one, Value::Null, 400).await?;
+    assert_eq!(
+        code(send(app, "DELETE", &remove(1), Value::Null, 409).await?),
+        "preset_conflict"
+    );
+    send(app, "DELETE", &remove(2), Value::Null, 204).await?;
+    assert_eq!(code(get(app, &one, 404).await?), "preset_not_found");
+    post(app, &format!("{one}/run"), Value::Null, 404).await?;
     Ok(())
 }
 

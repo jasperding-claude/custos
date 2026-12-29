@@ -158,20 +158,31 @@ function subscribe(send: Fetcher, observer: Observer) {
   }
 }
 export function createTransport(send: Fetcher): Transport {
+  const json = (method: string, body: unknown) => ({
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: stringify(body),
+  })
   return {
     plugins: () => request(send, 'plugins'),
     tasks: (before) =>
       request(send, 'tasks' + (before ? '?before=' + before : '')),
     task: (id) => request(send, 'tasks/' + id),
     create: (plugin, action, input) =>
-      request(send, 'tasks', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: stringify({ plugin, action, input }),
-      }),
+      request(send, 'tasks', json('POST', { plugin, action, input })),
     cancel: (id) => request(send, 'tasks/' + id + '/cancel', { method: 'POST' }),
     history: (id, after, limit) =>
       request(send, 'tasks/' + id + '/events?after=' + after + '&limit=' + limit),
+    presets: () => request(send, 'presets'),
+    preset: (id) => request(send, 'presets/' + id),
+    createPreset: (content) =>
+      request(send, 'presets', json('POST', content)),
+    updatePreset: (id, version, name, input) =>
+      request(send, 'presets/' + id, json('PUT', { version, name, input })),
+    deletePreset: (id, version) =>
+      request(send, 'presets/' + id + '?version=' + version, {
+        method: 'DELETE',
+      }),
     subscribe: (observer) => subscribe(send, observer),
   }
 }

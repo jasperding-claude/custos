@@ -116,6 +116,14 @@ it('真实插件的所有输入定义均可生成字段', () => {
     { eager: true, import: 'default' },
   )
   expect(Object.keys(schemas).length).toBeGreaterThan(0)
-  for (const [path, schema] of Object.entries(schemas))
-    expect(supported(schema), path).toBe(true)
+  for (const [path, schema] of Object.entries(schemas)) {
+    // 网络图由专门的编辑器填写，目前以 JSON 填写，并提供示例。
+    const graph = path.includes('verify_topology')
+    expect(supported(schema), path).toBe(!graph)
+    if (graph) {
+      const { raw, value } = prepare(schema)
+      expect(raw).toBe(true)
+      expect(JSON.parse(String(value))).toEqual(schema.default)
+    }
+  }
 })

@@ -147,7 +147,7 @@ export async function appInterface(tools) {
     await evaluate(`(location.reload(), true)`)
     await see('网络诊断', 30)
     const count = await evaluate(`document.querySelectorAll('.card').length`)
-    if (count < 9) throw new Error(`只显示了 ${count} 个动作`)
+    if (count < 10) throw new Error(`只显示了 ${count} 个动作`)
     return count + ' 个动作'
   })
   await step('App 界面：重新加载不残留连接', async () => {

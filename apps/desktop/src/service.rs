@@ -344,6 +344,8 @@ impl Service {
         let method = match method {
             "GET" => Method::GET,
             "POST" => Method::POST,
+            "PUT" => Method::PUT,
+            "DELETE" => Method::DELETE,
             _ => return Err(failure("invalid_request", "不支持的请求方法")),
         };
         check(path)?;

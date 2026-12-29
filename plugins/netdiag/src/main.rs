@@ -11,6 +11,7 @@ mod probe;
 mod scan;
 mod tls;
 mod traffic;
+mod verify;
 
 type Result<T = Value> = std::result::Result<T, RpcError>;
 fn error(code: i32, message: &str) -> RpcError {
@@ -112,7 +113,7 @@ impl Task {
     }
 }
 
-const ACTIONS: [&str; 9] = [
+const ACTIONS: [&str; 10] = [
     "local_network",
     "traffic_usage",
     "dns_lookup",
@@ -122,6 +123,7 @@ const ACTIONS: [&str; 9] = [
     "traceroute",
     "find_networks",
     "discover",
+    "verify_topology",
 ];
 async fn run(ctx: Context, name: &str, input: Value) -> Result {
     let task = Task {
@@ -143,6 +145,7 @@ async fn run(ctx: Context, name: &str, input: Value) -> Result {
             "traceroute" => icmp::trace(&task, &input).await,
             "find_networks" => discover::networks(&task, &input).await,
             "discover" => discover::discover(&task, &input).await,
+            "verify_topology" => verify::topology(&task, &input).await,
             _ => Err(invalid()),
         }
     };

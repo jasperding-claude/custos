@@ -1,7 +1,10 @@
 //! 持久化任务队列。时间戳为 Unix 毫秒，游标不包含当前位置。
+mod presets;
 mod store;
 use super::{Error, Event, PluginHost};
 use custos_protocol::{InvokeParams, InvokeResult, code};
+use presets::Change;
+pub use presets::{Preset, PresetSummary};
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::{Connection, SqlitePool};
@@ -24,6 +27,14 @@ pub enum TaskError {
     NotFound,
     #[error("任务已结束")]
     Finished,
+    #[error("找不到已存配置")]
+    PresetNotFound,
+    #[error("配置已被修改，请刷新后重试")]
+    PresetConflict,
+    #[error("同一动作下已有同名配置")]
+    PresetExists,
+    #[error("配置名称须为 1 至 100 个字符，且不含换行等控制字符")]
+    PresetName,
     #[error("任务存储失败，请检查磁盘空间和数据目录权限")]
     Storage,
     #[error("任务引擎正在关闭")]
@@ -140,6 +151,7 @@ enum Request {
         oneshot::Sender<Result<Task>>,
     ),
     Cancel(i64, oneshot::Sender<Result<()>>),
+    Preset(Box<Change>, oneshot::Sender<Result<Preset>>),
 }
 
 impl TaskEngine {
@@ -200,6 +212,22 @@ impl TaskEngine {
 
     /// 输入持久化，请勿传入敏感值。
     pub async fn create(&self, plugin: &str, action: &str, input: Value) -> Result<Task> {
+        let (version, params) = self.validate(plugin, action, input).await?;
+        let (tx, rx) = oneshot::channel();
+        self.submit(
+            Request::Create(plugin.into(), version, Box::new(params), tx),
+            rx,
+        )
+        .await?
+    }
+
+    /// 检查插件、动作和输入，返回插件版本和调用参数。
+    async fn validate(
+        &self,
+        plugin: &str,
+        action: &str,
+        input: Value,
+    ) -> Result<(String, InvokeParams)> {
         // 按最大编号预检编码长度，避免入队后才发现超限。
         let params = InvokeParams {
             task_id: i64::MAX.to_string(),
@@ -217,17 +245,7 @@ impl TaskEngine {
                     Error::InvalidInput { path, rule } => TaskError::InvalidInput { path, rule },
                     _ => TaskError::Closed,
                 })?;
-        let (tx, rx) = oneshot::channel();
-        self.submit(
-            Request::Create(
-                plugin.into(),
-                client.plugin.manifest.version.to_string(),
-                Box::new(params),
-                tx,
-            ),
-            rx,
-        )
-        .await?
+        Ok((client.plugin.manifest.version.to_string(), params))
     }
 
     pub async fn cancel(&self, id: i64) -> Result<()> {
@@ -360,6 +378,9 @@ impl Runner {
                     }
                     Request::Cancel(id, tx) => {
                         let _ = tx.send(self.cancel(id).await);
+                    }
+                    Request::Preset(change, tx) => {
+                        let _ = tx.send(self.store.change(*change).await);
                     }
                 },
                 Some(update) = stream.recv() => match update {

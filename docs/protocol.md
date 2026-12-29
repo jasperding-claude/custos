@@ -71,6 +71,7 @@ mobile = true                  # 缺省 false
 - `status`：`ok`、`unstable`、`failed`、`unverified`；作为输入时省略 `status` 与 `metrics`。
 - 连线的 `protocol` 为 `tcp` 时表示对端口的探测，须带 `port`；为 `route` 时表示网络链路，不带端口。
 - 探测结果可另带以下字段，作为输入时忽略：节点的 `ports`（`[{"port","service"}]`，`service` 为依据端口号的推测，可为 null）和 `evidence`（判断存活的依据），连线的 `service`，以及顶层的 `summary`（`networks` 与 `notes`）。
+- 作为 `verify_topology` 的输入时，只实测源端为本机的连线（`kind` 为 `local`，或地址就是本机地址）；其余标为 `unverified`。`protocol` 可省略：有端口按 `tcp`，无端口按 `route`。输出保留节点和连线的其他字段，因此可直接作为下一次的输入。
 - 输入 schema 中标记 `"format":"custos-topology"` 的字段，由前端以网络图编辑器呈现，不支持时退化为 JSON 编辑框。
 
 ## 方法：核心 → 插件
