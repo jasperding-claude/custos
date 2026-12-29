@@ -1,0 +1,6 @@
+{
+  "identifier": "main",
+  "description": "主窗口只使用应用自身的命令，不开放任何插件或系统能力",
+  "windows": ["main"],
+  "permissions": []
+}

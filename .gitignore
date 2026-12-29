@@ -3,3 +3,7 @@
 /web/node_modules/
 /web/dist/
 /.pnpm-store/
+/apps/desktop/runtime/
+/apps/desktop/gen/
+/verify-result/
+/verify-result.tar.gz

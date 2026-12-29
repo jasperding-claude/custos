@@ -1,0 +1,28 @@
+[package]
+name = "custos-desktop"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "custos_desktop"
+
+[dependencies]
+custos-platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# 只访问本机 HTTP，不启用 TLS、代理和压缩。
+reqwest = { version = "0.13", default-features = false, features = ["stream"] }
+tauri = { version = "2", default-features = false, features = ["wry", "compression", "x11"] }
+
+[build-dependencies]
+tauri-build = { version = "2", default-features = false , features = [] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["rt-multi-thread", "net"] }
+
+[lints]
+workspace = true

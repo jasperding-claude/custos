@@ -1,0 +1,536 @@
+// 在真实机器上验证 Custos，日志和截图写入 verify-result/，并打包便于发回排查。
+// 由 scripts/verify.sh 调用，默认执行全部步骤：
+//   ./scripts/verify.sh [--quick] [--no-ui] [--no-app] [--scan]
+//   --quick  跳过 Rust 测试
+//   --no-ui  跳过界面验证（界面由 Playwright 自动操作，无需手动点击）
+//   --no-app 跳过桌面 App（仅 macOS 执行：自动构建、启动，检查连接、退出与重开）
+//   --scan   额外探测本机所在网段（会向网段内所有地址发起连接，请先确认允许）
+// 只读取本机信息并发起普通网络探测，不修改系统设置，不上传任何内容。
+import { spawn } from 'node:child_process'
+import {
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+} from 'node:fs'
+import { createRequire } from 'node:module'
+import os from 'node:os'
+import path from 'node:path'
+import { createInterface } from 'node:readline'
+import { fileURLToPath } from 'node:url'
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+process.chdir(root)
+const flags = new Set(process.argv.slice(2))
+for (const flag of flags)
+  if (!['--quick', '--no-ui', '--no-app', '--scan'].includes(flag)) {
+    console.error('未知参数：' + flag + '。可用：--quick --no-ui --no-app --scan')
+    process.exit(2)
+  }
+
+const folder = path.join(root, 'verify-result')
+rmSync(folder, { recursive: true, force: true })
+mkdirSync(folder, { mode: 0o700 })
+const file = path.join(folder, 'verify.log')
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+async function until(check, seconds, what) {
+  const deadline = Date.now() + seconds * 1000
+  for (;;) {
+    const value = await check()
+    if (value) return value
+    if (Date.now() > deadline) throw new Error(`${seconds} 秒内没有${what}`)
+    await sleep(200)
+  }
+}
+const output = createWriteStream(file, { mode: 0o600 })
+// 遮盖用户名、主机名和 MAC 地址。内网 IP 是判断结果是否正确的依据，予以保留。
+const secrets = [
+  [os.homedir(), '~'],
+  [os.userInfo().username, '<用户>'],
+  [os.hostname(), '<主机>'],
+].filter(([text]) => text.length > 2)
+function clean(text) {
+  for (const [from, to] of secrets) text = text.replaceAll(from, to)
+  return text
+    .replace(/\x1b\[[0-9;]*m/g, '')
+    .replace(/\b([0-9a-f]{1,2}([:-]))(?:[0-9a-f]{1,2}\2){4}[0-9a-f]{1,2}\b/gi, '<MAC>')
+}
+const log = (text = '') => output.write(clean(text) + '\n')
+function say(text) {
+  console.log(text)
+  log(text)
+}
+
+const results = []
+async function step(name, run) {
+  say('\n===== ' + name)
+  const start = Date.now()
+  let status, note
+  try {
+    const detail = await run()
+    ;[status, note] = Array.isArray(detail) ? detail : ['通过', detail]
+  } catch (error) {
+    ;[status, note] = ['失败', error.message]
+  }
+  results.push({ name, status, note })
+  const seconds = ((Date.now() - start) / 1000).toFixed(1)
+  say(`----- ${status}（${seconds} 秒）${note ? '：' + note : ''}`)
+}
+
+/** 运行命令，完整输出写入日志，屏幕只显示符合 show 的行。 */
+function command(program, args, { limit = 60, show } = {}) {
+  return new Promise((resolve, reject) => {
+    log('$ ' + [program, ...args].join(' '))
+    const child = spawn(program, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, CARGO_TERM_COLOR: 'never' },
+    })
+    const lines = []
+    for (const stream of [child.stdout, child.stderr])
+      createInterface({ input: stream }).on('line', (line) => {
+        lines.push(line)
+        log(line)
+        if (show?.test(line)) console.log(clean(line))
+      })
+    const timer = setTimeout(() => child.kill('SIGKILL'), limit * 1000)
+    child.on('error', (error) => {
+      clearTimeout(timer)
+      reject(new Error(`无法运行 ${program}：${error.message}`))
+    })
+    child.on('close', (code, signal) => {
+      clearTimeout(timer)
+      if (signal) reject(new Error(`超过 ${limit} 秒或被终止`))
+      else if (code) reject(new Error(`退出码 ${code}`))
+      else resolve(lines.join('\n'))
+    })
+  })
+}
+
+/** 直接驱动网络诊断插件执行一个动作，返回结果或抛出错误。 */
+function action(name, input, limit = 60) {
+  return new Promise((resolve, reject) => {
+    const suffix = process.platform === 'win32' ? '.exe' : ''
+    const target = process.env.CARGO_TARGET_DIR ?? 'target'
+    const child = spawn(path.join(target, 'debug', 'custos-netdiag' + suffix), {
+      stdio: ['pipe', 'pipe', 'inherit'],
+    })
+    const send = (message) =>
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n')
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL')
+      reject(new Error(`超过 ${limit} 秒没有结果`))
+    }, limit * 1000)
+    child.on('error', reject)
+    child.on('exit', () => reject(new Error('插件意外退出')))
+    log(`动作 ${name} 输入 ${JSON.stringify(input)}`)
+    let hidden = 0
+    createInterface({ input: child.stdout }).on('line', (line) => {
+      const message = JSON.parse(line)
+      if (message.id === 1)
+        send({
+          id: 2,
+          method: 'action.invoke',
+          params: { task_id: 'v', action: name, input, connection: null },
+        })
+      else if (message.method === 'task.log') {
+        // 批量扫描会产生大量“关闭”记录，只统计数量。
+        if (message.params.level === 'debug') hidden++
+        else log(`  [${message.params.level}] ${message.params.message}`)
+      } else if (message.id === 2) {
+        clearTimeout(timer)
+        child.removeAllListeners('exit')
+        child.stdin.end()
+        if (hidden) log(`  （另有 ${hidden} 条关闭或无响应的探测记录）`)
+        log('结果 ' + JSON.stringify(message.result?.output ?? message.error, null, 1))
+        if (message.error) reject(new Error(message.error.message))
+        else resolve(message.result.output)
+      }
+    })
+    send({
+      id: 1,
+      method: 'initialize',
+      params: { protocol_versions: [0], core_version: '0', data_dir: '.', locale: 'zh-CN' },
+    })
+  })
+}
+
+say('Custos 验证开始，结果写入 ' + file)
+await step('环境信息', async () => {
+  log(`系统 ${os.type()} ${os.release()} ${os.arch()}，${os.cpus().length} 核`)
+  if (process.platform === 'darwin') await command('sw_vers', [])
+  if (process.platform === 'linux')
+    log(readFileSync('/etc/os-release', 'utf8').split('\n').slice(0, 2).join('\n'))
+  await command('git', ['log', '-1', '--format=%H %cd'])
+  await command('git', ['status', '--short'])
+  await command('rustc', ['--version'])
+  log('node ' + process.version)
+})
+await step('编译网络诊断插件', () =>
+  command('cargo', ['build', '--locked', '-p', 'custos-netdiag'], { limit: 1800 }).then(() => ''),
+)
+
+let gateway
+await step('本机网络', async () => {
+  const { items } = await action('local_network', {})
+  const value = (label) => items.find((i) => i.label === label)?.value
+  gateway = value('网关')
+    ?.split('，')
+    .find((ip) => /^\d+\.\d+\.\d+\.\d+$/.test(ip))
+  if (!gateway) return ['需确认', '没有识别到 IPv4 网关']
+  return `网关 ${gateway}，DNS ${value('DNS 服务器')}`
+})
+await step('网卡流量', async () => {
+  const { rows } = await action('traffic_usage', { seconds: 3, down_mbps: 100, up_mbps: 100 })
+  const busy = rows.filter((r) => typeof r.current === 'number')
+  if (!busy.length) return ['需确认', '没有读到任何网卡的速率']
+  return busy.map((r) => `${r.interface} ${r.direction} ${r.average} Mbps`).join('；')
+})
+await step('域名解析', async () => {
+  const { rows } = await action('dns_lookup', { domain: 'www.baidu.com' })
+  return `${rows.length} 条记录`
+})
+const quality = (row) =>
+  row.status === 'ok' || row.status === 'unstable'
+    ? `${row.ip} 平均 ${row.avg_ms} 毫秒，丢失 ${row.loss_percent}%`
+    : ['需确认', `${row.ip} ${row.status}：${row.message}`]
+await step('ping 本机', async () =>
+  quality((await action('ping', { host: '127.0.0.1', count: 3, interval_ms: 200 })).rows[0]),
+)
+await step('ping 网关', async () => {
+  if (!gateway) return ['跳过', '未识别到网关']
+  return quality((await action('ping', { host: gateway, count: 3, interval_ms: 200 })).rows[0])
+})
+await step('ping 外网 223.5.5.5', async () =>
+  quality((await action('ping', { host: '223.5.5.5', count: 3, interval_ms: 200 })).rows[0]),
+)
+await step('路由追踪 223.5.5.5', async () => {
+  const { rows } = await action('traceroute', { host: '223.5.5.5', max_hops: 12 }, 140)
+  const known = rows.filter((r) => r.ip).length
+  if (!known) return ['需确认', '没有识别到任何一跳']
+  return `${rows.length} 跳，其中 ${known} 跳有响应`
+})
+await step('端口检测', async () => {
+  const { rows } = await action('tcp_check', {
+    targets: [
+      { host: 'www.baidu.com', port: 443 },
+      { host: '127.0.0.1', port: 1 },
+    ],
+    count: 3,
+    interval_ms: 200,
+  })
+  if (rows[1].status !== 'failed' || !rows[1].message.includes('拒绝连接'))
+    throw new Error('关闭的端口没有报告为拒绝连接：' + rows[1].message)
+  return quality(rows[0])
+})
+await step('证书检查', async () => {
+  const { items } = await action('tls_inspect', { host: 'www.baidu.com', port: 443 })
+  return '校验结论：' + items.find((i) => i.label === '校验结论').value
+})
+await step('探测本机端口', async () => {
+  const { nodes } = await action('discover', { networks: ['127.0.0.1'], count: 1 })
+  const ports = nodes.find((n) => n.id === '127.0.0.1').ports
+  return '开放：' + (ports.map((p) => p.port).join(' ') || '无常用端口')
+})
+if (flags.has('--scan'))
+  await step('探测本机所在网段', async () => {
+    const { nodes, summary } = await action('discover', { count: 2 }, 700)
+    const alive = summary.networks.map((n) => `${n.network} 存活 ${n.alive} 台`)
+    return alive.join('；') + `；网络图 ${nodes.length} 个节点`
+  })
+if (!flags.has('--quick'))
+  await step('Rust 测试', async () => {
+    const show = /^test result|FAILED|panicked|^error/
+    const text = await command(
+      'cargo',
+      ['test', '--workspace', '--locked', '--no-fail-fast'],
+      { limit: 3600, show },
+    )
+    return (text.match(/^test .* \.\.\. ok$/gm)?.length ?? 0) + ' 项通过'
+  })
+if (!flags.has('--no-ui')) await ui()
+if (!flags.has('--no-app') && process.platform === 'darwin') await app()
+
+/** 启动开发服务，用真实浏览器操作界面。 */
+async function ui() {
+  let server, browser, page
+  const errors = []
+  const shot = (name) =>
+    page.screenshot({ path: path.join(folder, name + '.png'), fullPage: true })
+  const base = 'http://127.0.0.1:5173/'
+  const online = () => page.getByText('● 已连接').waitFor({ timeout: 20000 })
+  // 首个面板显示任务状态。
+  const state = (text, seconds = 30) =>
+    page.locator('.panel').first().getByText(text).waitFor({ timeout: seconds * 1000 })
+  const open = async (title) => {
+    await page.goto(base + '#/')
+    await page.locator('.card', { hasText: title }).first().click()
+    await page.locator('form').waitFor()
+  }
+  const fill = async (field, value) => {
+    const input = page.locator(`[data-path="${field}"] input`)
+    if (!(await input.isVisible())) await page.getByText('高级选项').click()
+    await input.fill(String(value))
+  }
+  const run = async () => {
+    await page.getByRole('button', { name: '执行动作' }).click()
+    await page.waitForURL(/#\/tasks\/\d+$/)
+  }
+  try {
+    await step('界面：启动服务与浏览器', async () => {
+      server = spawn('bash', ['scripts/dev.sh'], {
+        detached: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      let exited = false
+      server.on('exit', () => (exited = true))
+      for (const stream of [server.stdout, server.stderr])
+        createInterface({ input: stream }).on('line', (line) => log('  dev: ' + line))
+      await until(
+        async () => {
+          if (exited)
+            throw new Error('开发服务启动失败。如果另一个终端正在运行 dev.sh，请先停止它')
+          return fetch(base).then((r) => r.ok, () => false)
+        },
+        1800,
+        '启动开发服务',
+      )
+      // WebKit 与 macOS 桌面 App 使用的内核相同。
+      const kind = process.env.CUSTOS_BROWSER ?? 'webkit'
+      const executablePath = process.env.CUSTOS_BROWSER_PATH
+      const require = createRequire(path.join(root, 'web/package.json'))
+      if (!executablePath)
+        await command(
+          process.execPath,
+          [path.join(path.dirname(require.resolve('playwright')), 'cli.js'), 'install', kind],
+          { limit: 900 },
+        )
+      browser = await require('playwright')[kind].launch({ executablePath })
+      page = await browser.newPage({ viewport: { width: 1280, height: 850 }, locale: 'zh-CN' })
+      page.setDefaultTimeout(15000)
+      page.on('pageerror', (e) => errors.push(String(e)))
+      page.on('console', (m) => m.type() === 'error' && errors.push(m.text()))
+      return kind + ' ' + browser.version()
+    })
+    if (!page) return
+    await step('界面：首页', async () => {
+      await page.goto(base)
+      await online()
+      const count = await page.locator('.card').count()
+      await shot('1-首页')
+      if (count < 9) throw new Error(`只显示了 ${count} 个动作`)
+      return count + ' 个动作'
+    })
+    await step('界面：表单校验与端口检测', async () => {
+      await open('端口检测')
+      await fill('/targets/0/host', '127.0.0.1')
+      await fill('/targets/0/port', 99999)
+      await page.getByRole('button', { name: '执行动作' }).click()
+      await page.getByText('最大值 65535').waitFor()
+      await fill('/targets/0/port', 5173)
+      await page.getByRole('button', { name: '添加一行' }).click()
+      await fill('/targets/1/host', '127.0.0.1')
+      await fill('/targets/1/port', 1)
+      await fill('/count', 2)
+      await run()
+      await state('成功')
+      const text = await page.locator('table').innerText()
+      await shot('2-端口检测')
+      if (!text.includes('正常') || !text.includes('拒绝连接'))
+        throw new Error('结果表格不正确：' + text)
+    })
+    // 本机网络页面含 MAC 地址，不截图。
+    for (const [title, input] of [
+      ['本机网络', {}],
+      ['连通性检测', { '/host': gateway ?? '127.0.0.1', '/count': 2 }],
+      ['路由追踪', { '/host': gateway ?? '127.0.0.1' }],
+    ])
+      await step('界面：' + title, async () => {
+        await open(title)
+        for (const [field, value] of Object.entries(input)) await fill(field, value)
+        await run()
+        await state(/成功|失败/, 60)
+        if (title !== '本机网络') await shot('3-' + title)
+        await state('成功', 1)
+        if (await page.locator('.panel').nth(1).locator('pre').count())
+          throw new Error('结果没有显示为表格')
+      })
+    await step('界面：实时日志、断线恢复与取消', async () => {
+      await open('网卡流量')
+      await fill('/seconds', 60)
+      await run()
+      const line = (n) => page.locator('.logs').getByText(`第 ${n} 次`).first()
+      await line(2).waitFor()
+      await page.context().setOffline(true)
+      await sleep(2500)
+      await page.context().setOffline(false)
+      // 离线模式不会断开已建立的连接，刷新页面以重新订阅并补齐历史。
+      await page.reload()
+      await online()
+      await line(3).waitFor()
+      await line(4).waitFor()
+      await page.getByRole('button', { name: '取消任务' }).click()
+      await state('已取消')
+      await shot('4-取消任务')
+    })
+    await step('界面：谨慎操作的确认', async () => {
+      await open('探测网段与端口')
+      await page.getByRole('button', { name: '添加一行' }).click()
+      await fill('/networks/0', '127.0.0.1')
+      await fill('/count', 1)
+      const dialog = page.locator('dialog[open]')
+      await page.getByRole('button', { name: '执行动作' }).click()
+      await dialog.waitFor()
+      await shot('5-确认')
+      await dialog.getByRole('button', { name: '取消' }).click()
+      if (page.url().includes('/tasks/')) throw new Error('取消后仍然执行了')
+      await page.getByRole('button', { name: '执行动作' }).click()
+      await dialog.getByRole('button', { name: '确认执行' }).click()
+      await page.waitForURL(/#\/tasks\/\d+$/)
+      await state('成功', 60)
+      await shot('6-探测结果')
+    })
+    await step('界面：任务记录与手机宽度', async () => {
+      await page.goto(base + '#/tasks')
+      await page.locator('table a').first().waitFor()
+      await shot('7-任务记录')
+      await page.setViewportSize({ width: 375, height: 800 })
+      await page.emulateMedia({ colorScheme: 'dark' })
+      await shot('8-手机深色')
+      const width = await page.evaluate(() => document.documentElement.scrollWidth)
+      if (width > 375) throw new Error(`页面宽度 ${width}，超出屏幕`)
+    })
+    await step('界面：浏览器报错', async () => {
+      // 主动断网与刷新会产生预期内的网络错误。
+      const real = errors.filter((e) => !/network|offline|Failed to load|cancelled|aborted/i.test(e))
+      errors.forEach((e) => log('  ' + e))
+      if (real.length) throw new Error(real.join('；'))
+      return '无'
+    })
+  } finally {
+    await browser?.close().catch(() => {})
+    if (server?.pid)
+      await step('界面：停止服务', async () => {
+        const done = new Promise((resolve) => server.on('exit', resolve))
+        if (server.exitCode === null) process.kill(server.pid, 'SIGTERM')
+        await Promise.race([done, sleep(25000)])
+        if (existsSync('.dev/runtime.json')) throw new Error('服务没有正常退出')
+      })
+  }
+}
+
+/** Playwright 无法控制系统 WebView，因此通过进程、连接和接口判断桌面 App 是否正常。 */
+async function app() {
+  await step('桌面 App：构建', () =>
+    command('./scripts/build-app.sh', [], { limit: 3600, show: /^error|已生成/ }).then(() => ''),
+  )
+  if (results.at(-1).status === '失败') return
+  const bundle = path.resolve(
+    process.env.CARGO_TARGET_DIR ?? 'target',
+    'release/bundle/macos/Custos.app',
+  )
+  const data = path.join(os.homedir(), 'Library/Application Support/custos')
+  const read = (name) => {
+    try {
+      return readFileSync(path.join(data, name), 'utf8')
+    } catch {
+      return undefined
+    }
+  }
+  const runtime = () => {
+    const text = read('runtime.json')
+    return text && JSON.parse(text)
+  }
+  const api = async (name, body) => {
+    const reply = await fetch(`http://127.0.0.1:${runtime().port}/api/${name}`, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: { authorization: 'Bearer ' + read('token'), 'content-type': 'application/json' },
+      body: body && JSON.stringify(body),
+    })
+    const text = await reply.text()
+    if (!reply.ok) throw new Error(`${name} 返回 ${reply.status}：${text}`)
+    return text && JSON.parse(text)
+  }
+  const list = (program, args) => command(program, args).catch(() => '')
+  const pid = async () => (await list('pgrep', ['-x', 'custos-desktop'])).trim()
+  // 只有界面脚本正常运行后，App 才会建立事件流连接。
+  const connected = async () =>
+    (await list('lsof', ['-nP', `-iTCP:${runtime()?.port}`, '-sTCP:ESTABLISHED'])).includes('custos-de')
+  const quit = async () => {
+    const id = await pid()
+    if (id) process.kill(Number(id), 'SIGTERM')
+    await until(async () => !(await pid()), 15, '退出 App')
+  }
+  if (await pid()) {
+    results.push({ name: '桌面 App：运行', status: '跳过', note: 'Custos 正在运行，请退出后重试' })
+    return
+  }
+  const before = runtime()?.pid
+  let service, task
+  await step('桌面 App：启动并连接服务', async () => {
+    await command('codesign', ['--verify', '--deep', bundle])
+    await command('open', [bundle])
+    await until(runtime, 60, '启动服务')
+    await until(connected, 60, '建立界面到服务的连接')
+    service = runtime().pid
+    const { plugins, errors } = await api('plugins')
+    if (errors.length) throw new Error(JSON.stringify(errors))
+    return `插件 ${plugins.map((p) => p.id + ' ' + p.version).join('、')}`
+  })
+  await step('桌面 App：经服务访问内网', async () => {
+    if (!gateway) return ['跳过', '未识别到网关']
+    // 首次访问内网时系统会询问权限，需要有人点击“允许”。
+    say('如果弹出“查找本地网络上的设备”，请点击允许。')
+    const input = { host: gateway, count: 3, interval_ms: 3000 }
+    const { id } = await api('tasks', { plugin: 'custos.netdiag', action: 'ping', input })
+    const done = await until(
+      async () => {
+        const t = await api('tasks/' + id)
+        return ['queued', 'running'].includes(t.state) ? undefined : t
+      },
+      60,
+      '完成任务',
+    )
+    log(JSON.stringify(done))
+    if (done.state !== 'succeeded') throw new Error(done.error_message)
+    return quality(done.result.rows[0])
+  })
+  await step('桌面 App：退出后任务继续', async () => {
+    const input = { seconds: 20 }
+    task = (await api('tasks', { plugin: 'custos.netdiag', action: 'traffic_usage', input })).id
+    await sleep(1500)
+    await quit()
+    await sleep(1500)
+    if (runtime()?.pid !== service) throw new Error('服务随 App 一起退出了')
+    const { state } = await api('tasks/' + task)
+    if (state !== 'running') throw new Error('任务状态为 ' + state)
+  })
+  await step('桌面 App：重新打开接回服务', async () => {
+    await command('open', [bundle])
+    await until(connected, 60, '重新连接')
+    if (runtime().pid !== service) throw new Error('启动了新的服务')
+    await api(`tasks/${task}/cancel`, null).catch(() => {})
+  })
+  await step('桌面 App：清理', async () => {
+    await quit()
+    if (service === before) return '服务在验证前已运行，保持运行'
+    await api('shutdown', null)
+    await until(() => !runtime(), 25, '停止服务')
+  })
+  log(read('custosd.log') ?? '')
+}
+
+say('\n===== 汇总')
+for (const { name, status, note } of results) say(`${status}\t${name}${note ? '\t' + note : ''}`)
+const failed = results.filter((r) => r.status === '失败').length
+const archive = folder + '.tar.gz'
+say(`\n${failed ? failed + ' 项失败。' : '没有失败项。'}请把这个文件发回：${archive}`)
+say('日志已遮盖用户名、主机名和 MAC 地址；日志和截图含内网 IP，发送前可自行检查。')
+await new Promise((resolve) => output.end(resolve))
+await new Promise((resolve) =>
+  spawn('tar', ['-czf', archive, '-C', root, 'verify-result'], { stdio: 'inherit' }).on(
+    'close',
+    resolve,
+  ),
+)
+process.exit(failed ? 1 : 0)

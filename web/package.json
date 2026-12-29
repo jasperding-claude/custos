@@ -9,6 +9,7 @@
     "build": "vite build"
   },
   "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
     "element-plus": "^2.14.10",
     "lossless-json": "^4.3.4",
     "pinia": "^4.1.1",
@@ -16,10 +17,12 @@
     "vue-router": "^4.6.5"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
     "@types/node": "^24.19.5",
     "@vitejs/plugin-vue": "^6.1.2",
     "jsdom": "^31.3.0",
     "oxlint": "^1.99.0",
+    "playwright": "^1.66.1",
     "typescript": "~5.9.3",
     "vite": "^8.4.6",
     "vitest": "^5.1.2",

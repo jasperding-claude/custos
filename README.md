@@ -9,6 +9,37 @@ Custos（守望）：项目现场运维工具，涵盖数据库、时序库、�
 - [路线图与任务](docs/roadmap.md)
 - [开发约定](AGENTS.md)
 
+## 桌面 App
+
+在 macOS 上构建并打开：
+
+```bash
+mise exec -- ./scripts/build-app.sh
+```
+
+```bash
+open target/release/bundle/macos/Custos.app
+```
+
+首次构建需要数分钟。App 只有本机临时签名，**只能在构建它的 Mac 上使用**，复制到其他电脑会被系统拦截；正式签名与公证在后续阶段处理。
+
+- App 会自动启动后台服务 `custosd`。退出 App 后服务继续运行，任务不会中断；需要停止时点击右上角“停止服务”。
+- macOS 首次探测内网时会询问是否允许访问本地网络，请选择允许，否则网络诊断会误报为不通。误点拒绝可在“系统设置 → 隐私与安全性 → 本地网络”中打开。
+- 数据、日志（`custosd.log`）和插件位于 `~/Library/Application Support/custos`。
+- 开发时运行 `mise exec -- ./scripts/dev-desktop.sh`，数据单独存放在 `.dev/desktop`。
+
+在 Linux 上编译需要 WebKitGTK 开发库（Debian、Ubuntu 为 `libwebkit2gtk-4.1-dev`）。
+
+## 在真实机器上验证
+
+```bash
+./scripts/verify.sh
+```
+
+一条命令完成全部步骤：安装工具、运行 Rust 测试、检查网络诊断的各项功能、由 Playwright 自动操作界面；macOS 上还会构建桌面 App，并检查启动、连接、退出与重开。日志和截图写入 `verify-result/`，并打包为 `verify-result.tar.gz`。日志会遮盖用户名、主机名和 MAC 地址，但日志和截图包含内网 IP。
+
+可选参数：`--quick` 跳过 Rust 测试，`--no-ui` 跳过界面，`--no-app` 跳过桌面 App，`--scan` 额外探测本机所在网段（请先确认允许扫描）。
+
 ## 开发环境
 
 工具版本由 [mise](https://mise.jdx.dev) 管理，首次进入仓库时执行：
