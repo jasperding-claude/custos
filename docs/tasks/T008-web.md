@@ -15,7 +15,7 @@ Vue 3、TypeScript、Vite、Vue Router、Pinia、Element Plus、Vitest，包管�
 - **动作页**：由 `input_schema` 生成表单，提交后进入任务详情。
 - **任务页**：列表、状态、进度、实时日志、结果、取消。
 - **结果组件**：`table`、`keyvalue`、`chart`、`text` 四种。
-- CI 增加前端检查，在 Ubuntu 上运行即可。
+- `scripts/ci.sh` 增加前端检查。
 
 表单支持的 schema 子集：`string`、`integer`、`number`、`boolean`、`enum`、字符串或对象数组，以及 `title`、`description`、`default`、`required` 和数值、长度限制。遇到不支持的结构时退化为 JSON 编辑框，不得静默忽略字段。
 

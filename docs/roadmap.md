@@ -2,11 +2,11 @@
 
 ## 第一阶段：打通骨架
 
-用不依赖数据库的网络诊断插件，验证协议、插件管理、任务与事件。以 macOS 为主平台：手工验收在 macOS 上进行，Linux 与 Windows 须通过 CI。
+用不依赖数据库的网络诊断插件，验证协议、插件管理、任务与事件。以 macOS 为主平台：手工验收在 macOS 上进行，其他系统至少通过本地 CI 的编译检查，Windows 的运行时测试留到有 Windows 环境时补做。
 
 | 任务 | 内容 | 依赖 |
 |---|---|---|
-| [T001](tasks/T001-workspace.md) | 工作区与三系统 CI | — |
+| [T001](tasks/T001-workspace.md) | 工作区与本地 CI | — |
 | [T002](tasks/T002-protocol.md) | 协议类型与编解码 | T001 |
 | [T003](tasks/T003-plugin-sdk.md) | 插件 SDK 与示例插件 | T002 |
 | [T004](tasks/T004-plugin-host.md) | 插件加载与进程管理 | T003 |
