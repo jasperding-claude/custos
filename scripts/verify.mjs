@@ -150,7 +150,7 @@ function command(program, args, { limit = 60, show, env } = {}) {
 }
 
 /** 直接驱动网络诊断插件执行一个动作，返回结果或抛出错误。 */
-function action(name, input, limit = 60) {
+function action(name, input, limit = 60, onProgress) {
   return new Promise((resolve, reject) => {
     const suffix = process.platform === 'win32' ? '.exe' : ''
     const child = spawn(path.join(target, 'debug', 'custos-netdiag' + suffix), {
@@ -174,6 +174,7 @@ function action(name, input, limit = 60) {
           method: 'action.invoke',
           params: { task_id: 'v', action: name, input, connection: null },
         })
+      else if (message.method === 'task.progress') onProgress?.(message.params.message)
       else if (message.method === 'task.log') {
         // 批量扫描会产生大量“关闭”记录，只统计数量。
         if (message.params.level === 'debug') hidden++
@@ -301,6 +302,23 @@ await step('按网络图验证', async () => {
   if (status.other !== 'unverified') throw new Error('其他机器之间的连线被判为 ' + status.other)
   return '不通的诊断：' + edges[2].message
 })
+await step('带宽测试（本机两个进程之间）', async () => {
+  let paired
+  const code = new Promise((resolve) => (paired = resolve))
+  const listening = action('bandwidth_listen', { port: 0, wait_s: 30 }, 60, (text) => {
+    const found = text.match(/^配对码 (\S+)，端口 (\d+)/)
+    if (found) paired(found)
+  })
+  const found = await Promise.race([code, listening.then(() => undefined)])
+  if (!found) throw new Error('没有取得配对码')
+  const input = { host: '127.0.0.1', port: Number(found[2]), code: found[1], seconds: 3 }
+  const { rows } = await action('bandwidth_test', { ...input, limit_mbps: 50 })
+  await listening
+  for (const row of rows)
+    if (Math.abs(row.available - 50) > 7.5)
+      throw new Error(`限速 50 Mbit/s，${row.direction}测得 ${row.available}`)
+  return rows.map((r) => `${r.direction} ${r.available} Mbit/s`).join('，') + '（限速 50）'
+})
 if (flags.has('--scan'))
   await step('探测本机所在网段', async () => {
     const { nodes, summary } = await action('discover', { count: 2 }, 700)
@@ -354,7 +372,7 @@ async function ui() {
     page.locator('.panel').first().getByText(text).waitFor({ timeout: seconds * 1000 })
   const open = async (title) => {
     await page.goto(base + '#/')
-    await page.locator('.card', { hasText: title }).first().click()
+    await page.locator('.card').filter({ has: page.getByText(title, { exact: true }) }).click()
     await page.locator('form').first().waitFor()
   }
   const fill = async (field, value) => {
@@ -364,6 +382,8 @@ async function ui() {
   }
   const run = async () => {
     await page.getByRole('button', { name: '执行动作' }).click()
+    const confirm = page.locator('dialog[open]').getByRole('button', { name: '确认执行' })
+    if (await confirm.isVisible()) await confirm.click()
     await page.waitForURL(/#\/tasks\/\d+$/)
   }
   try {
@@ -418,7 +438,7 @@ async function ui() {
       await online()
       const count = await page.locator('.card').count()
       await shot('1-首页')
-      if (count < 14) throw new Error(`只显示了 ${count} 个动作`)
+      if (count < 17) throw new Error(`只显示了 ${count} 个动作`)
       return count + ' 个动作'
     })
     await step('界面：表单校验与端口检测', async () => {
@@ -547,7 +567,23 @@ async function ui() {
         await list.first().getByRole('button', { name: label }).click()
       await page.getByText('已删除').waitFor()
     })
+    await step('界面：带宽测试', async () => {
+      await open('带宽测试：在对端等待')
+      await run()
+      const text = await page.getByText(/^\s*配对码 \S+，端口/).first().innerText()
+      const [, code] = text.match(/配对码 (\S+)，/)
+      await open('带宽测试')
+      await fill('/host', '127.0.0.1')
+      await fill('/code', code)
+      await fill('/seconds', 3)
+      await fill('/limit_mbps', 50)
+      await run()
+      await state('成功', 40)
+      await page.getByText('已用只包含两端机器自身的流量').waitFor()
+      await shot('6-带宽测试')
+    })
     await step('界面：1000 个节点的网络图', async () => {
+      await open('按网络图验证')
       const big = { nodes: [{ id: 'local', kind: 'local' }], edges: [] }
       for (let i = 0; i < 999; i++) {
         big.nodes.push({ id: 'n' + i, address: `10.0.${i >> 8}.${i & 255}` })

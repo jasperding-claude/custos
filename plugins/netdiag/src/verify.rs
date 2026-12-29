@@ -14,6 +14,9 @@ const CONCURRENCY: usize = 64;
 /// 最多对多少个不通的地址做路由追踪。同一处断点通常影响多条连线。
 const MAX_TRACES: usize = 5;
 // 为诊断和汇总预留时间，保证总时限前给出结果。
+/// 带宽测试依次进行，避免互相影响，因此限制数量。
+const MAX_BANDWIDTH: usize = 10;
+const BANDWIDTH_SECONDS: u64 = 5;
 const PROBE_LIMIT: Duration = Duration::from_secs(600);
 const TRACE_END: Duration = Duration::from_secs(640);
 
@@ -24,6 +27,38 @@ struct Check {
     label: String,
     host: String,
     port: Option<u16>,
+    bandwidth: Option<Bandwidth>,
+}
+
+/// 对端 iperf3 服务的端口，以及上下行均须达到的速度。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Bandwidth {
+    port: u16,
+    min: Option<f64>,
+}
+
+impl Bandwidth {
+    fn parse(edge: &Value, id: &str) -> Result<Option<Self>> {
+        let Some(v) = edge.get("bandwidth").filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        let wrong = |_| reject(format!("连线 {id} 的带宽测试端口或最低要求无效"));
+        Ok(Some(Self {
+            port: integer(v, "port", 1, 65535, 5201).map_err(wrong)? as u16,
+            min: number(v, "min_mbps", 0.1, 1e6).map_err(wrong)?,
+        }))
+    }
+
+    /// 低于要求的原因，达到要求时为空。
+    fn shortfall(self, up: f64, down: f64) -> Option<String> {
+        let min = self.min?;
+        let slow: Vec<_> = [("上行", up), ("下行", down)]
+            .into_iter()
+            .filter(|(_, v)| *v < min)
+            .map(|(name, v)| format!("{name} {v:.1}"))
+            .collect();
+        (!slow.is_empty()).then(|| format!("带宽低于要求的 {min} Mbit/s：{}", slow.join("，")))
+    }
 }
 
 fn reject(message: impl AsRef<str>) -> RpcError {
@@ -108,6 +143,7 @@ fn plan(graph: &Value, own: &HashSet<IpAddr>) -> Result<Vec<Check>> {
             label,
             host: host.into(),
             port,
+            bandwidth: Bandwidth::parse(edge, id)?,
         });
     }
     if checks.len() > MAX_CHECKS {
@@ -115,6 +151,9 @@ fn plan(graph: &Value, own: &HashSet<IpAddr>) -> Result<Vec<Check>> {
             "从本机出发的连线有 {} 条，单次最多验证 {MAX_CHECKS} 条，请拆分网络图",
             checks.len()
         )));
+    }
+    if checks.iter().filter(|c| c.bandwidth.is_some()).count() > MAX_BANDWIDTH {
+        return Err(reject(format!("单次最多对 {MAX_BANDWIDTH} 条连线测试带宽")));
     }
     Ok(checks)
 }
@@ -159,10 +198,12 @@ pub async fn topology(task: &Task, v: &Value) -> Result {
         }
         None => (limit + opt.interval) * opt.count as u32,
     } + Duration::from_secs(5);
-    if each * waves > PROBE_LIMIT {
+    let measured = checks.iter().filter(|c| c.bandwidth.is_some()).count() as u64;
+    let longest = each * waves + Duration::from_secs(measured * (2 * BANDWIDTH_SECONDS + 2));
+    if longest > PROBE_LIMIT {
         return Err(reject(format!(
             "最长可能需要 {} 秒，超过 {} 秒的上限，请减少连线、次数、时长或单次超时",
-            (each * waves).as_secs(),
+            longest.as_secs(),
             PROBE_LIMIT.as_secs()
         )));
     }
@@ -193,7 +234,7 @@ pub async fn topology(task: &Task, v: &Value) -> Result {
     let progress = Progress::new(task);
     let limiter = Limiter::new(200);
     let done = AtomicUsize::new(0);
-    let rows: Vec<(Check, Value)> = stream::iter(checks)
+    let mut rows: Vec<(Check, Value)> = stream::iter(checks)
         .map(|check| {
             let (limiter, progress, done) = (&limiter, &progress, &done);
             async move {
@@ -224,6 +265,15 @@ pub async fn topology(task: &Task, v: &Value) -> Result {
         })
         .collect()
         .await;
+
+    for (check, row) in &mut rows {
+        if let Some(wanted) = check.bandwidth
+            && ["ok", "unstable"].contains(&row["status"].as_str().unwrap_or_default())
+        {
+            progress.set((0, 85), planned, planned, "测试带宽").await;
+            measure(task, check, wanted, row).await;
+        }
+    }
 
     let mut doctor = Doctor {
         task,
@@ -297,6 +347,71 @@ fn apply(graph: &mut Value, results: &BTreeMap<usize, (Check, Value)>) -> Value 
         edge["metrics"] = metrics;
     }
     summary
+}
+
+/// 用对端的 iperf3 服务测量带宽，结果合并到该连线。
+async fn measure(task: &Task, check: &Check, wanted: Bandwidth, row: &mut Value) {
+    let label = &check.label;
+    let plan = bandwidth::Plan {
+        seconds: BANDWIDTH_SECONDS,
+        streams: 1,
+        limit: None,
+        given: [None; 2],
+    };
+    task.ctx
+        .log(
+            LogLevel::Warn,
+            format!("[{label}] 开始测试带宽，约 10 秒，会占用链路"),
+        )
+        .await;
+    let host = row["ip"].as_str().unwrap_or(&check.host).to_owned();
+    let mut speeds = [0.; 2];
+    let mut problem = None;
+    for (i, name) in ["上行", "下行"].into_iter().enumerate() {
+        let samples = iperf::measure(task, &host, wanted.port, &plan, i == 1).await;
+        match samples.map(|s| bandwidth::speed(&s)) {
+            Ok(Some(speed)) => {
+                speeds[i] = speed.average;
+                task.log(
+                    true,
+                    format!("[{label}] {name}带宽 {:.1} Mbit/s", speed.average),
+                )
+                .await;
+            }
+            other => {
+                let why = other.err().map_or("没有数据".into(), |e| e.message);
+                task.log(false, format!("[{label}] {name}带宽未能测量：{why}"))
+                    .await;
+                problem = Some(why);
+                break;
+            }
+        }
+    }
+    let message = match problem {
+        // 有带宽要求却没有测到，不能当作满足要求。
+        Some(why) => {
+            row["status"] = json!("unverified");
+            Some(format!("已连通，但带宽未能测量：{why}"))
+        }
+        None => {
+            row["up_mbps"] = json!(speeds[0]);
+            row["down_mbps"] = json!(speeds[1]);
+            let short = wanted.shortfall(speeds[0], speeds[1]);
+            if short.is_some() {
+                row["status"] = json!("unstable");
+            }
+            short
+        }
+    };
+    if let Some(message) = message {
+        let before = row["message"].as_str().unwrap_or_default();
+        let joined = [before, &message]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("；");
+        row["message"] = json!(joined);
+    }
 }
 
 /// 没有端口的连线只能检查 ICMP。无响应不能断定不通，标为未验证。
@@ -558,6 +673,14 @@ mod tests {
             (edge(json!({"port":70000})), "端口无效"),
             (edge(json!({"protocol":"tcp"})), "缺少端口"),
             (edge(json!({"protocol":"route","port":1})), "不应填写端口"),
+            (
+                edge(json!({"port":1,"bandwidth":{"port":0}})),
+                "带宽测试端口",
+            ),
+            (
+                edge(json!({"port":1,"bandwidth":{"min_mbps":"9"}})),
+                "带宽测试端口",
+            ),
         ] {
             let message = plan(&graph, &none).err().map(|e| e.message);
             assert!(
@@ -599,6 +722,26 @@ mod tests {
                 .is_some_and(|m| m.contains("源端"))
         );
         assert_eq!(g["nodes"][1]["x"], 10);
+    }
+
+    #[test]
+    fn bandwidth_requirement() {
+        let edge = json!({"bandwidth":{"min_mbps":100}});
+        let wanted = Bandwidth::parse(&edge, "a").ok().flatten();
+        let wanted = wanted.unwrap_or_else(|| unreachable!());
+        assert_eq!((wanted.port, wanted.min), (5201, Some(100.)));
+        assert_eq!(wanted.shortfall(100., 250.), None);
+        let text = wanted.shortfall(40., 250.).unwrap_or_default();
+        assert!(
+            text.contains("上行 40.0") && !text.contains("下行"),
+            "{text}"
+        );
+        let free = Bandwidth {
+            min: None,
+            ..wanted
+        };
+        assert_eq!(free.shortfall(1., 1.), None);
+        assert_eq!(Bandwidth::parse(&json!({}), "a").ok(), Some(None));
     }
 
     #[test]

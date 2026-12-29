@@ -98,6 +98,9 @@ const result = computed(() => {
       type: 'table',
       columns,
       rows: d.rows as Record<string, unknown>[],
+      notes: Array.isArray(d.notes)
+        ? d.notes.filter((n) => typeof n === 'string')
+        : [],
     } as const
   }
   if (
@@ -154,6 +157,9 @@ const result = computed(() => {
         </tr>
       </tbody>
     </table></div>
+    <ul v-if="result.notes.length" class="muted">
+      <li v-for="note in result.notes" :key="note">{{ note }}</li>
+    </ul>
   </template>
   <template v-else>
     <p v-if="!result.series.length">暂无数据</p>

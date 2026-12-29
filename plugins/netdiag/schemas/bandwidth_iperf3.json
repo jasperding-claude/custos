@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "对端只有 iperf3 服务（iperf3 -s）时使用，本机需已安装 iperf3。测试会尽可能占满链路，可能影响现场业务。请避开业务高峰，或设置限速。",
+  "properties": {
+    "host": {
+      "title": "对端主机名或 IP",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253
+    },
+    "port": {
+      "title": "对端端口",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535,
+      "default": 5201
+    },
+    "seconds": {
+      "title": "每个方向的时长（秒）",
+      "type": "integer",
+      "minimum": 3,
+      "maximum": 60,
+      "default": 10
+    },
+    "streams": {
+      "title": "并发连接数",
+      "description": "延迟高的链路可适当增加",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 8,
+      "default": 1
+    },
+    "limit_mbps": {
+      "title": "限速（Mbit/s）",
+      "description": "留空则不限速",
+      "type": "number",
+      "minimum": 0.1,
+      "maximum": 100000
+    },
+    "up_mbps": {
+      "title": "上行总带宽（Mbit/s）",
+      "description": "填写专线签约带宽，留空则按网卡速率或估算",
+      "type": "number",
+      "minimum": 0.1,
+      "maximum": 1000000
+    },
+    "down_mbps": {
+      "title": "下行总带宽（Mbit/s）",
+      "type": "number",
+      "minimum": 0.1,
+      "maximum": 1000000
+    }
+  },
+  "required": [
+    "host"
+  ],
+  "additionalProperties": false
+}

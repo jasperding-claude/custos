@@ -584,3 +584,183 @@ fn verifies_topology() -> Result {
     }
     p.finish()
 }
+
+/// 启动监听，返回配对码。端口由系统分配。
+fn listening(p: &mut Process, input: Value) -> Result<(u16, String)> {
+    p.invoke("bandwidth_listen", input)?;
+    loop {
+        let message = p.read()?;
+        let text = message["params"]["message"].as_str().unwrap_or_default();
+        if message["method"] == "task.progress"
+            && let Some(rest) = text.strip_prefix("配对码 ")
+        {
+            let (code, port) = rest.split_once("，端口 ").ok_or("format")?;
+            return Ok((port.parse()?, code.into()));
+        }
+        assert!(message["method"].is_string(), "{message}");
+        // 配对码不得写入日志。
+        assert!(!text.contains("配对码"), "{text}");
+    }
+}
+
+fn closed(port: u16) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+#[test]
+fn measures_bandwidth_on_loopback() -> Result {
+    let (mut server, mut client) = (Process::start()?, Process::start()?);
+    let (port, code) = listening(&mut server, json!({"port":0,"wait_s":60}))?;
+    client.invoke(
+        "bandwidth_test",
+        json!({
+            "host":"127.0.0.1","port":port,"code":code.to_lowercase(),
+            "seconds":3,"streams":2,"limit_mbps":50,"up_mbps":100
+        }),
+    )?;
+    let (logs, progress, reply) = client.collect()?;
+    let output = &reply["result"]["output"];
+    let rows = output["rows"].as_array().ok_or_else(|| reply.to_string())?;
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        let rate = row["available"].as_f64().ok_or("rate")?;
+        assert!((42.5..57.5).contains(&rate), "{reply}");
+        assert!(
+            row["used"].is_number() && row["peer_used"].is_number(),
+            "{row}"
+        );
+    }
+    assert_eq!(
+        (&rows[0]["total"], &rows[0]["source"]),
+        (&json!(100.0), &json!("用户填写"))
+    );
+    assert!(
+        rows[1]["source"]
+            .as_str()
+            .is_some_and(|s| s.contains("估算"))
+    );
+    assert!(output["notes"].as_array().is_some_and(|n| n.len() == 3));
+    for direction in ["上行", "下行"] {
+        let count = logs
+            .iter()
+            .filter(|(_, m)| m.starts_with(&format!("{direction}第 ")))
+            .count();
+        assert_eq!(count, 3, "{logs:?}");
+    }
+    assert!(!logs.iter().any(|(_, m)| m.contains(&code)));
+    assert!(progress.is_sorted() && progress.last() == Some(&100));
+
+    let (logs, _, reply) = server.collect()?;
+    assert!(reply["result"]["output"]["items"].is_array(), "{reply}");
+    assert!(
+        !logs
+            .iter()
+            .any(|(_, m)| m.contains(&code) || m.contains(&code.replace('-', "")))
+    );
+    // 配对码一次有效，完成后端口关闭。
+    assert!(closed(port));
+    client.finish()?;
+    server.finish()
+}
+
+#[test]
+fn bandwidth_pairing_failures() -> Result {
+    let (mut server, mut client) = (Process::start()?, Process::start()?);
+    let (port, code) = listening(&mut server, json!({"port":0,"wait_s":60}))?;
+    // 只连接不配对的一方只能收到一行随机数，也不计入失败次数。
+    for _ in 0..8 {
+        use std::io::Read;
+        let mut socket = std::net::TcpStream::connect(("127.0.0.1", port))?;
+        socket.write_all(b"GET / HTTP/1.0\r\n\r\n")?;
+        let mut received = vec![];
+        socket.set_read_timeout(Some(LIMIT))?;
+        let _ = socket.read_to_end(&mut received);
+        assert!(received.len() < 200, "{}", received.len());
+    }
+    let wrong = if code == "AAAA-AAAA" {
+        "BBBB-BBBB"
+    } else {
+        "AAAA-AAAA"
+    };
+    for i in 0..5 {
+        client.invoke(
+            "bandwidth_test",
+            json!({"host":"127.0.0.1","port":port,"code":wrong,"seconds":3}),
+        )?;
+        let (_, _, reply) = client.collect()?;
+        let message = reply["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("配对码不正确"), "{i}: {reply}");
+    }
+    let (_, _, reply) = server.collect()?;
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("5 次")),
+        "{reply}"
+    );
+    assert!(closed(port));
+
+    // 无人连接时自动关闭。
+    let (port, _) = listening(&mut server, json!({"port":0,"wait_s":1}))?;
+    let (_, _, reply) = server.collect()?;
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("超时")),
+        "{reply}"
+    );
+    assert!(closed(port));
+
+    // 取消后立即释放端口。
+    let (port, _) = listening(&mut server, json!({"port":0}))?;
+    server.send(json!({"method":"action.cancel","params":{"task_id":"t"}}))?;
+    assert_eq!(server.collect()?.2["error"]["code"], -32001);
+    assert!(closed(port));
+    client.finish()?;
+    server.finish()
+}
+
+#[test]
+fn bandwidth_peer_disconnects() -> Result {
+    let (mut server, mut client) = (Process::start()?, Process::start()?);
+    let (port, code) = listening(&mut server, json!({"port":0,"wait_s":60}))?;
+    let start = json!({"host":"127.0.0.1","port":port,"code":code,"seconds":30,"limit_mbps":10});
+    client.invoke("bandwidth_test", start.clone())?;
+    loop {
+        let m = client.read()?;
+        if m["params"]["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("上行第 1 秒"))
+        {
+            break;
+        }
+    }
+    // 测试进行中，同一配对码不能再次使用。
+    let mut other = Process::start()?;
+    other.invoke("bandwidth_test", start)?;
+    let (_, _, reply) = other.collect()?;
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("正在进行其他测试")),
+        "{reply}"
+    );
+    other.finish()?;
+    drop(client);
+    let (_, _, reply) = server.collect()?;
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("断开")),
+        "{reply}"
+    );
+    assert!(closed(port));
+    server.finish()
+}

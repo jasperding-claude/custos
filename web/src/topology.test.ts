@@ -129,6 +129,11 @@ it('识别不完整的结构与编辑错误', () => {
     ],
   }
   expect(problems(graph)).toEqual({ 1: '端口须为 1 至 65535', b: '请填写地址' })
+  graph.nodes[1].address = 'b.test'
+  graph.edges[0] = { ...graph.edges[0], port: 1, bandwidth: { min_mbps: 100 } }
+  expect(problems(graph)).toEqual({})
+  graph.edges[0].bandwidth = { port: 0 }
+  expect(problems(graph)[1]).toContain('带宽')
   expect(freshId([{ id: 'n2' }], 'n')).toBe('n3')
 })
 

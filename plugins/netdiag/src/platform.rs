@@ -98,8 +98,17 @@ async fn executable(tool: &str) -> Result<PathBuf> {
     } else {
         vec!["/sbin", "/usr/sbin", "/bin", "/usr/bin"]
     };
+    let mut dirs: Vec<PathBuf> = dirs.into_iter().map(PathBuf::from).collect();
+    if tool == "iperf3" {
+        // 由用户自行安装，不在系统目录中。从访达启动的 App 没有完整的 PATH，因此补充常见位置。
+        if !cfg!(windows) {
+            dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        dirs.extend(std::env::split_paths(&path).filter(|p| p.is_absolute()));
+    }
     for dir in dirs {
-        let mut path = PathBuf::from(dir).join(tool);
+        let mut path = dir.join(tool);
         if cfg!(windows) {
             path.set_extension("exe");
         }
@@ -180,7 +189,7 @@ impl Commands {
                 };
                 if let Some(bytes) = bytes.map_err(|_| err())? {
                     let line = decode(&bytes);
-                    if raw.len() + line.len() > 262144 {
+                    if raw.len() + line.len() > 4 << 20 {
                         return Err(failed("系统输出过长"));
                     }
                     raw.push_str(&line);

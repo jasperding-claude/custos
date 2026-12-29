@@ -108,7 +108,7 @@ trait Counters {
 
 /// 正在用于通信的网卡：有可路由的地址，且不是回环。macOS 的 lo0 还带有链路本地地址，
 /// 而多数隧道和点对点接口只有链路本地地址，平时没有流量。
-fn in_use(ips: &[std::net::IpAddr]) -> bool {
+pub fn in_use(ips: &[std::net::IpAddr]) -> bool {
     use std::net::IpAddr;
     !ips.iter().any(IpAddr::is_loopback)
         && ips.iter().any(|ip| match ip {

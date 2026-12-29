@@ -2,10 +2,12 @@ use custos_plugin_sdk::{Context, Plugin};
 use custos_protocol::{LogLevel, RpcError, code};
 use serde_json::{Value, json};
 use tokio::time::{Duration, Instant, timeout};
+mod bandwidth;
 mod discover;
 mod dns;
 mod graph;
 mod icmp;
+mod iperf;
 mod platform;
 mod probe;
 mod scan;
@@ -49,7 +51,8 @@ fn number(v: &Value, key: &str, min: f64, max: f64) -> Result<Option<f64>> {
 
 const LIMIT: Duration = Duration::from_secs(660);
 fn rounded(x: f64) -> f64 {
-    (x * 1000.).round() / 1000.
+    // 加零使 -0.0 变为 0.0。
+    (x * 1000.).round() / 1000. + 0.
 }
 fn table(columns: &[(&str, &str)], mut rows: Vec<Value>) -> Value {
     for row in &mut rows {
@@ -113,7 +116,7 @@ impl Task {
     }
 }
 
-const ACTIONS: [&str; 10] = [
+const ACTIONS: [&str; 13] = [
     "local_network",
     "traffic_usage",
     "dns_lookup",
@@ -124,6 +127,9 @@ const ACTIONS: [&str; 10] = [
     "find_networks",
     "discover",
     "verify_topology",
+    "bandwidth_listen",
+    "bandwidth_test",
+    "bandwidth_iperf3",
 ];
 async fn run(ctx: Context, name: &str, input: Value) -> Result {
     let task = Task {
@@ -146,6 +152,9 @@ async fn run(ctx: Context, name: &str, input: Value) -> Result {
             "find_networks" => discover::networks(&task, &input).await,
             "discover" => discover::discover(&task, &input).await,
             "verify_topology" => verify::topology(&task, &input).await,
+            "bandwidth_listen" => bandwidth::listen(&task, &input).await,
+            "bandwidth_test" => bandwidth::test(&task, &input).await,
+            "bandwidth_iperf3" => iperf::test(&task, &input).await,
             _ => Err(invalid()),
         }
     };
@@ -221,7 +230,8 @@ fn manifest() -> std::result::Result<(), Box<dyn std::error::Error>> {
     assert_eq!(manifest.actions.len(), ACTIONS.len());
     for action in manifest.actions {
         assert!(ACTIONS.contains(&action.id.as_str()) && action.mobile);
-        let scan = ["find_networks", "discover"].contains(&action.id.as_str());
+        let scan = action.id.starts_with("bandwidth_")
+            || ["find_networks", "discover"].contains(&action.id.as_str());
         assert_eq!(
             action.risk,
             if scan {
