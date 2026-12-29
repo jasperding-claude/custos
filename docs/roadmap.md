@@ -12,11 +12,15 @@
 | [T004](tasks/T004-plugin-host.md) | 插件加载与进程管理 | T003 |
 | [T005](tasks/T005-task-engine.md) | 任务引擎与事件存储 | T004 |
 | [T006](tasks/T006-http-api.md) | custosd 与 HTTP + SSE | T005 |
-| [T007](tasks/T007-netdiag.md) | 网络诊断插件 | T003 |
+| [T007](tasks/T007-netdiag.md) | 网络诊断插件：基础探测 | T003 |
 | [T008](tasks/T008-web.md) | Vue 3 前端 | T006 |
 | [T009](tasks/T009-desktop.md) | Tauri 桌面外壳 | T007、T008 |
+| [T010](tasks/T010-discovery.md) | 未知网络探测：网段、主机、端口、链路 | T006、T007 |
+| [T011](tasks/T011-verify-topology.md) | 按网络图验证连通性，已存配置 | T007、T010 |
+| [T012](tasks/T012-topology-ui.md) | 网络图查看与编辑 | T008、T010、T011 |
+| [T013](tasks/T013-bandwidth.md) | 带宽测试 | T007、T011 |
 
-完成标志：在 macOS 桌面 App 中运行端口检测，实时看到日志，能取消，断线重连后日志不缺失。
+完成标志：在 macOS 桌面 App 中运行端口检测，实时看到日志，能取消，断线重连后日志不缺失。随后完成网络排查的两个场景：探测未知网络并生成网络图；按事先画好的网络图逐条验证。
 
 ## 后续阶段
 
