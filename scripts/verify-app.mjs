@@ -191,6 +191,41 @@ export async function appInterface(tools) {
     const table = await evaluate(`document.querySelector('table')?.innerText ?? ''`)
     if (!table.includes('拒绝连接')) throw new Error('结果表格不正确：' + table)
   })
+  await step('App 界面：探测、选取、存为网络图并验证', async () => {
+    const { port } = runtime()
+    await open('探测网段与端口')
+    await click('添加一行')
+    await fill('/networks/0', '127.0.0.1')
+    await fill('/ports', port)
+    await fill('/count', 1)
+    await click('执行动作')
+    await see('确认执行')
+    await click('确认执行')
+    await see('执行结果', 60)
+    if (!(await evaluate(`document.querySelectorAll('.canvas [data-node]').length`)))
+      throw new Error('没有显示网络图')
+    await click('显示列表')
+    await until(
+      () => evaluate(`!!document.querySelector('.nodes input[type=checkbox]')`),
+      10,
+      '显示可选取的节点',
+    )
+    await evaluate(`(document.querySelector('.nodes input[type=checkbox]').click(), true)`)
+    await click('用所选 1 个节点创建网络图')
+    await see('已存配置')
+    await until(
+      () => evaluate(`document.querySelectorAll('.canvas [data-node]').length === 2`),
+      15,
+      '显示创建的网络图',
+    )
+    await evaluate(`(() => { const e = document.querySelector('[aria-label="配置名称"]');
+      e.value = '来自探测'; e.dispatchEvent(new Event('input', { bubbles: true })); return true })()`)
+    await click('保存')
+    await see('已保存「来自探测」')
+    await click('执行动作')
+    await see('执行结果', 40)
+    await see('✓ 连通 1')
+  })
   await step('App 界面：停止服务的确认与取消', async () => {
     await open('网卡流量')
     await fill('/seconds', 120)

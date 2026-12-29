@@ -116,14 +116,27 @@ it('真实插件的所有输入定义均可生成字段', () => {
     { eager: true, import: 'default' },
   )
   expect(Object.keys(schemas).length).toBeGreaterThan(0)
-  for (const [path, schema] of Object.entries(schemas)) {
-    // 网络图由专门的编辑器填写，目前以 JSON 填写，并提供示例。
-    const graph = path.includes('verify_topology')
-    expect(supported(schema), path).toBe(!graph)
-    if (graph) {
-      const { raw, value } = prepare(schema)
-      expect(raw).toBe(true)
-      expect(JSON.parse(String(value))).toEqual(schema.default)
-    }
+  for (const [path, schema] of Object.entries(schemas))
+    expect(supported(schema), path).toBe(true)
+})
+it('网络图字段从仅含本机开始，提交前检查', () => {
+  const schema: Schema = {
+    type: 'object',
+    properties: { g: { type: 'object', format: 'custos-topology' } },
+    required: ['g'],
   }
+  const { raw, value } = prepare(schema)
+  expect(raw).toBe(false)
+  const errors: Record<string, string> = {}
+  validate(schema, value, errors)
+  expect(errors['/g']).toContain('连线')
+  const g = {
+    nodes: [{ id: 'a', kind: 'local' }, { id: 'b', address: 'b.test' }],
+    edges: [{ id: '1', source: 'a', target: 'b', port: 1 }],
+  }
+  const good: Record<string, string> = {}
+  expect(validate(schema, { g }, good)).toEqual({ g })
+  expect(good).toEqual({})
+  // 结构不完整的旧数据仍可用 JSON 修改。
+  expect(prepare(schema, { g: { nodes: [] } }).raw).toBe(true)
 })

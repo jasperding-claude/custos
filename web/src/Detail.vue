@@ -158,7 +158,7 @@ import StateLabel from './StateLabel.vue'
     </section>
     <section v-if="task.state === 'succeeded'" class="panel">
       <h2>执行结果</h2>
-      <Result :view="action?.result_view" :data="task.result" />
+      <Result :view="action?.result_view" :data="task.result" :logs="entries" />
     </section>
     <section class="panel">
       <h2>实时日志</h2>

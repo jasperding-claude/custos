@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { isLosslessNumber } from 'lossless-json'
-import { pretty } from './api'
+import { pretty, type Entry } from './api'
 import { object } from './schema'
-const props = defineProps<{ view?: string; data: unknown }>()
+import { isGraph } from './topology'
+import TopologyResult from './TopologyResult.vue'
+const props = defineProps<{ view?: string; data: unknown; logs?: Entry[] }>()
 function cell(v: unknown) {
   return (
     v === null ||
@@ -56,6 +58,8 @@ const result = computed(() => {
   if (!object(d)) return
   if (props.view === 'text' && typeof d.text === 'string')
     return { type: 'text', text: d.text } as const
+  if (props.view === 'topology' && isGraph(d))
+    return { type: 'topology', graph: d } as const
   if (
     props.view === 'keyvalue' &&
     Array.isArray(d.items) &&
@@ -122,6 +126,11 @@ const result = computed(() => {
 <template>
   <pre v-if="!result">{{ pretty(data) }}</pre>
   <pre v-else-if="result.type === 'text'">{{ result.text || '暂无数据' }}</pre>
+  <TopologyResult
+    v-else-if="result.type === 'topology'"
+    :graph="result.graph"
+    :logs="logs"
+  />
   <template v-else-if="result.type === 'kv'">
     <p v-if="!result.items.length">暂无数据</p>
     <dl v-for="(item, i) in result.items" :key="i">
