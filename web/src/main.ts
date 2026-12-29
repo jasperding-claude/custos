@@ -7,6 +7,10 @@ import App from './App.vue'
 import Home from './Home.vue'
 import Detail from './Detail.vue'
 import Tasks from './Tasks.vue'
+import Connections from './Connections.vue'
+import ConnectionForm from './ConnectionForm.vue'
+import ConnectionPage from './ConnectionPage.vue'
+import Audit from './Audit.vue'
 import 'element-plus/theme-chalk/base.css'
 import './style.css'
 const router = createRouter({
@@ -15,6 +19,19 @@ const router = createRouter({
     { path: '/', component: Home },
     { path: '/action/:plugin/:action', component: Home },
     { path: '/tasks', component: Tasks },
+    { path: '/connections', component: Connections },
+    { path: '/connections/new', component: ConnectionForm },
+    {
+      path: '/connections/:id(\\d+)',
+      component: ConnectionPage,
+      props: (r) => ({ id: Number(r.params.id) }),
+    },
+    {
+      path: '/connections/:id(\\d+)/edit',
+      component: ConnectionForm,
+      props: (r) => ({ id: Number(r.params.id) }),
+    },
+    { path: '/audit', component: Audit },
     {
       path: '/tasks/:id(\\d+)',
       component: Detail,

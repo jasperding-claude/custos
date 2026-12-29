@@ -420,7 +420,7 @@ fn check(path: &str) -> Result<()> {
     if route
         .split('/')
         .all(|part| !part.is_empty() && plain(part, b""))
-        && plain(query, b"=&")
+        && plain(query, b"=&.")
         && !["shutdown", "events"].contains(&first)
     {
         Ok(())
@@ -440,6 +440,7 @@ mod tests {
             "tasks?limit=100&before=3",
             "tasks/12/cancel",
             "tasks/1/events?after=0&limit=1",
+            "audit?event=task.created&connection_id=1",
         ] {
             assert!(check(ok).is_ok(), "{ok}");
         }

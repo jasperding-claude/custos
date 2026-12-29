@@ -15,6 +15,16 @@ pub struct SavedConnection {
     pub version: i64,
     pub config: Value,
     pub secrets: Vec<String>,
+    /// 最近一次测试。连接修改后，旧的测试结果不再有效。
+    pub last_test: Option<LastTest>,
+}
+
+#[derive(Serialize, serde::Deserialize)]
+pub struct LastTest {
+    pub task_id: i64,
+    pub state: String,
+    pub at: i64,
+    pub current: bool,
 }
 
 pub struct ConnectionInput {
@@ -169,10 +179,18 @@ fn summary(row: SqliteRow) -> Result<SavedConnection> {
         version: row.try_get("version")?,
         config: serde_json::from_str(row.try_get("config")?)?,
         secrets: serde_json::from_str(row.try_get("fields")?)?,
+        last_test: row
+            .try_get::<Option<&str>, _>("last_test")?
+            .map(serde_json::from_str)
+            .transpose()?,
     })
 }
 
-const SELECT: &str = "SELECT c.*, (SELECT json_group_array(field ORDER BY field) FROM connection_secrets WHERE connection_id=c.id) fields FROM connections c";
+const SELECT: &str = "SELECT c.*, (SELECT json_group_array(field ORDER BY field) FROM connection_secrets WHERE connection_id=c.id) fields,
+    (SELECT json_object('task_id',t.id,'state',t.state,'at',COALESCE(t.ended_at,t.created_at),
+        'current',json(CASE WHEN t.connection_version=c.version THEN 'true' ELSE 'false' END))
+     FROM tasks t WHERE t.connection_id=c.id AND t.connection_test ORDER BY t.id DESC LIMIT 1) last_test
+    FROM connections c";
 
 pub(super) struct Snapshot {
     pub(super) data: SavedConnection,

@@ -490,10 +490,14 @@ async fn kill(env: &mut Env) -> Result {
         .await?;
     let id = victim.id();
     let out = env.plugin.ok("sessions", json!({}), &c)?;
-    let host = rows(&out).iter().find(|r| r["id"] == id).ok_or("victim")?["host"].clone();
+    let list = rows(&out);
+    let row = list.iter().find(|r| r["id"] == id).ok_or("victim")?;
+    let host = row["host"].clone();
     let input =
         |id: u32, user: &str, host: &Value| json!({"session_id":id,"user":user,"host":host});
     let good = input(id, "ops", &host);
+    // 会话列表的行可直接进入终止会话，参数须与核对规则一致。
+    assert_eq!(row["actions"], json!([{"id":"kill_session","input":good}]));
     for action in ["kill_session_preview", "kill_session"] {
         for (bad, reason) in [
             (input(id, "root", &host), "session_changed"),

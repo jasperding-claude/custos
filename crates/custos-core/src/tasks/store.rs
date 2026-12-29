@@ -287,11 +287,22 @@ impl TaskEngine {
 
     /// 按创建顺序倒序，下一页传上一页末项的 id。
     pub async fn list(&self, before: Option<i64>, limit: u32) -> Result<Vec<TaskSummary>> {
+        self.list_for(None, before, limit).await
+    }
+
+    /// 只列出使用指定连接的任务。
+    pub async fn list_for(
+        &self,
+        connection: Option<i64>,
+        before: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<TaskSummary>> {
         sqlx::query(
             "SELECT id,connection_id,connection_name,plugin,plugin_version,action,state,created_at,started_at,ended_at
-             FROM tasks WHERE id < ? ORDER BY id DESC LIMIT ?",
+             FROM tasks WHERE id < ?1 AND (?2 IS NULL OR connection_id=?2) ORDER BY id DESC LIMIT ?3",
         )
         .bind(before.unwrap_or(i64::MAX))
+        .bind(connection)
         .bind(limit.min(500))
         .fetch_all(&self.readers)
         .await?

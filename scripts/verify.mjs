@@ -553,6 +553,103 @@ async function ui() {
     if (await confirm.isVisible()) await confirm.click()
     await page.waitForURL(/#\/tasks\/\d+$/)
   }
+  /** 启动临时 MySQL，在界面上新增连接、测试、终止会话、查看审计，最后删除连接。 */
+  async function connectionUi() {
+    const password = 'verify-' + randomUUID()
+    const example = ['--locked', '-p', 'custos-mysql', '--example', 'serve']
+    await command('cargo', ['build', ...example], { limit: 1800 })
+    const suffix = process.platform === 'win32' ? '.exe' : ''
+    const db = spawn(path.join(target, 'debug/examples/serve' + suffix), {
+      stdio: ['pipe', 'pipe', 'ignore'],
+      env: { ...process.env, CUSTOS_VERIFY_PASSWORD: password },
+    })
+    // 关闭标准输入后由它自行停止服务端并删除数据。
+    const stop = async () => {
+      if (db.exitCode !== null || db.signalCode) return
+      const closed = new Promise((resolve) => db.once('close', resolve))
+      db.stdin.end()
+      await closed
+    }
+    running.push(stop)
+    try {
+      const info = await new Promise((resolve, reject) => {
+        createInterface({ input: db.stdout }).once('line', (line) => resolve(JSON.parse(line)))
+        db.on('error', reject)
+        db.on('close', () => reject(new Error('临时 MySQL 启动失败')))
+      })
+      if (!info) return ['跳过', '本机没有 mysqld']
+      const name = '验证用数据库'
+      await page.goto(base + '#/connections/new')
+      await page.getByLabel('类型').selectOption({ label: 'MySQL' })
+      await page.getByLabel('名称', { exact: true }).fill(name)
+      await fill('/config/host', '127.0.0.1')
+      await fill('/config/port', info.port)
+      await fill('/config/user', 'ops')
+      await page.getByLabel('密码').fill('wrong-' + password)
+      await page.getByRole('button', { name: '测试连接' }).click()
+      await page.getByText('用户名或密码错误').waitFor()
+      await page.getByLabel('密码').fill(password)
+      await page.getByRole('button', { name: '测试连接' }).click()
+      await page.getByText('连接成功').waitFor()
+      await shot('9-新增连接')
+      await page.getByRole('button', { name: '保存', exact: true }).click()
+      await page.waitForURL(/#\/connections\/\d+$/)
+      await page.getByRole('button', { name: '测试连接' }).click()
+      await page.getByText('上次测试').waitFor()
+      await shot('9-连接详情')
+      const home = page.url()
+      await page.locator('.card', { hasText: '实例概况' }).click()
+      await run()
+      await state('成功')
+      await page.getByText('缓冲池命中率').waitFor()
+      await page.goto(home)
+      await page.locator('.card', { hasText: '当前会话' }).click()
+      await run()
+      await state('成功')
+      const row = page.locator('tbody tr', { hasText: 'batch' })
+      if (!(await row.innerText()).includes(String(info.session))) throw new Error('会话编号不符')
+      await shot('9-当前会话')
+      // 从结果行进入，参数与连接已填好。
+      await row.getByRole('button', { name: '终止会话' }).click()
+      await page.getByRole('button', { name: '预览影响' }).click()
+      const confirm = page.getByLabel('确认名称')
+      await confirm.waitFor()
+      const execute = page.locator('form .danger')
+      await confirm.fill('验证用')
+      if (await execute.isEnabled()) throw new Error('名称不一致时仍可执行')
+      await confirm.fill(name)
+      await shot('9-确认终止会话')
+      await page.setViewportSize({ width: 375, height: 800 })
+      await page.emulateMedia({ colorScheme: 'dark' })
+      await shot('9-手机确认终止会话')
+      const width = await page.evaluate(() => document.documentElement.scrollWidth)
+      await page.setViewportSize({ width: 1280, height: 850 })
+      await page.emulateMedia({ colorScheme: 'light' })
+      if (width > 375) throw new Error(`手机宽度下页面宽 ${width}，超出屏幕`)
+      await execute.click()
+      await page.waitForURL(/#\/tasks\/\d+$/)
+      await state('成功')
+      await page.getByText('已终止', { exact: true }).first().waitFor()
+      await page.goto(base + '#/audit')
+      await page.getByLabel('动作标识').fill('kill_session')
+      await page.getByLabel('动作标识').press('Enter')
+      // 一条创建，一条结束。
+      await until(async () => (await page.locator('tbody tr').count()) === 2, 10, '筛选审计')
+      await page.locator('tbody tr', { hasText: '创建任务' }).waitFor()
+      await shot('9-审计')
+      await page.goto(home)
+      for (const label of ['删除', '确认删除'])
+        await page.getByRole('button', { name: label, exact: true }).click()
+      await page.waitForURL(/#\/connections$/)
+      for (const file of ['tasks.db', 'tasks.db-wal'])
+        if (existsSync(path.join(data, file)) && readFileSync(path.join(data, file)).includes(password))
+          throw new Error('数据库中存在明文密码')
+      return 'MySQL ' + info.version
+    } finally {
+      await stop()
+      running.splice(running.indexOf(stop), 1)
+    }
+  }
   try {
     await step('界面：启动服务与浏览器', async () => {
       server = spawn('bash', ['scripts/dev.sh'], {
@@ -749,6 +846,7 @@ async function ui() {
       await page.getByText('已用只包含两端机器自身的流量').waitFor()
       await shot('6-带宽测试')
     })
+    await step('界面：连接与危险操作', connectionUi)
     await step('界面：1000 个节点的网络图', async () => {
       await open('按网络图验证')
       const big = { nodes: [{ id: 'local', kind: 'local' }], edges: [] }

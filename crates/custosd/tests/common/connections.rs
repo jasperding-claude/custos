@@ -171,6 +171,21 @@ async fn exercise(data: &Path) -> Result {
     s.checked("POST", "tasks/4/cancel", json!({}), 202).await?;
     s.wait_task(4, "cancelled").await?;
     s.checked("GET", "tasks", Value::Null, 200).await?;
+    // 首个任务测试的是未保存的连接，不属于连接 1。
+    let mine = s
+        .checked("GET", "tasks?connection_id=1", Value::Null, 200)
+        .await?;
+    let ids: Vec<_> = mine["items"]
+        .as_array()
+        .ok_or("items")?
+        .iter()
+        .map(|t| t["id"].clone())
+        .collect();
+    assert_eq!(ids, [4, 3, 2]);
+    let c = s.checked("GET", "connections/1", Value::Null, 200).await?;
+    assert_eq!(c["last_test"]["task_id"], 4);
+    assert_eq!(c["last_test"]["state"], "cancelled");
+    assert_eq!(c["last_test"]["current"], true);
     let mut preset =
         json!({"name":"p","plugin":"custos.echo","action":"test_connection","input":{}});
     s.checked("POST", "presets", preset.clone(), 201).await?;

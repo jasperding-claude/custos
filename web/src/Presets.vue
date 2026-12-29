@@ -15,8 +15,10 @@ const props = defineProps<{
   action: string
   /** 返回已校验的当前输入，不合格时返回 undefined。 */
   read: () => unknown
+  /** 当前选择的连接，随配置保存。 */
+  connection?: number
 }>()
-const emit = defineEmits<{ load: [input: unknown] }>()
+const emit = defineEmits<{ load: [input: unknown, connection?: number] }>()
 const session = useSession()
 const items = shallowRef<PresetSummary[]>([]),
   current = shallowRef<PresetSummary>(),
@@ -59,7 +61,7 @@ const load = (id: number) =>
     const preset = await session.api.preset(id)
     current.value = preset
     name.value = preset.name
-    emit('load', preset.input)
+    emit('load', preset.input, preset.connection_id ?? undefined)
     tell('已载入「' + preset.name + '」')
   })
 const save = () =>
@@ -69,15 +71,17 @@ const save = () =>
     let saved: Preset
     if (updating.value && current.value) {
       const { id, version } = current.value
-      saved = await session.api.updatePreset(id, version, name.value, input)
+      saved = await session.api.updatePreset(
+        id,
+        version,
+        name.value,
+        input,
+        props.connection,
+      )
     } else {
       const { plugin, action } = props
-      saved = await session.api.createPreset({
-        name: name.value,
-        plugin,
-        action,
-        input,
-      })
+      const content = { name: name.value, plugin, action, input }
+      saved = await session.api.createPreset(content, props.connection)
     }
     current.value = saved
     name.value = saved.name

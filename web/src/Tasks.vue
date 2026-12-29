@@ -58,6 +58,7 @@ function title(r: Summary) {
         <tr>
           <th>任务</th>
           <th>插件</th>
+          <th>连接</th>
           <th>创建时间</th>
           <th>状态</th>
         </tr>
@@ -70,6 +71,7 @@ function title(r: Summary) {
             >
           </td>
           <td data-label="插件">{{ r.plugin }}</td>
+          <td data-label="连接">{{ r.connection_name ?? '—' }}</td>
           <td data-label="创建时间">
             {{ new Date(r.created_at).toLocaleString() }}
           </td>

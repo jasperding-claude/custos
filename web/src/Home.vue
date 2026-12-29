@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { useSession } from './session'
 import ActionPage from './ActionPage.vue'
+import { visible } from './connections'
 const session = useSession(),
   route = useRoute()
 const mobile = ref(matchMedia('(max-width: 640px)').matches),
@@ -16,7 +17,7 @@ const groups = computed(() =>
   session.catalog?.plugins
     .map((p) => ({
       ...p,
-      actions: p.actions.filter(
+      actions: visible(p).filter(
         (a) =>
           (!mobile.value || a.mobile) &&
           [p.name, p.id, a.id, a.title]
@@ -33,6 +34,7 @@ const groups = computed(() =>
     v-if="action"
     :action="action"
     :plugin="String(route.params.plugin)"
+    :connection="Number(route.query.connection) || undefined"
   />
   <p v-else-if="!session.catalog">正在加载插件…</p>
   <p v-else-if="route.params.action">未找到该动作</p>
@@ -63,14 +65,14 @@ const groups = computed(() =>
         >
           <div class="spread">
             <strong>{{ a.title }}</strong
-            ><span :class="{ muted: a.risk === 'dangerous' || a.connection }">{{
+            ><span>{{
               a.risk === 'dangerous'
-                ? '需确认，当前界面暂不支持'
-                : a.connection
-                  ? '需选择连接，当前界面暂不支持'
+                ? '需预览并确认'
                 : a.risk === 'caution'
                   ? '谨慎执行'
-                  : '↗'
+                  : a.connection
+                    ? '需选择连接'
+                    : '↗'
             }}</span>
           </div>
           <small>{{ a.id }}</small>
