@@ -2,6 +2,9 @@
 import { type Schema, pretty } from './api'
 import { initial, pointer, type Fields } from './schema'
 import { computed, ref, watchEffect } from 'vue'
+import { isTopology } from './schema'
+import type { Graph } from './topology'
+import TopologyView from './TopologyView.vue'
 const p = defineProps<{
   schema: Schema
   path: string
@@ -39,7 +42,13 @@ watchEffect(() => {
       >{{ schema.title || name }}{{ required ? ' *' : '' }}</strong
     >
     <small v-if="schema.description">{{ schema.description }}</small>
-    <template v-if="schema.type === 'object'">
+    <TopologyView
+      v-if="isTopology(schema)"
+      editable
+      :graph="model as Graph"
+      @update:graph="model = $event"
+    />
+    <template v-else-if="schema.type === 'object'">
       <div v-if="groups[0].length" class="fields">
         <Field v-for="[key, child] in groups[0]" :key="key" v-model="fields[key]"
           :name="key" :schema="child" :path="pointer(path, key)" :errors="errors" required />

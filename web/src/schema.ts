@@ -5,6 +5,10 @@ import {
   LosslessNumber,
 } from 'lossless-json'
 import { pretty, type Schema } from './api'
+import { isGraph, problems, type Graph } from './topology'
+/** 由网络图编辑器填写的字段。 */
+export const isTopology = (s: Schema) =>
+  s?.type === 'object' && s.format === 'custos-topology'
 export type Fields = Record<string, unknown>
 export function object(v: unknown): v is Fields {
   return (
@@ -14,6 +18,8 @@ export function object(v: unknown): v is Fields {
 export const pointer = (base: string, key: string | number) =>
   base + '/' + String(key).replaceAll('~', '~0').replaceAll('/', '~1')
 export function supported(s: Schema, value?: unknown, depth = 0): boolean {
+  if (isTopology(s))
+    return depth === 1 && (value === undefined || isGraph(value))
   if (
     !s ||
     typeof s !== 'object' ||
@@ -81,6 +87,14 @@ export function initial(
   required = true,
 ): unknown {
   if (defaults && v === undefined) v = s.default
+  if (isTopology(s))
+    return (
+      v ??
+      ({
+        nodes: [{ id: 'local', label: '本机', kind: 'local' }],
+        edges: [],
+      } satisfies Graph)
+    )
   if (s.type === 'object' && s.properties)
     return Object.fromEntries(
       Object.entries(s.properties).map(([k, c]) => [
@@ -131,6 +145,11 @@ export function validate(
   ) {
     if (required) errors[path] = '请填写此项'
     return undefined
+  }
+  if (isTopology(s)) {
+    const found = isGraph(v) ? Object.values(problems(v)) : ['网络图结构不正确']
+    if (found.length) errors[path] = found[0]
+    return v
   }
   if (s.type === 'object' && object(v)) {
     const out: Fields = Object.create(null)

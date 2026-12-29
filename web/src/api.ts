@@ -10,6 +10,7 @@ export function pretty(v: unknown) {
 export interface Schema {
   additionalProperties?: boolean | Schema
   type?: string
+  format?: string
   title?: string
   description?: string
   properties?: Record<string, Schema>

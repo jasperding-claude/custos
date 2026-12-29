@@ -477,6 +477,7 @@ async function ui() {
       await open('探测网段与端口')
       await page.getByRole('button', { name: '添加一行' }).click()
       await fill('/networks/0', '127.0.0.1')
+      await fill('/ports', '22,5173')
       await fill('/count', 1)
       const dialog = page.locator('dialog[open]')
       await page.getByRole('button', { name: '执行动作' }).click()
@@ -488,19 +489,37 @@ async function ui() {
       await dialog.getByRole('button', { name: '确认执行' }).click()
       await page.waitForURL(/#\/tasks\/\d+$/)
       await state('成功', 60)
+    })
+    await step('界面：从探测结果创建网络图', async () => {
+      const node = page.locator('[data-node="127.0.0.1"]')
+      await node.click()
+      await page.getByText('链路：本机 → 127.0.0.1').waitFor()
+      await page.locator('.edges button', { hasText: '127.0.0.1:5173' }).click()
+      await page.locator('.edges pre').waitFor()
       await shot('6-探测结果')
+      await node.click({ modifiers: ['Shift'] })
+      await page.getByRole('button', { name: '用所选 1 个节点创建网络图' }).click()
+      await page.getByLabel('新节点地址').waitFor()
+      // 增加一个必然不通的端口。
+      await page.getByLabel('新节点名称').fill('未开放的服务')
+      await page.getByLabel('新节点地址').fill('127.0.0.1')
+      await page.getByLabel('新节点端口').fill('1')
+      await page.getByRole('button', { name: '添加目标' }).click()
+      const count = await page.locator('[data-node]').count()
+      if (count !== 3) throw new Error(`应有 3 个节点，实际 ${count} 个`)
     })
     await step('界面：保存网络图并验证', async () => {
-      await open('按网络图验证')
-      const json = page.getByLabel('JSON 参数')
-      if (!(await json.inputValue()).includes('应用服务器')) throw new Error('没有显示示例')
-      const input = { topology: sample(1), count: 2, interval_ms: 200, timeout_ms: 1000 }
-      // 去掉需要路由追踪的连线，缩短用时。
-      input.topology.edges = input.topology.edges.filter((e) => e.id !== 'silent')
-      await json.fill(JSON.stringify(input))
+      const nodes = page.locator('[data-node]')
+      // 拖动节点，位置应随配置保存。
+      const box = await nodes.last().boundingBox()
+      await page.mouse.move(box.x + 20, box.y + 20)
+      await page.mouse.down()
+      await page.mouse.move(box.x + 60, box.y + 70, { steps: 5 })
+      await page.mouse.up()
       await page.getByLabel('配置名称').fill('验证用网络图')
       await page.getByRole('button', { name: '保存', exact: true }).click()
       await page.getByText('已保存「验证用网络图」').waitFor()
+      const place = await nodes.last().getAttribute('transform')
       // 导出后重新导入，得到自动编号的副本。
       const list = page.locator('.presets li')
       await list.first().getByRole('button', { name: '导出' }).click()
@@ -512,18 +531,65 @@ async function ui() {
       await page.getByText('已导入「验证用网络图 (2)」').waitFor()
       await page.reload()
       await list.nth(1).waitFor()
-      if ((await json.inputValue()).includes('本机服务')) throw new Error('刷新后仍保留旧内容')
+      if ((await nodes.count()) !== 1) throw new Error('刷新后仍保留旧内容')
       await list.nth(1).getByRole('button', { name: '载入' }).click()
       await page.getByText('已载入「验证用网络图 (2)」').waitFor()
-      await shot('6-已存网络图')
+      if ((await nodes.last().getAttribute('transform')) !== place)
+        throw new Error('节点位置没有保存')
+      await shot('6-编辑网络图')
       await run()
       await state('成功', 40)
-      if (!(await page.getByText('主机可达但端口被拒绝').count())) throw new Error('没有显示诊断结论')
+      await nodes.filter({ hasText: '未开放的服务' }).click()
+      await page.getByText('主机可达但端口被拒绝').first().waitFor()
       await shot('6-验证结果')
       await open('按网络图验证')
       for (const label of ['删除', '确认删除'])
         await list.first().getByRole('button', { name: label }).click()
       await page.getByText('已删除').waitFor()
+    })
+    await step('界面：1000 个节点的网络图', async () => {
+      const big = { nodes: [{ id: 'local', kind: 'local' }], edges: [] }
+      for (let i = 0; i < 999; i++) {
+        big.nodes.push({ id: 'n' + i, address: `10.0.${i >> 8}.${i & 255}` })
+        big.edges.push({ id: 'e' + i, source: 'local', target: 'n' + i, port: 80 })
+      }
+      const content = {
+        name: '大图',
+        plugin: 'custos.netdiag',
+        action: 'verify_topology',
+        input: { topology: big },
+      }
+      await page.getByRole('button', { name: '导入', exact: true }).click()
+      await page.getByLabel('粘贴配置内容').fill(JSON.stringify(content))
+      await page.getByRole('button', { name: '确认导入' }).click()
+      await page.getByText('已导入「大图」').waitFor()
+      const item = page.locator('.presets li', { hasText: '大图' })
+      await item.getByRole('button', { name: '载入' }).click()
+      await page.locator('[data-node="n998"]').waitFor({ state: 'attached' })
+      // 在页面内连续平移，统计最慢的一帧。
+      const slowest = await page.evaluate(async () => {
+        const svg = document.querySelector('.canvas')
+        svg.setPointerCapture = () => {}
+        const fire = (type, x) =>
+          svg.dispatchEvent(new PointerEvent(type, { bubbles: true, clientX: x, clientY: 300 }))
+        const frame = () => new Promise((resolve) => requestAnimationFrame(resolve))
+        fire('pointerdown', 300)
+        await frame()
+        let last = await frame()
+        const times = []
+        for (let i = 1; i <= 40; i++) {
+          fire('pointermove', 300 + i * 5)
+          const now = await frame()
+          times.push(now - last)
+          last = now
+        }
+        fire('pointerup', 500)
+        return times.sort((a, b) => a - b)[Math.floor(times.length * 0.9)]
+      })
+      await page.getByLabel('查找节点').fill('10.0.3.')
+      await page.getByText('找到 231 个').waitFor()
+      if (slowest > 200) throw new Error(`平移时每帧 ${slowest.toFixed(0)} 毫秒，过慢`)
+      return `平移时 90% 的帧不超过 ${slowest.toFixed(0)} 毫秒`
     })
     await step('界面：任务记录与手机宽度', async () => {
       await page.goto(base + '#/tasks')

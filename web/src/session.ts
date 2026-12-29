@@ -20,7 +20,7 @@ export const labels: Record<string, string> = {
 export const useSession = defineStore('session', () => {
   const api = inject(transport)!
   const catalog = shallowRef<Catalog>(),
-    repeat = shallowRef<Task>()
+    repeat = shallowRef<Pick<Task, 'plugin' | 'action' | 'input'>>()
   const status = ref<Connection>('连接中'),
     epoch = ref(0),
     reset = ref(0),
