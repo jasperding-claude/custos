@@ -1,6 +1,12 @@
 // 发布版在 Windows 上不显示控制台窗口。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(feature = "e2e")]
+mod e2e;
+// 测试接口可以执行任意页面脚本，在编译期阻止其进入正式版。
+#[cfg(all(feature = "e2e", not(debug_assertions)))]
+compile_error!("feature `e2e` must not be enabled in release builds");
+
 use custos_desktop::{
     service::{Failure, Response, Result, Service, Status},
     streams::Streams,
@@ -130,7 +136,7 @@ fn main() -> std::process::ExitCode {
             let service = Service::new(data, runtime, START_TIMEOUT)
                 .map_err(|Failure { message, .. }| message)?;
             app.manage(service);
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
+            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
                 .title("Custos")
                 .inner_size(1200., 820.)
                 .min_inner_size(375., 480.)
@@ -142,6 +148,10 @@ fn main() -> std::process::ExitCode {
                     }
                 })
                 .build()?;
+            #[cfg(feature = "e2e")]
+            e2e::attach(window);
+            #[cfg(not(feature = "e2e"))]
+            drop(window);
             Ok(())
         })
         .on_window_event(|window, event| {

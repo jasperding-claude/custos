@@ -4,7 +4,8 @@
 //   ./scripts/verify.sh [--quick] [--no-ui] [--no-app] [--scan] [--keep]
 //   --quick  跳过 Rust 测试
 //   --no-ui  跳过界面验证（界面由 Playwright 自动操作，无需手动点击）
-//   --no-app 跳过桌面 App（仅 macOS 执行：自动构建、启动，检查连接、退出与重开）
+//   --no-app 跳过桌面 App：先用测试版自动点击 App 窗口内的界面，
+//            再在 macOS 上构建正式版，检查连接、退出与重开
 //   --scan   额外探测本机所在网段（会向网段内所有地址发起连接，请先确认允许）
 //   --keep   保留编译产物和测试浏览器，下次运行更快
 // 只读取本机信息并发起普通网络探测，不修改系统设置，不上传任何内容。
@@ -21,6 +22,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
+import { appInterface } from './verify-app.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 process.chdir(root)
@@ -288,7 +290,19 @@ if (!flags.has('--quick'))
     return (text.match(/^test .* \.\.\. ok$/gm)?.length ?? 0) + ' 项通过'
   })
 if (!flags.has('--no-ui')) await ui()
-if (!flags.has('--no-app') && process.platform === 'darwin') await app()
+if (!flags.has('--no-app')) {
+  // Linux 需要图形环境和 WebKitGTK 开发库，缺少时不执行。
+  if (process.platform === 'darwin' || process.env.DISPLAY)
+    await appInterface({ step, command, running, until, sleep, log, connections, work, target })
+  if (process.platform === 'darwin') await app()
+}
+
+/** 桌面 App 到指定端口的连接数。界面脚本正常运行后才会建立事件流连接。 */
+async function connections(port) {
+  const args = ['-nP', '-a', `-iTCP:${port}`, '-sTCP:ESTABLISHED', '-c', 'custos-desktop']
+  const text = await command('lsof', args).catch(() => '')
+  return text.split('\n').filter((line) => line.startsWith('custos-de')).length
+}
 
 /** 启动开发服务，用真实浏览器操作界面。 */
 async function ui() {
@@ -475,7 +489,7 @@ async function ui() {
   }
 }
 
-/** Playwright 无法控制系统 WebView，因此通过进程、连接和接口判断桌面 App 是否正常。 */
+/** 正式版不含测试接口，通过进程、连接和接口判断是否正常。 */
 async function app() {
   await step('桌面 App：构建', () =>
     command('./scripts/build-app.sh', [], { limit: 3600, show: /^error|已生成/ }).then(() => ''),
@@ -508,9 +522,7 @@ async function app() {
   }
   const list = (program, args) => command(program, args).catch(() => '')
   const pid = async () => (await list('pgrep', ['-x', 'custos-desktop'])).trim()
-  // 只有界面脚本正常运行后，App 才会建立事件流连接。
-  const connected = async () =>
-    (await list('lsof', ['-nP', `-iTCP:${runtime()?.port}`, '-sTCP:ESTABLISHED'])).includes('custos-de')
+  const connected = async () => runtime() && (await connections(runtime().port)) > 0
   const quit = async () => {
     const id = await pid()
     if (id) process.kill(Number(id), 'SIGTERM')

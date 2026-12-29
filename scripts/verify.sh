@@ -38,8 +38,16 @@ if [[ $(uname) == Darwin ]]; then
     outputs+=(
         "$HOME/Library/WebKit/dev.custos.desktop"
         "$HOME/Library/Caches/dev.custos.desktop"
+        # 测试版直接运行可执行文件，系统以程序名区分缓存。
+        "$HOME/Library/WebKit/custos-desktop"
+        "$HOME/Library/Caches/custos-desktop"
         "$HOME/Library/HTTPStorages/dev.custos.desktop"
         "$HOME/Library/Saved Application State/dev.custos.desktop.savedState"
+    )
+else
+    outputs+=(
+        "${XDG_DATA_HOME:-$HOME/.local/share}/dev.custos.desktop"
+        "${XDG_CACHE_HOME:-$HOME/.cache}/dev.custos.desktop"
     )
 fi
 created=()
