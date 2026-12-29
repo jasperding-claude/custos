@@ -5,5 +5,5 @@
 /.pnpm-store/
 /apps/desktop/runtime/
 /apps/desktop/gen/
-/verify-result/
+/.verify/
 /verify-result.tar.gz

@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 077
-data="$PWD/.dev"
+data="${CUSTOS_DEV_DIR:-$PWD/.dev}"
 mkdir -p "$data/plugins"
 packages=(-p custosd)
 for dir in plugins/*/plugin.toml; do
@@ -40,7 +40,7 @@ trap 'exit 130' INT TERM
 for ((i=0; i<200; i++)); do
     kill -0 "$daemon"
     if [[ -s "$data/runtime.json" && -s "$data/token" ]] &&
-        port=$(node -p "const r=require('./.dev/runtime.json'); if(r.pid!==$daemon)process.exit(1);r.port" 2>/dev/null) &&
+        port=$(node -p "const r=JSON.parse(require('fs').readFileSync(process.argv[1])); if(r.pid!==$daemon)process.exit(1);r.port" "$data/runtime.json" 2>/dev/null) &&
         curl -fs "http://127.0.0.1:$port/api/health" >/dev/null; then
         break
     fi

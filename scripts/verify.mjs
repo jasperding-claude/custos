@@ -1,10 +1,12 @@
-// 在真实机器上验证 Custos，日志和截图写入 verify-result/，并打包便于发回排查。
+// 在真实机器上验证 Custos，日志和截图打包为 verify-result.tar.gz，便于发回排查。
+// 本文件负责执行、停止进程和打包；安装工具与清理文件由 verify.sh 完成。
 // 由 scripts/verify.sh 调用，默认执行全部步骤：
-//   ./scripts/verify.sh [--quick] [--no-ui] [--no-app] [--scan]
+//   ./scripts/verify.sh [--quick] [--no-ui] [--no-app] [--scan] [--keep]
 //   --quick  跳过 Rust 测试
 //   --no-ui  跳过界面验证（界面由 Playwright 自动操作，无需手动点击）
 //   --no-app 跳过桌面 App（仅 macOS 执行：自动构建、启动，检查连接、退出与重开）
 //   --scan   额外探测本机所在网段（会向网段内所有地址发起连接，请先确认允许）
+//   --keep   保留编译产物和测试浏览器，下次运行更快
 // 只读取本机信息并发起普通网络探测，不修改系统设置，不上传任何内容。
 import { spawn } from 'node:child_process'
 import {
@@ -24,14 +26,21 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 process.chdir(root)
 const flags = new Set(process.argv.slice(2))
 for (const flag of flags)
-  if (!['--quick', '--no-ui', '--no-app', '--scan'].includes(flag)) {
-    console.error('未知参数：' + flag + '。可用：--quick --no-ui --no-app --scan')
+  if (!['--quick', '--no-ui', '--no-app', '--scan', '--keep'].includes(flag)) {
+    console.error('未知参数：' + flag + '。可用：--quick --no-ui --no-app --scan --keep')
     process.exit(2)
   }
 
-const folder = path.join(root, 'verify-result')
-rmSync(folder, { recursive: true, force: true })
-mkdirSync(folder, { mode: 0o700 })
+const remove = (target) =>
+  rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+const archive = path.join(root, 'verify-result.tar.gz')
+// 验证产生的数据都放在 work 中，与日常使用的 .dev 和系统数据目录隔离。
+const work = path.join(root, '.verify')
+const folder = path.join(work, 'verify-result')
+const target = path.resolve(process.env.CARGO_TARGET_DIR ?? 'target')
+remove(folder)
+remove(archive)
+mkdirSync(folder, { recursive: true, mode: 0o700 })
 const file = path.join(folder, 'verify.log')
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 async function until(check, seconds, what) {
@@ -56,14 +65,40 @@ function clean(text) {
     .replace(/\x1b\[[0-9;]*m/g, '')
     .replace(/\b([0-9a-f]{1,2}([:-]))(?:[0-9a-f]{1,2}\2){4}[0-9a-f]{1,2}\b/gi, '<MAC>')
 }
-const log = (text = '') => output.write(clean(text) + '\n')
+const log = (text = '') => output.writableEnded || output.write(clean(text) + '\n')
 function say(text) {
   console.log(text)
   log(text)
 }
 
+/** 终止子进程及其派生的全部进程，例如 cargo 启动的编译器。 */
+function killGroup(child) {
+  try {
+    process.kill(-child.pid, 'SIGKILL')
+  } catch {
+    // 已全部退出。
+  }
+}
+// 需要停止的进程，按启动的相反顺序处理。
+const running = []
+async function stopAll() {
+  while (running.length) await running.pop()().catch((e) => log('清理：' + e.message))
+}
+let finishing = false
+process.on('SIGINT', () => void interrupt('Ctrl-C'))
+process.on('SIGTERM', () => void interrupt('终止信号'))
+process.on('SIGHUP', () => void interrupt('终端关闭'))
+async function interrupt(reason) {
+  if (finishing) return
+  say(`\n收到${reason}，正在停止并清理…`)
+  results.push({ name: '验证过程', status: '失败', note: '被' + reason + '中断' })
+  await finish()
+}
+
 const results = []
 async function step(name, run) {
+  // 已被中断：停在这里，由 finish 收尾并退出，不再启动新的进程。
+  if (finishing) await new Promise(() => {})
   say('\n===== ' + name)
   const start = Date.now()
   let status, note
@@ -73,27 +108,32 @@ async function step(name, run) {
   } catch (error) {
     ;[status, note] = ['失败', error.message]
   }
+  if (finishing) await new Promise(() => {})
   results.push({ name, status, note })
   const seconds = ((Date.now() - start) / 1000).toFixed(1)
   say(`----- ${status}（${seconds} 秒）${note ? '：' + note : ''}`)
 }
 
 /** 运行命令，完整输出写入日志，屏幕只显示符合 show 的行。 */
-function command(program, args, { limit = 60, show } = {}) {
+function command(program, args, { limit = 60, show, env } = {}) {
   return new Promise((resolve, reject) => {
     log('$ ' + [program, ...args].join(' '))
     const child = spawn(program, args, {
+      detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, CARGO_TERM_COLOR: 'never' },
+      env: { ...process.env, ...env, CARGO_TERM_COLOR: 'never' },
     })
     const lines = []
+    const stop = async () => killGroup(child)
+    running.push(stop)
+    child.on('close', () => running.includes(stop) && running.splice(running.indexOf(stop), 1))
     for (const stream of [child.stdout, child.stderr])
       createInterface({ input: stream }).on('line', (line) => {
         lines.push(line)
         log(line)
         if (show?.test(line)) console.log(clean(line))
       })
-    const timer = setTimeout(() => child.kill('SIGKILL'), limit * 1000)
+    const timer = setTimeout(() => killGroup(child), limit * 1000)
     child.on('error', (error) => {
       clearTimeout(timer)
       reject(new Error(`无法运行 ${program}：${error.message}`))
@@ -111,7 +151,6 @@ function command(program, args, { limit = 60, show } = {}) {
 function action(name, input, limit = 60) {
   return new Promise((resolve, reject) => {
     const suffix = process.platform === 'win32' ? '.exe' : ''
-    const target = process.env.CARGO_TARGET_DIR ?? 'target'
     const child = spawn(path.join(target, 'debug', 'custos-netdiag' + suffix), {
       stdio: ['pipe', 'pipe', 'inherit'],
     })
@@ -150,12 +189,12 @@ function action(name, input, limit = 60) {
     send({
       id: 1,
       method: 'initialize',
-      params: { protocol_versions: [0], core_version: '0', data_dir: '.', locale: 'zh-CN' },
+      params: { protocol_versions: [0], core_version: '0', data_dir: work, locale: 'zh-CN' },
     })
   })
 }
 
-say('Custos 验证开始，结果写入 ' + file)
+say('Custos 验证开始')
 await step('环境信息', async () => {
   log(`系统 ${os.type()} ${os.release()} ${os.arch()}，${os.cpus().length} 核`)
   if (process.platform === 'darwin') await command('sw_vers', [])
@@ -254,6 +293,15 @@ if (!flags.has('--no-app') && process.platform === 'darwin') await app()
 /** 启动开发服务，用真实浏览器操作界面。 */
 async function ui() {
   let server, browser, page
+  const data = path.join(work, 'web-data')
+  const stopServer = async () => {
+    if (!server?.pid || server.exitCode !== null) return
+    const done = new Promise((resolve) => server.on('exit', resolve))
+    process.kill(server.pid, 'SIGTERM')
+    await Promise.race([done, sleep(25000)])
+    // 编译阶段被中断时，编译进程仍在同一进程组中。
+    killGroup(server)
+  }
   const errors = []
   const shot = (name) =>
     page.screenshot({ path: path.join(folder, name + '.png'), fullPage: true })
@@ -281,7 +329,9 @@ async function ui() {
       server = spawn('bash', ['scripts/dev.sh'], {
         detached: true,
         stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, CUSTOS_DEV_DIR: data },
       })
+      running.push(stopServer)
       let exited = false
       server.on('exit', () => (exited = true))
       for (const stream of [server.stdout, server.stderr])
@@ -298,14 +348,22 @@ async function ui() {
       // WebKit 与 macOS 桌面 App 使用的内核相同。
       const kind = process.env.CUSTOS_BROWSER ?? 'webkit'
       const executablePath = process.env.CUSTOS_BROWSER_PATH
+      const browsers = path.join(work, 'browsers')
       const require = createRequire(path.join(root, 'web/package.json'))
       if (!executablePath)
         await command(
           process.execPath,
           [path.join(path.dirname(require.resolve('playwright')), 'cli.js'), 'install', kind],
-          { limit: 900 },
+          { limit: 900, env: { PLAYWRIGHT_BROWSERS_PATH: browsers } },
         )
-      browser = await require('playwright')[kind].launch({ executablePath })
+      process.env.PLAYWRIGHT_BROWSERS_PATH ??= browsers
+      browser = await require('playwright')[kind].launch({
+        executablePath,
+        // Playwright 默认会在 Ctrl-C 时直接退出进程，使服务来不及停止。
+        handleSIGINT: false,
+        handleSIGTERM: false,
+        handleSIGHUP: false,
+      })
       page = await browser.newPage({ viewport: { width: 1280, height: 850 }, locale: 'zh-CN' })
       page.setDefaultTimeout(15000)
       page.on('pageerror', (e) => errors.push(String(e)))
@@ -411,10 +469,8 @@ async function ui() {
     await browser?.close().catch(() => {})
     if (server?.pid)
       await step('界面：停止服务', async () => {
-        const done = new Promise((resolve) => server.on('exit', resolve))
-        if (server.exitCode === null) process.kill(server.pid, 'SIGTERM')
-        await Promise.race([done, sleep(25000)])
-        if (existsSync('.dev/runtime.json')) throw new Error('服务没有正常退出')
+        await stopServer()
+        if (existsSync(path.join(data, 'runtime.json'))) throw new Error('服务没有正常退出')
       })
   }
 }
@@ -425,11 +481,10 @@ async function app() {
     command('./scripts/build-app.sh', [], { limit: 3600, show: /^error|已生成/ }).then(() => ''),
   )
   if (results.at(-1).status === '失败') return
-  const bundle = path.resolve(
-    process.env.CARGO_TARGET_DIR ?? 'target',
-    'release/bundle/macos/Custos.app',
-  )
-  const data = path.join(os.homedir(), 'Library/Application Support/custos')
+  const bundle = path.join(target, 'release/bundle/macos/Custos.app')
+  const data = path.join(work, 'app-data')
+  mkdirSync(data, { recursive: true, mode: 0o700 })
+  const launch = () => command('open', ['--env', 'CUSTOS_DATA_DIR=' + data, bundle])
   const read = (name) => {
     try {
       return readFileSync(path.join(data, name), 'utf8')
@@ -465,11 +520,15 @@ async function app() {
     results.push({ name: '桌面 App：运行', status: '跳过', note: 'Custos 正在运行，请退出后重试' })
     return
   }
-  const before = runtime()?.pid
   let service, task
+  running.push(async () => {
+    await quit()
+    if (runtime()) await api('shutdown', null)
+    await until(() => !runtime(), 25, '停止服务')
+  })
   await step('桌面 App：启动并连接服务', async () => {
     await command('codesign', ['--verify', '--deep', bundle])
-    await command('open', [bundle])
+    await launch()
     await until(runtime, 60, '启动服务')
     await until(connected, 60, '建立界面到服务的连接')
     service = runtime().pid
@@ -506,31 +565,43 @@ async function app() {
     if (state !== 'running') throw new Error('任务状态为 ' + state)
   })
   await step('桌面 App：重新打开接回服务', async () => {
-    await command('open', [bundle])
+    await launch()
     await until(connected, 60, '重新连接')
     if (runtime().pid !== service) throw new Error('启动了新的服务')
     await api(`tasks/${task}/cancel`, null).catch(() => {})
   })
-  await step('桌面 App：清理', async () => {
+  await step('桌面 App：停止服务', async () => {
     await quit()
-    if (service === before) return '服务在验证前已运行，保持运行'
     await api('shutdown', null)
     await until(() => !runtime(), 25, '停止服务')
   })
   log(read('custosd.log') ?? '')
 }
 
-say('\n===== 汇总')
-for (const { name, status, note } of results) say(`${status}\t${name}${note ? '\t' + note : ''}`)
-const failed = results.filter((r) => r.status === '失败').length
-const archive = folder + '.tar.gz'
-say(`\n${failed ? failed + ' 项失败。' : '没有失败项。'}请把这个文件发回：${archive}`)
-say('日志已遮盖用户名、主机名和 MAC 地址；日志和截图含内网 IP，发送前可自行检查。')
-await new Promise((resolve) => output.end(resolve))
-await new Promise((resolve) =>
-  spawn('tar', ['-czf', archive, '-C', root, 'verify-result'], { stdio: 'inherit' }).on(
-    'close',
-    resolve,
-  ),
-)
-process.exit(failed ? 1 : 0)
+await finish()
+
+/** 停止全部进程，打包结果，删除本次产生的其他文件。 */
+async function finish() {
+  if (finishing) return
+  finishing = true
+  await stopAll()
+  say('\n===== 汇总')
+  for (const { name, status, note } of results)
+    say(`${status}\t${name}${note ? '\t' + note : ''}`)
+  const failed = results.filter((r) => r.status === '失败').length
+  await new Promise((resolve) => output.end(resolve))
+  const packed = await new Promise((resolve) =>
+    spawn('tar', ['-czf', archive, '-C', work, 'verify-result'], { stdio: 'inherit' })
+      .on('error', () => resolve(false))
+      .on('close', (code) => resolve(code === 0)),
+  )
+  console.log('\n' + (failed ? failed + ' 项失败。' : '没有失败项。'))
+  if (packed) {
+    console.log('请把这个文件发回：' + archive)
+    console.log('日志已遮盖用户名、主机名和 MAC 地址；日志和截图含内网 IP，发送前可自行检查。')
+  } else {
+    remove(archive)
+    console.log('打包失败，日志保留在 ' + folder)
+  }
+  process.exit(failed || !packed ? 1 : 0)
+}

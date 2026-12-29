@@ -93,10 +93,16 @@ fn close_events(streams: State<'_, Streams>, id: u32) {
     streams.close(id);
 }
 
-/// 仅调试版允许通过环境变量指定目录，供开发和测试使用。
 fn directory(variable: &str) -> Option<PathBuf> {
+    std::env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+/// 随 App 分发的程序所在目录会被执行，因此只有调试版允许改变。
+fn development_runtime() -> Option<PathBuf> {
     cfg!(debug_assertions)
-        .then(|| std::env::var_os(variable).map(PathBuf::from))
+        .then(|| directory("CUSTOS_RUNTIME_DIR"))
         .flatten()
 }
 
@@ -112,11 +118,12 @@ fn main() -> std::process::ExitCode {
     let result = tauri::Builder::default()
         .manage(Streams::default())
         .setup(|app| {
+            // 可指定独立的数据目录，用于验证时不影响日常数据。
             let data = match directory("CUSTOS_DATA_DIR") {
                 Some(path) => path,
                 None => custos_platform::default_data_dir()?,
             };
-            let runtime = match directory("CUSTOS_RUNTIME_DIR") {
+            let runtime = match development_runtime() {
                 Some(path) => path,
                 None => app.path().resource_dir()?.join("runtime"),
             };

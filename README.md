@@ -36,9 +36,9 @@ open target/release/bundle/macos/Custos.app
 ./scripts/verify.sh
 ```
 
-一条命令完成全部步骤：安装工具、运行 Rust 测试、检查网络诊断的各项功能、由 Playwright 自动操作界面；macOS 上还会构建桌面 App，并检查启动、连接、退出与重开。日志和截图写入 `verify-result/`，并打包为 `verify-result.tar.gz`。日志会遮盖用户名、主机名和 MAC 地址，但日志和截图包含内网 IP。
+一条命令完成全部步骤：安装工具、运行 Rust 测试、检查网络诊断的各项功能、由 Playwright 自动操作界面；macOS 上还会构建桌面 App，并检查启动、连接、退出与重开。日志和截图打包为 `verify-result.tar.gz`。结束、失败或按 Ctrl-C 后都会清理本次产生的其他文件，运行前已存在的编译产物和数据不受影响；工具和依赖的全局下载缓存由 mise、cargo、pnpm 管理，不会删除。日志会遮盖用户名、主机名和 MAC 地址，但日志和截图包含内网 IP。
 
-可选参数：`--quick` 跳过 Rust 测试，`--no-ui` 跳过界面，`--no-app` 跳过桌面 App，`--scan` 额外探测本机所在网段（请先确认允许扫描）。
+可选参数：`--quick` 跳过 Rust 测试，`--no-ui` 跳过界面，`--no-app` 跳过桌面 App，`--scan` 额外探测本机所在网段（请先确认允许扫描），`--keep` 保留编译产物和测试浏览器以便下次更快。
 
 ## 开发环境
 
