@@ -17,6 +17,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "custos-echo"
+version = "0.1.0"
+dependencies = [
+ "custos-plugin-sdk",
+ "custos-protocol",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "custos-platform"
 version = "0.1.0"
 
@@ -25,6 +35,8 @@ name = "custos-plugin-sdk"
 version = "0.1.0"
 dependencies = [
  "custos-protocol",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
