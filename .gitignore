@@ -1,1 +1,5 @@
 /target/
+/.dev/
+/web/node_modules/
+/web/dist/
+/.pnpm-store/

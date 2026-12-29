@@ -21,3 +21,10 @@ for target in x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-ms
     echo "Checking $target"
     cargo clippy --workspace --exclude custos-core --exclude custosd --exclude custos-netdiag --all-targets --locked --target "$target" -- -D warnings
 done
+
+cd web
+pnpm install --frozen-lockfile
+pnpm lint
+pnpm typecheck
+pnpm test
+pnpm build

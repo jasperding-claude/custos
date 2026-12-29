@@ -1,0 +1,178 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+import { isLosslessNumber } from 'lossless-json'
+import { pretty } from './api'
+import { object } from './schema'
+const props = defineProps<{ view?: string; data: unknown }>()
+function cell(v: unknown) {
+  return (
+    v === null ||
+    ['string', 'number', 'boolean'].includes(typeof v) ||
+    isLosslessNumber(v)
+  )
+}
+function display(v: unknown, key?: string) {
+  if (v === null) return '—'
+  if (key === 'status') {
+    switch (v) {
+      case 'ok':
+        return '✓ 正常 (ok)'
+      case 'unstable':
+        return '△ 不稳定 (unstable)'
+      case 'failed':
+        return '✕ 失败 (failed)'
+      case 'unverified':
+        return '? 未验证 (unverified)'
+    }
+  }
+  return String(v)
+}
+function line(points: number[][]) {
+  let minX = Infinity,
+    maxX = -Infinity,
+    minY = Infinity,
+    maxY = -Infinity
+  for (const [x, y] of points) {
+    minX = Math.min(x, minX)
+    maxX = Math.max(x, maxX)
+    minY = Math.min(y, minY)
+    maxY = Math.max(y, maxY)
+  }
+  return {
+    minY,
+    maxY,
+    coords: points
+      .map(([x, y]) =>
+        [
+          5 + (490 * (x - minX)) / (maxX - minX || 1),
+          115 - (110 * (y - minY)) / (maxY - minY || 1),
+        ].join(','),
+      )
+      .join(' '),
+  }
+}
+const result = computed(() => {
+  const d = props.data
+  if (!object(d)) return
+  if (props.view === 'text' && typeof d.text === 'string')
+    return { type: 'text', text: d.text } as const
+  if (
+    props.view === 'keyvalue' &&
+    Array.isArray(d.items) &&
+    d.items.every(
+      (i) => object(i) && typeof i.label === 'string' && cell(i.value),
+    )
+  )
+    return {
+      type: 'kv',
+      items: d.items as { label: string; value: unknown }[],
+    } as const
+  if (
+    props.view === 'table' &&
+    Array.isArray(d.columns) &&
+    Array.isArray(d.rows)
+  ) {
+    if (
+      !d.columns.every(
+        (c) =>
+          object(c) && typeof c.key === 'string' && typeof c.title === 'string',
+      )
+    )
+      return
+    const columns = d.columns as { key: string; title: string }[]
+    if (
+      d.rows.length &&
+      (!columns.length ||
+        !d.rows.every(
+          (row) =>
+            object(row) &&
+            columns.every((c) => !Object.hasOwn(row, c.key) || cell(row[c.key])),
+        ))
+    )
+      return
+    return {
+      type: 'table',
+      columns,
+      rows: d.rows as Record<string, unknown>[],
+    } as const
+  }
+  if (
+    props.view === 'chart' &&
+    Array.isArray(d.series) &&
+    d.series.every(
+      (s) =>
+        object(s) &&
+        typeof s.name === 'string' &&
+        Array.isArray(s.points) &&
+        s.points.every(
+          (p) => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite),
+        ),
+    )
+  ) {
+    return {
+      type: 'chart',
+      series: (d.series as { name: string; points: number[][] }[]).map((s) => ({
+        ...s,
+        ...line(s.points),
+      })),
+    } as const
+  }
+})
+</script>
+<template>
+  <pre v-if="!result">{{ pretty(data) }}</pre>
+  <pre v-else-if="result.type === 'text'">{{ result.text || '暂无数据' }}</pre>
+  <template v-else-if="result.type === 'kv'">
+    <p v-if="!result.items.length">暂无数据</p>
+    <dl v-for="(item, i) in result.items" :key="i">
+      <dt>{{ item.label }}</dt>
+      <dd>{{ display(item.value, item.label) }}</dd>
+    </dl>
+  </template>
+  <template v-else-if="result.type === 'table'">
+    <p v-if="!result.rows.length">暂无数据</p>
+    <div v-else class="table-scroll"><table>
+      <thead>
+        <tr>
+          <th v-for="c in result.columns" :key="c.key">{{ c.title }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr v-for="(row, i) in result.rows" :key="i">
+          <td v-for="c in result.columns" :key="c.key" :data-label="c.title">
+            <span class="cell">{{ Object.hasOwn(row, c.key) ? display(row[c.key], c.key) : "—" }}</span>
+          </td>
+        </tr>
+      </tbody>
+    </table></div>
+  </template>
+  <template v-else>
+    <p v-if="!result.series.length">暂无数据</p>
+    <div v-for="(s, i) in result.series" :key="i">
+      <strong>{{ s.name }}</strong>
+      <template v-if="s.points.length">
+        <small>范围 {{ s.minY }} – {{ s.maxY }}</small>
+        <svg viewBox="0 0 500 120" role="img" :aria-label="s.name">
+          <polyline
+            :points="s.coords"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+          />
+          <circle
+            v-if="s.points.length === 1"
+            cx="5"
+            cy="115"
+            r="4"
+            fill="currentColor"
+          />
+        </svg>
+        <details>
+          <summary>时间与数值</summary>
+          <pre>{{ pretty(s.points) }}</pre>
+        </details>
+      </template>
+      <p v-else>暂无数据</p>
+    </div>
+  </template>
+</template>
