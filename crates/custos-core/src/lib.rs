@@ -93,6 +93,29 @@ struct Client {
     stderr: Stderr,
 }
 
+// 独立构建的插件不一定启用任意精度。只在发现越界数字时构造 JSON Pointer。
+fn invalid_number(value: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    match value {
+        Value::Number(n)
+            if !n.is_i64() && !n.is_u64() && !n.as_f64().is_some_and(f64::is_finite) =>
+        {
+            Some(String::new())
+        }
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(i, v)| invalid_number(v).map(|path| format!("/{i}{path}"))),
+        Value::Object(fields) => fields.iter().find_map(|(k, v)| {
+            invalid_number(v)
+                .map(|path| format!("/{}{path}", k.replace('~', "~0").replace('/', "~1")))
+        }),
+        _ => None,
+    }
+}
+
+const NUMBER_RANGE: &str = "number_out_of_range";
+
 pub struct PluginHost {
     clients: BTreeMap<String, Client>,
     errors: BTreeMap<PathBuf, String>,
@@ -168,6 +191,22 @@ impl PluginHost {
         params: InvokeParams,
         events: mpsc::Sender<Event>,
     ) -> Result<InvokeResult, Error> {
+        if *self.stop.borrow() {
+            return Err(Error::Closed);
+        }
+        // 危险动作只能由任务引擎在确认和审计提交后入队。
+        if self.clients.get(plugin).is_some_and(|c| {
+            c.plugin
+                .manifest
+                .actions
+                .iter()
+                .any(|a| a.id == params.action && a.risk == custos_protocol::Risk::Dangerous)
+        }) {
+            return Err(Error::InvalidInput {
+                path: "/confirm".into(),
+                rule: "confirmation_required".into(),
+            });
+        }
         let (result, mut guard) = self.enqueue(plugin, params, events).await?;
         let outcome = result.await;
         guard.0 = None;
@@ -189,6 +228,14 @@ impl PluginHost {
             .schemas
             .get(&params.action)
             .ok_or(Error::Unknown)?;
+        if let Some(path) = invalid_number(&params.input)
+            .or_else(|| invalid_number(&params.connection["config"]).map(|p| format!("/config{p}")))
+        {
+            return Err(Error::InvalidInput {
+                path,
+                rule: NUMBER_RANGE.into(),
+            });
+        }
         if let Err(e) = schema.validate(&params.input) {
             return Err(Error::InvalidInput {
                 path: e.instance_path().to_string(),

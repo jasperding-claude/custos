@@ -27,8 +27,9 @@ pub(super) enum Edit {
     Save {
         plugin: String,
         version: Option<i64>,
-        data: Credentials,
+        data: Box<Credentials>,
         key: Option<Arc<MasterKey>>,
+        fields: Vec<String>,
     },
     Delete {
         i: i64,
@@ -51,6 +52,9 @@ impl ConnectionSchema {
             .ok_or_else(|| invalid("/config", "object"))?;
         if let Some(k) = self.sensitive.iter().find(|k| config.contains_key(*k)) {
             return Err(invalid(&format!("/config/{k}"), "writeOnly"));
+        }
+        if let Some(path) = crate::invalid_number(&data.config) {
+            return Err(invalid(&format!("/config{path}"), crate::NUMBER_RANGE));
         }
         for (k, v) in &data.secrets {
             if !self.sensitive.contains(k) {
@@ -143,10 +147,10 @@ pub(super) async fn reference(
     db: &mut SqliteConnection,
     plugin: &str,
     id: Option<i64>,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, i64)>> {
     let Some(id) = id else { return Ok(None) };
-    let (owner, name): (String, String) =
-        sqlx::query_as("SELECT plugin,name FROM connections WHERE id=?")
+    let (owner, name, version): (String, String, i64) =
+        sqlx::query_as("SELECT plugin,name,version FROM connections WHERE id=?")
             .bind(id)
             .fetch_optional(db)
             .await?
@@ -154,7 +158,7 @@ pub(super) async fn reference(
     if owner != plugin {
         return Err(TaskError::ConnectionInvalid);
     }
-    Ok(Some(name))
+    Ok(Some((name, version)))
 }
 
 fn summary(row: SqliteRow) -> Result<SavedConnection> {
@@ -171,7 +175,7 @@ fn summary(row: SqliteRow) -> Result<SavedConnection> {
 const SELECT: &str = "SELECT c.*, (SELECT json_group_array(field ORDER BY field) FROM connection_secrets WHERE connection_id=c.id) fields FROM connections c";
 
 pub(super) struct Snapshot {
-    data: SavedConnection,
+    pub(super) data: SavedConnection,
     encrypted: Vec<SqliteRow>,
 }
 
@@ -261,7 +265,8 @@ impl TaskEngine {
         input: ConnectionInput,
     ) -> Result<SavedConnection> {
         let data = schema(&self.host, plugin)?.apply(None, input, Secrets::new())?;
-        self.save(plugin.into(), None, data).await
+        let fields = data.secrets.keys().cloned().collect();
+        self.save(plugin.into(), None, data, fields).await
     }
     pub async fn update_connection(
         &self,
@@ -275,14 +280,17 @@ impl TaskEngine {
         }
         let spec = schema(&self.host, &old.data.plugin)?;
         let secrets = old.decrypt(&self.keys).await?;
+        let fields = input.secrets.keys().cloned().collect();
         let data = spec.apply(Some(id), input, secrets)?;
-        self.save(old.data.plugin, Some(version), data).await
+        self.save(old.data.plugin, Some(version), data, fields)
+            .await
     }
     async fn save(
         &self,
         plugin: String,
         version: Option<i64>,
         data: Credentials,
+        fields: Vec<String>,
     ) -> Result<SavedConnection> {
         let key = if data.secrets.is_empty() {
             None
@@ -292,8 +300,9 @@ impl TaskEngine {
         self.edit(Edit::Save {
             plugin,
             version,
-            data,
+            data: Box::new(data),
             key,
+            fields,
         })
         .await
     }
@@ -302,8 +311,7 @@ impl TaskEngine {
     }
     async fn edit(&self, change: Edit) -> Result<SavedConnection> {
         let (tx, rx) = oneshot::channel();
-        self.submit(Request::Connection(Box::new(change), tx), rx)
-            .await?
+        self.submit(Request::Connection(change, tx), rx).await?
     }
     pub async fn test_saved(&self, id: i64) -> Result<Task> {
         let c = self.connection(id).await?;
@@ -352,7 +360,7 @@ impl TaskEngine {
             .as_ref()
             .ok_or(TaskError::ConnectionInvalid)?
             .test;
-        self.queue(plugin, action, serde_json::json!({}), id, data)
+        self.queue(plugin, action, serde_json::json!({}), id, data, None)
             .await
     }
 }
@@ -360,28 +368,34 @@ impl TaskEngine {
 impl Store {
     pub async fn edit(&mut self, change: Edit) -> Result<SavedConnection> {
         let mut tx = self.db.begin().await?;
-        let existing = match &change {
-            Edit::Delete { i, version }
-            | Edit::Save {
+        let (target, event) = match &change {
+            Edit::Delete { i, version } => (Some((*i, *version)), "connection.deleted"),
+            Edit::Save {
                 version: Some(version),
-                data: Credentials { id: Some(i), .. },
+                data,
                 ..
-            } => {
-                let c = summary(
-                    sqlx::query(&format!("{SELECT} WHERE c.id=?"))
-                        .bind(i)
-                        .fetch_optional(&mut *tx)
-                        .await?
-                        .ok_or(TaskError::ConnectionMissing)?,
-                )?;
-                if c.version != *version {
-                    return Err(TaskError::ConnectionConflict);
-                }
-                Some(c)
-            }
-            _ => None,
+            } => (
+                Some((data.id.ok_or(TaskError::ConnectionMissing)?, *version)),
+                "connection.updated",
+            ),
+            Edit::Save { version: None, .. } => (None, "connection.created"),
         };
-        let result = match change {
+        let existing = if let Some((i, version)) = target {
+            let c = summary(
+                sqlx::query(&format!("{SELECT} WHERE c.id=?"))
+                    .bind(i)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or(TaskError::ConnectionMissing)?,
+            )?;
+            if c.version != version {
+                return Err(TaskError::ConnectionConflict);
+            }
+            Some(c)
+        } else {
+            None
+        };
+        let (result, fields) = match change {
             Edit::Delete { i, .. } => {
                 let tasks = sqlx::query_scalar(
                     "SELECT id FROM tasks WHERE connection_id=? AND state IN ('queued','running')",
@@ -400,10 +414,14 @@ impl Store {
                     .bind(i)
                     .execute(&mut *tx)
                     .await?;
-                existing.ok_or(TaskError::Storage)?
+                (existing.ok_or(TaskError::Storage)?, Vec::new())
             }
             Edit::Save {
-                plugin, data, key, ..
+                plugin,
+                data,
+                key,
+                fields,
+                ..
             } => {
                 let taken: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM connections WHERE name=? AND id IS NOT ?)",
@@ -466,14 +484,29 @@ impl Store {
                         .await?;
                     }
                 }
-                summary(
-                    sqlx::query(&format!("{SELECT} WHERE c.id=?"))
-                        .bind(id)
-                        .fetch_one(&mut *tx)
-                        .await?,
-                )?
+                (
+                    summary(
+                        sqlx::query(&format!("{SELECT} WHERE c.id=?"))
+                            .bind(id)
+                            .fetch_one(&mut *tx)
+                            .await?,
+                    )?,
+                    fields,
+                )
             }
         };
+        let record = audit::Record {
+            plugin: Some(&result.plugin),
+            connection_id: Some(result.id),
+            connection_name: Some(&result.name),
+            action: None,
+        };
+        record
+            .write(&mut tx, event, &format!("version {}", result.version))
+            .await?;
+        for field in fields {
+            record.write(&mut tx, "secret.changed", &field).await?;
+        }
         tx.commit().await?;
         Ok(result)
     }

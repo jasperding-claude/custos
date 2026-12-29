@@ -210,6 +210,34 @@ async fn exercise(data: &Path) -> Result {
     s.checked("DELETE", "connections/1?version=3", Value::Null, 204)
         .await?;
     s.checked("GET", "connections/1", Value::Null, 404).await?;
+    let audit = s
+        .checked("GET", "audit?connection_id=1", Value::Null, 200)
+        .await?;
+    let entries = audit["items"].as_array().ok_or("audit")?;
+    for event in [
+        "connection.created",
+        "connection.updated",
+        "secret.changed",
+        "connection.test",
+        "connection.deleted",
+    ] {
+        assert!(entries.iter().any(|r| r["event"] == event));
+    }
+    assert!(entries.iter().all(|r| r["connection_id"] == 1));
+    assert!(
+        entries
+            .iter()
+            .filter(|r| r["event"] == "secret.changed")
+            .all(|r| r["detail"] == "password" || r["detail"] == "token")
+    );
+    let audit = s.checked("GET", "audit", Value::Null, 200).await?;
+    let entries = audit["items"].as_array().ok_or("audit")?;
+    assert!(entries.iter().any(|r| r["event"] == "preset.deleted"));
+    assert!(
+        entries
+            .iter()
+            .any(|r| r["event"] == "connection.test" && r["task_id"] == 6)
+    );
     let mut socket = TcpStream::connect(("127.0.0.1", s.port)).await?;
     let req = format!(
         "GET /api/events HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nLast-Event-ID: 0\r\n\r\n",
@@ -243,5 +271,184 @@ async fn exercise(data: &Path) -> Result {
     assert!(!logs.is_empty());
     scan(&logs)?;
     scan(&tokio::fs::read(data.join("tasks.db")).await?)?;
+    Result::Ok(())
+}
+
+#[tokio::test]
+async fn dangerous_routes_and_unclean_restart() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let data = tmp.path();
+    common::install(&data.join("plugins"), &build_echo()?)?;
+    timeout(Duration::from_secs(90), async {
+        let mut s = Server::start(data).await?;
+        let request = |action: &str| json!({"plugin":"custos.echo","action":action,"input":{}});
+        let mut preset = request("crash");
+        preset["name"] = json!("danger");
+        s.checked("POST", "presets", preset, 201).await?;
+        let route = "presets/1/run";
+        for path in ["tasks", route] {
+            let p = s
+                .checked("POST", "tasks", request("crash_preview"), 201)
+                .await?["id"]
+                .as_i64()
+                .ok_or("preview")?;
+            s.wait_task(p, "succeeded").await?;
+            let mut body = if path == "tasks" {
+                request("crash")
+            } else {
+                json!({})
+            };
+            for (confirm, reason) in [
+                (json!({}), "name"),
+                (json!({"name":"异常退出"}), "preview_task"),
+                (json!({"name":"异常退出 ","preview_task":p}), "name"),
+            ] {
+                body["confirm"] = confirm;
+                let error = s.checked("POST", path, body.clone(), 428).await?;
+                assert_eq!(error["error"]["code"], "confirmation_required");
+                assert_eq!(error["error"]["detail"], reason);
+            }
+            body["confirm"] = json!({"name":"异常退出","preview_task":p});
+            let id = s.checked("POST", path, body.clone(), 201).await?["id"]
+                .as_i64()
+                .ok_or("task")?;
+            assert_eq!(s.wait_task(id, "failed").await?["error_code"], "exited");
+            assert_eq!(
+                s.checked("POST", path, body, 428).await?["error"]["detail"],
+                "preview_used"
+            );
+        }
+        let page = s
+            .checked(
+                "GET",
+                "audit?action=crash&event=task.finished&limit=1",
+                Value::Null,
+                200,
+            )
+            .await?;
+        let last = &page["items"][0];
+        assert_eq!(last["task_id"], 4);
+        assert_eq!(last["source"], "local");
+        assert_eq!(last["id"], page["next"]);
+        let next = format!(
+            "audit?before={}&action=crash&event=task.finished&from=0&to={}",
+            page["next"], last["created_at"]
+        );
+        let page = s.checked("GET", &next, Value::Null, 200).await?;
+        assert_eq!(page["items"][0]["task_id"], 2);
+        assert!(page["next"].is_null());
+        for path in ["audit?limit=0", "audit?from=2&to=1", "audit?before=0"] {
+            s.checked("GET", path, Value::Null, 400).await?;
+        }
+        s.checked("POST", "tasks", request("hang_preview"), 201)
+            .await?;
+        s.wait_task(5, "succeeded").await?;
+        let mut hang = request("hang");
+        hang["confirm"] = json!({"name":"挂起","preview_task":5});
+        s.checked("POST", "tasks", hang, 201).await?;
+        loop {
+            let history = s.checked("GET", "tasks/6/events", Value::Null, 200).await?;
+            if history["items"]
+                .as_array()
+                .ok_or("events")?
+                .iter()
+                .any(|e| e["kind"] == "progress")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        s.child.kill().await?;
+        let mut s = Server::start(data).await?;
+        s.wait_task(6, "interrupted").await?;
+        let audit = s.checked("GET", "audit", Value::Null, 200).await?;
+        let rows = audit["items"].as_array().ok_or("audit")?;
+        assert!(rows.iter().any(|r| r["task_id"] == 6
+            && r["result"] == "interrupted"
+            && r["risk"] == "dangerous"));
+        assert!(
+            rows.iter()
+                .any(|r| r["event"] == "service.started"
+                    && r["detail"] == "previous_unclean_shutdown")
+        );
+        s.checked("POST", "shutdown", json!({}), 202).await?;
+        assert!(s.child.wait().await?.success());
+        let mut s = Server::start(data).await?;
+        let audit = s
+            .checked("GET", "audit?event=service.stopped", Value::Null, 200)
+            .await?;
+        assert_eq!(audit["items"].as_array().ok_or("audit")?.len(), 1);
+        s.checked("POST", "shutdown", json!({}), 202).await?;
+        assert!(s.child.wait().await?.success());
+        Result::Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn out_of_range_numbers_do_not_interrupt_sibling() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let data = tmp.path();
+    let plugins = data.join("plugins");
+    tokio::task::spawn_blocking(move || -> Result {
+        common::install(&plugins, &build_echo()?)?;
+        // 测试清单允许任意扩展字段，确保拒绝来自核心的数字检查。
+        fs::write(
+            plugins.join("custos.echo/0.1.0/schemas/echo.json"),
+            r#"{"type":"object"}"#,
+        )?;
+        Ok(())
+    })
+    .await??;
+    timeout(Duration::from_secs(60), exercise_numbers(data)).await?
+}
+
+async fn exercise_numbers(data: &Path) -> Result {
+    let mut s = Server::start(data).await?;
+    let count =
+        json!({"plugin":"custos.echo","action":"count","input":{"count":1,"interval_ms":60000}});
+    s.checked("POST", "tasks", count, 201).await?;
+    loop {
+        let history = s.checked("GET", "tasks/1/events", Value::Null, 200).await?;
+        if history["items"]
+            .as_array()
+            .ok_or("events")?
+            .iter()
+            .any(|v| v["kind"] == "progress")
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let input: Value = serde_json::from_str(r#"{"text":"ok","a/b":[{"~n":1e400}]}"#)?;
+    let invalid = json!({"name":"saved","plugin":"custos.echo","action":"echo","input":input});
+    let draft: Value = serde_json::from_str(
+        r#"{"name":"test","plugin":"custos.echo","config":{"host":"ok","ports":[-1e400]}}"#,
+    )?;
+    for (route, body, path) in [
+        ("tasks", &invalid, "/a~1b/0/~0n"),
+        ("presets", &invalid, "/a~1b/0/~0n"),
+        ("connections", &draft, "/config/ports/0"),
+        ("connections/test", &draft, "/config/ports/0"),
+    ] {
+        let reply = s.checked("POST", route, body.clone(), 422).await?;
+        assert_eq!(reply["error"]["code"], "invalid_input");
+        assert_eq!(reply["error"]["rule"], "number_out_of_range");
+        assert_eq!(reply["error"]["path"], path);
+    }
+    let valid: Value = serde_json::from_str(
+        r#"{"plugin":"custos.echo","action":"echo","input":{"text":"ok","n":[-9223372036854775808,18446744073709551615,1e300]}}"#,
+    )?;
+    assert_eq!(s.checked("POST", "tasks", valid, 201).await?["id"], 2);
+    assert_eq!(s.wait_task(2, "succeeded").await?["result"]["text"], "ok");
+    assert_eq!(
+        s.checked("GET", "tasks/1", Value::Null, 200).await?["state"],
+        "running"
+    );
+    s.checked("POST", "tasks/1/cancel", Value::Null, 202)
+        .await?;
+    s.wait_task(1, "cancelled").await?;
+    s.checked("POST", "shutdown", json!({}), 202).await?;
+    assert!(s.child.wait().await?.success());
     Result::Ok(())
 }

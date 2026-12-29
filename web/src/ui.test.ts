@@ -183,6 +183,7 @@ it('危险操作禁止提交，未知结构保留默认输入', async () => {
     },
     { create },
   )
+  expect(root.textContent).toContain('当前界面暂不支持执行')
   expect(root.querySelector('textarea')?.value).toContain('"a"')
   root.querySelector('form')!.dispatchEvent(new Event('submit'))
   expect(create).not.toHaveBeenCalled()

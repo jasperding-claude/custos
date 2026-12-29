@@ -1,5 +1,6 @@
 mod common;
 use common::*;
+use custos_core::tasks::{Confirmation, TaskEngine, TaskError};
 use custos_core::{Error, Event, PluginHost};
 use custos_protocol::code;
 use serde_json::{Value, json};
@@ -44,7 +45,41 @@ async fn echo(host: &PluginHost, text: &str) -> Result {
     Ok(())
 }
 
-async fn exercise(host: Arc<PluginHost>) -> Result {
+async fn wait_for(engine: &TaskEngine, id: i64, state: &str) -> Result {
+    let mut sub = engine.subscribe(0);
+    loop {
+        let ev = sub.next().await?;
+        if ev.task_id == id && (ev.kind == state || ev.payload["state"] == state) {
+            return Ok(());
+        }
+    }
+}
+
+async fn confirmed(engine: &TaskEngine, action: &str, title: &str) -> Result<i64> {
+    let preview = engine
+        .create(ID, &format!("{action}_preview"), json!({}))
+        .await?
+        .summary
+        .id;
+    wait_for(engine, preview, "succeeded").await?;
+    let confirm = Confirmation {
+        name: Some(title.into()),
+        preview_task: Some(preview),
+    };
+    Ok(engine
+        .create_confirmed(ID, action, json!({}), None, Some(confirm))
+        .await?
+        .summary
+        .id)
+}
+
+async fn failed(engine: &TaskEngine, id: i64, code: &str) -> Result {
+    wait_for(engine, id, "failed").await?;
+    assert_eq!(engine.get(id).await?.error_code.as_deref(), Some(code));
+    Ok(())
+}
+
+async fn exercise(host: Arc<PluginHost>, path: PathBuf) -> Result {
     assert!(host.load_errors().is_empty(), "{:?}", host.load_errors());
     let (a, b) = tokio::join!(echo(&host, "first"), echo(&host, "second"));
     a?;
@@ -103,33 +138,36 @@ async fn exercise(host: Arc<PluginHost>) -> Result {
     assert!(matches!(count.await?,Err(Error::Action(e)) if e.code==code::CANCELLED));
     host.cancel(ID, "long").await?;
 
+    let engine = TaskEngine::open(&path, host.clone(), None).await?;
+    assert!(matches!(
+        engine.create(ID, "hang", json!({})).await,
+        Err(TaskError::ConfirmationRequired("confirm"))
+    ));
+    assert!(
+        matches!(host.invoke(ID,params("direct","hang",json!({})),mpsc::channel(1).0).await,Err(Error::InvalidInput{rule,..}) if rule=="confirmation_required")
+    );
     for crash in [true, false] {
-        let (hang, mut events) = task("hung", "hang");
+        let hang = confirmed(&engine, "hang", "挂起").await?;
         let (other, mut more) = task("other", "count");
-        assert!(events.recv().await.is_some() && more.recv().await.is_some());
+        wait_for(&engine, hang, "progress").await?;
+        assert!(more.recv().await.is_some());
         if crash {
-            let result = host
-                .invoke(ID, params("crash", "crash", json!({})), mpsc::channel(1).0)
-                .await;
-            assert!(matches!(result, Err(Error::Exited)));
-            assert!(matches!(hang.await?, Err(Error::Exited)));
+            let id = confirmed(&engine, "crash", "异常退出").await?;
+            failed(&engine, id, "exited").await?;
+            failed(&engine, hang, "exited").await?;
             assert!(matches!(other.await?, Err(Error::Exited)));
         } else {
-            host.cancel(ID, "hung").await?;
-            assert!(matches!(hang.await?, Err(Error::CancelTimeout)));
+            engine.cancel(hang).await?;
+            failed(&engine, hang, "cancel_timeout").await?;
             assert!(matches!(other.await?, Err(Error::CancelTimeout)));
         }
         echo(&host, "recovered").await?;
     }
-    let (abandoned, mut events) = task("abandoned", "hang");
-    let (other, mut more) = task("sibling", "hang");
-    assert!(events.recv().await.is_some() && more.recv().await.is_some());
-    abandoned.abort();
-    assert!(matches!(other.await?, Err(Error::CancelTimeout)));
-    let (hung, mut events) = task("shutdown", "hang");
-    assert!(events.recv().await.is_some());
+    let hung = confirmed(&engine, "hang", "挂起").await?;
+    wait_for(&engine, hung, "progress").await?;
     host.shutdown().await;
-    assert!(matches!(hung.await?, Err(Error::Closed)));
+    failed(&engine, hung, "closed").await?;
+    engine.shutdown().await?;
     assert!(matches!(
         host.invoke(ID, params("closed", "hang", json!({})), mpsc::channel(1).0)
             .await,
@@ -148,7 +186,11 @@ async fn lifecycle() -> Result {
         })
         .await??;
         let host = Arc::new(load(root.path()).await?);
-        timeout(Duration::from_secs(60), exercise(host)).await?
+        timeout(
+            Duration::from_secs(60),
+            exercise(host, root.path().join("tasks.db")),
+        )
+        .await?
     })
     .await?
 }
@@ -218,7 +260,13 @@ async fn discovery() -> Result {
         };
         assert!(!format!("{error:?} {error}").contains("password-secret"));
         assert!(matches!(error,Error::InvalidInput{path,rule} if path=="/count"&&rule=="type"));
-        let start = |name| host.invoke(ID, params(name, "hang", json!({})), mpsc::channel(1).0);
+        let start = |name| {
+            host.invoke(
+                ID,
+                params(name, "hang_preview", json!({})),
+                mpsc::channel(1).0,
+            )
+        };
         let (first, second) = tokio::join!(start("a"), start("b"));
         assert!(matches!(first, Err(Error::Startup)));
         assert!(matches!(second, Err(Error::Backoff)));

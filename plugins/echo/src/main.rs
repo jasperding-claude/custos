@@ -59,10 +59,26 @@ async fn test_connection(ctx: Context, input: Value) -> Result<Value, RpcError> 
     }
 }
 
-const ACTIONS: [&str; 5] = ["echo", "count", "crash", "hang", "test_connection"];
+const ACTIONS: [&str; 7] = [
+    "crash_preview",
+    "hang_preview",
+    "echo",
+    "count",
+    "crash",
+    "hang",
+    "test_connection",
+];
 
 fn main() -> Result<(), custos_protocol::Error> {
-    let [echo, counter, crash, hang, test] = ACTIONS;
+    let [
+        preview_crash,
+        preview_hang,
+        echo,
+        counter,
+        crash,
+        hang,
+        test,
+    ] = ACTIONS;
     Plugin::new(ID, VERSION)
         .action(echo, |_, input| async move {
             let text = input["text"].as_str().ok_or_else(invalid)?;
@@ -70,6 +86,12 @@ fn main() -> Result<(), custos_protocol::Error> {
         })
         .action(counter, count)
         .action(test, test_connection)
+        .action(preview_crash, |_, _| async {
+            Ok(json!({"text":"回显插件将立即退出，同一进程中的其他任务也会失败。"}))
+        })
+        .action(preview_hang, |_, _| async {
+            Ok(json!({"text":"任务将一直挂起，取消超时会终止回显插件及其并发任务。"}))
+        })
         .action(crash, |_, _| async { std::process::exit(1) })
         .action(hang, |ctx, _| async move {
             ctx.progress(None, "Waiting").await;

@@ -228,7 +228,9 @@ async fn tasks(app: &Router, dir: &Path) -> Result<()> {
     let url = "/api/tasks";
     let create =
         |action: &str, input: Value| json!({"plugin":"custos.echo","action":action,"input":input});
-    post(app, url, create("crash", json!({})), 403).await?;
+    let rejected = post(app, url, create("crash", json!({})), 428).await?;
+    assert_eq!(rejected["error"]["code"], "confirmation_required");
+    assert_eq!(rejected["error"]["detail"], "confirm");
     post(app, url, create("missing", json!({})), 404).await?;
     let invalid = post(app, url, create("echo", json!({"text":42})), 422).await?;
     assert_eq!(invalid["error"]["path"], "/text");
@@ -318,8 +320,8 @@ async fn presets(app: &Router) -> Result<()> {
     let dangerous = json!({"name":"d","plugin":"custos.echo","action":"crash","input":{}});
     let id = post(app, url, dangerous, 201).await?["id"].clone();
     assert_eq!(
-        code(post(app, &format!("{url}/{id}/run"), Value::Null, 403).await?),
-        "dangerous_action"
+        code(post(app, &format!("{url}/{id}/run"), Value::Null, 428).await?),
+        "confirmation_required"
     );
 
     let remove = |version| format!("{one}?version={version}");
@@ -339,6 +341,7 @@ fn private_files_and_ownership() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let data = tmp.path().join("data");
     let config = files::Config {
+        audit_days: custos_core::tasks::DEFAULT_AUDIT_DAYS,
         key_store: custos_platform::KeyStore::File(data.clone()),
         data: data.clone(),
         plugins: tmp.path().join("custom/plugins"),

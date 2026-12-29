@@ -142,3 +142,20 @@ async fn secrets() -> Test {
     assert!(!format!("{err:?}{err}").contains(secret));
     Ok(())
 }
+
+#[test]
+fn wire_ids_and_unknown_fields_round_trip() -> Test {
+    // 从原始 JSON 读取，覆盖 untagged 编号和 flatten 扩展字段共存的情况。
+    for id in ["null", r#""42""#, "-1", "18446744073709551615", "1.25"] {
+        let wire = format!(
+            r#"{{"jsonrpc":"2.0","extra":{{"n":[1.25,42]}},"id":{id},"method":"future","params":{{"items":[3.5]}}}}"#
+        );
+        let message: Message = serde_json::from_str(&wire)?;
+        let encoded = serde_json::to_value(&message)?;
+        assert_eq!(encoded["id"], serde_json::from_str::<Value>(id)?);
+        assert_eq!(encoded["params"], json!({"items":[3.5]}));
+        assert!(encoded.get("extra").is_none());
+        assert!(serde_json::from_slice::<Message>(&serde_json::to_vec(&message)?)? == message);
+    }
+    Ok(())
+}

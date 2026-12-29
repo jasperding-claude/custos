@@ -24,14 +24,30 @@ input_schema = "schemas/count.json"
 result_view = "text"
 
 [[actions]]
+id = "crash_preview"
+title = "预览异常退出"
+risk = "safe"
+input_schema = "schemas/crash.json"
+result_view = "text"
+
+[[actions]]
 id = "crash"
+preview = "crash_preview"
 title = "异常退出"
 risk = "dangerous"
 input_schema = "schemas/crash.json"
 result_view = "text"
 
 [[actions]]
+id = "hang_preview"
+title = "预览挂起"
+risk = "safe"
+input_schema = "schemas/hang.json"
+result_view = "text"
+
+[[actions]]
 id = "hang"
+preview = "hang_preview"
 title = "挂起"
 risk = "dangerous"
 input_schema = "schemas/hang.json"

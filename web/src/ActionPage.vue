@@ -111,7 +111,7 @@ async function execute(input: unknown) {
     >
     <p v-if="schema?.title">{{ schema.title }}</p>
     <p v-if="raw && schema?.description">{{ schema.description }}</p>
-    <p v-if="dangerous" class="error">危险动作暂不可用</p>
+    <p v-if="dangerous">危险动作需预览并确认，当前界面暂不支持执行。</p>
     <p v-if="action.risk === 'caution'">请谨慎执行此操作</p>
     <template v-if="raw"
       ><p>请以 JSON 填写参数</p>

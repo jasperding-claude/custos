@@ -7,9 +7,27 @@ use tokio::time::timeout;
 type Test<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type Inbox = mpsc::UnboundedReceiver<Command>;
 
+fn submission(plugin: &str) -> Submission {
+    Submission {
+        plugin: plugin.into(),
+        version: "0.1.0".into(),
+        action: "run".into(),
+        input: json!("x"),
+        connection_id: None,
+        transient: None,
+        risk: Risk::Caution,
+        title: "run".into(),
+        preview: None,
+        test: false,
+        confirm: None,
+    }
+}
+
 fn fake() -> Test<(Arc<PluginHost>, Inbox)> {
     let (commands, inbox) = mpsc::unbounded_channel();
     let mut manifest = Manifest::parse(include_str!("../../../../plugins/echo/plugin.toml"))?;
+    manifest.actions[0].id = "run".into();
+    manifest.actions[0].risk = Risk::Caution;
     manifest.id = "test".into();
     let schema = jsonschema::validator_for(&json!({"type":"string"}))?;
     let plugin = Plugin {
@@ -228,20 +246,7 @@ async fn recovery_and_shutdown() -> Test {
         let path = dir.path().join("db");
         let (mut store, pool) = Store::open(&path).await?;
         for p in ["test", "missing", "test", "test", "test", "test", "test"] {
-            store
-                .insert(
-                    p.into(),
-                    "0.1.0".into(),
-                    InvokeParams {
-                        task_id: String::new(),
-                        action: "run".into(),
-                        input: json!("x"),
-                        connection: Value::Null,
-                    },
-                    None,
-                    None,
-                )
-                .await?;
+            store.insert(&submission(p)).await?;
         }
         store.dequeue(false).await?;
         #[cfg(unix)]
@@ -368,16 +373,8 @@ async fn failed_state_event_rolls_back_task() -> Test {
         )
         .execute(&mut store.db)
         .await?;
-        let params = InvokeParams {
-            task_id: String::new(),
-            action: "run".into(),
-            input: json!("x"),
-            connection: Value::Null,
-        };
         assert!(matches!(
-            store
-                .insert("test".into(), "1".into(), params, None, None)
-                .await,
+            store.insert(&submission("test")).await,
             Err(TaskError::Storage)
         ));
         assert_eq!(
@@ -999,3 +996,5 @@ async fn blocked_key_does_not_block_work_cancel_or_shutdown() -> Test {
     pool.close().await;
     Ok(())
 }
+
+mod audit_confirm;

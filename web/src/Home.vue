@@ -65,7 +65,7 @@ const groups = computed(() =>
             <strong>{{ a.title }}</strong
             ><span :class="{ muted: a.risk === 'dangerous' }">{{
               a.risk === 'dangerous'
-                ? '暂不可用'
+                ? '需确认，当前界面暂不支持'
                 : a.risk === 'caution'
                   ? '谨慎执行'
                   : '↗'
