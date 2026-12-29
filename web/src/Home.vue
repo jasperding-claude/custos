@@ -63,9 +63,11 @@ const groups = computed(() =>
         >
           <div class="spread">
             <strong>{{ a.title }}</strong
-            ><span :class="{ muted: a.risk === 'dangerous' }">{{
+            ><span :class="{ muted: a.risk === 'dangerous' || a.connection }">{{
               a.risk === 'dangerous'
                 ? '需确认，当前界面暂不支持'
+                : a.connection
+                  ? '需选择连接，当前界面暂不支持'
                 : a.risk === 'caution'
                   ? '谨慎执行'
                   : '↗'

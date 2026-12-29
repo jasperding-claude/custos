@@ -30,6 +30,7 @@ export interface Action {
   title: string
   risk: 'safe' | 'caution' | 'dangerous'
   mobile: boolean
+  connection?: boolean
   result_view: string
   input_schema: Schema
 }

@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 profile=$1
 dest=$2
-plugins=(netdiag)
+plugins=(netdiag mysql)
 
 packages=(-p custosd)
 for name in "${plugins[@]}"; do

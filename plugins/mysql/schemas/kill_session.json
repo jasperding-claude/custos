@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "session_id": {
+      "title": "会话编号",
+      "description": "在「当前会话」或「锁等待」中查看",
+      "type": "integer",
+      "minimum": 1
+    },
+    "user": {
+      "title": "账号",
+      "description": "须与该会话一致，防止编号对应的会话已经变化",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80
+    },
+    "host": {
+      "title": "来源",
+      "description": "须与该会话一致，包含端口，例如 10.0.0.5:51234",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 300
+    }
+  },
+  "required": ["session_id", "user", "host"],
+  "additionalProperties": false
+}
