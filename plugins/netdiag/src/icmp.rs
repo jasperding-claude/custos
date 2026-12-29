@@ -51,11 +51,17 @@ fn reply(line: &str) -> Reply {
     }
 }
 
-#[derive(Debug, PartialEq)]
-struct Hop {
-    n: u64,
-    address: Option<String>,
-    times: Vec<Option<f64>>,
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hop {
+    pub n: u64,
+    pub address: Option<String>,
+    pub times: Vec<Option<f64>>,
+}
+
+impl Hop {
+    pub fn ip(&self) -> Option<IpAddr> {
+        self.address.as_deref()?.split('%').next()?.parse().ok()
+    }
 }
 
 fn hop(line: &str) -> Option<Hop> {
@@ -163,40 +169,36 @@ pub async fn ping(task: &Task, v: &Value) -> Result {
     row["ip"] = json!(ip);
     row["resolve_ms"] = json!(elapsed);
     row["message"] = json!(NOTE);
-    Ok(probe::quality(&[("raw", "未能解析，原始输出")], vec![row]))
+    let extra: &[_] = if unknown {
+        &[("raw", "未能解析，原始输出")]
+    } else {
+        &[]
+    };
+    Ok(probe::quality(extra, vec![row]))
 }
 
-pub async fn trace(task: &Task, v: &Value) -> Result {
-    let max = integer(v, "max_hops", 1, 64, 30)?;
-    let (name, ip, _) = target(task, v).await?;
+/// 逐跳输出日志。返回能识别的各跳、无法识别的行和原始输出。
+pub async fn route(
+    task: &Task,
+    name: &str,
+    ip: IpAddr,
+    max: u64,
+    limit: Duration,
+) -> Result<(Vec<Hop>, Vec<String>, String)> {
     let addr = ip.to_string();
-    let hops = max.to_string();
+    let count = max.to_string();
     let (tool, mut args) = platform::trace(ip.is_ipv6());
-    args.extend([hops.as_str(), addr.as_str()]);
-    let mut rows = vec![];
-    let limit = Duration::from_secs(10 * max + 5);
+    args.extend([count.as_str(), addr.as_str()]);
+    let mut hops = vec![];
+    let mut unknown = vec![];
     let text = task
         .commands
         .lines(tool, &args, limit, |line| {
             let parsed = hop(&line);
-            if let Some(Hop { n, address, times }) = &parsed {
-                let lost = times.iter().filter(|t| t.is_none()).count();
-                let delays = times
-                    .iter()
-                    .map(|t| t.map(|n| format!("{n:.3}")).unwrap_or_else(|| "*".into()))
-                    .collect::<Vec<_>>()
-                    .join(" / ");
-                let reached = address
-                    .as_deref()
-                    .and_then(|a| a.split('%').next()?.parse::<IpAddr>().ok())
-                    == Some(ip)
-                    && times.iter().any(Option::is_some);
-                rows.push(json!({
-                    "hop": n, "ip": address, "ms": delays,"reached":if reached{"是"}else{"否"},
-                    "lost": lost, "message": if lost>0{NOTE}else{""}
-                }));
+            if let Some(hop) = &parsed {
+                hops.push(hop.clone());
             } else if line.trim_start().starts_with(|c: char| c.is_ascii_digit()) {
-                rows.push(json!({"message":line}));
+                unknown.push(line);
             }
             async move {
                 if let Some(Hop { n, address, times }) = parsed {
@@ -212,23 +214,49 @@ pub async fn trace(task: &Task, v: &Value) -> Result {
             }
         })
         .await;
-    let raw = match text {
-        Ok(Some(raw)) => raw,
+    match text {
+        Ok(Some(raw)) => Ok((hops, unknown, raw)),
         other => {
             let err = other.err().unwrap_or_else(|| failed("路由追踪超时"));
             task.log(
                 false,
-                format!("{name} {ip} 第 {} 跳：{}", rows.len() + 1, err.message),
+                format!("{name} {ip} 第 {} 跳：{}", hops.len() + 1, err.message),
             )
             .await;
-            return Err(err);
+            Err(err)
         }
-    };
-    if !rows.iter().any(|r| r.get("hop").is_some()) {
-        rows.clear();
+    }
+}
+
+pub async fn trace(task: &Task, v: &Value) -> Result {
+    let max = integer(v, "max_hops", 1, 64, 30)?;
+    let (name, ip, _) = target(task, v).await?;
+    let limit = Duration::from_secs(10 * max + 5);
+    let (hops, unknown, raw) = route(task, name, ip, max, limit).await?;
+    let mut rows: Vec<_> = hops
+        .iter()
+        .map(|hop| {
+            let lost = hop.times.iter().filter(|t| t.is_none()).count();
+            let delays = hop
+                .times
+                .iter()
+                .map(|t| t.map(|n| format!("{n:.3}")).unwrap_or_else(|| "*".into()))
+                .collect::<Vec<_>>()
+                .join(" / ");
+            let reached = hop.ip() == Some(ip) && hop.times.iter().any(Option::is_some);
+            json!({
+                "hop": hop.n, "ip": hop.address, "ms": delays,
+                "reached": if reached {"是"} else {"否"},
+                "lost": lost, "message": if lost > 0 {NOTE} else {""}
+            })
+        })
+        .collect();
+    if rows.is_empty() {
         task.log(false, format!("{name} {ip} 第 1 次：无法解析路由追踪输出"))
             .await;
         rows.push(json!({"message":raw}));
+    } else {
+        rows.extend(unknown.into_iter().map(|line| json!({"message":line})));
     }
     Ok(table(
         &[

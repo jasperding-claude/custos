@@ -2,10 +2,13 @@ use custos_plugin_sdk::{Context, Plugin};
 use custos_protocol::{LogLevel, RpcError, code};
 use serde_json::{Value, json};
 use tokio::time::{Duration, Instant, timeout};
+mod discover;
 mod dns;
+mod graph;
 mod icmp;
 mod platform;
 mod probe;
+mod scan;
 mod tls;
 mod traffic;
 
@@ -70,6 +73,8 @@ fn item(label: &str, value: impl Into<Value>) -> Value {
 struct Summary {
     done: Count,
     success: Count,
+    // 供取消或超时时输出的阶段性发现，一次输出一条日志，避免清理期内队列满而丢失。
+    findings: std::sync::Mutex<String>,
 }
 
 struct Task {
@@ -80,17 +85,34 @@ struct Task {
 
 impl Task {
     async fn log(&self, ok: bool, message: String) {
+        self.probe(if ok { LogLevel::Info } else { LogLevel::Warn }, message)
+            .await
+    }
+
+    /// 记录一次探测。info 计为成功，批量扫描中的关闭端口使用 debug。
+    async fn probe(&self, level: LogLevel, message: String) {
         self.summary.done.inc();
-        if ok {
+        if level == LogLevel::Info {
             self.summary.success.inc();
         }
-        self.ctx
-            .log(if ok { LogLevel::Info } else { LogLevel::Warn }, message)
-            .await
+        self.ctx.log(level, message).await
+    }
+
+    /// 追加一条阶段性发现。
+    fn note(&self, finding: &str) {
+        let mut all = self
+            .summary
+            .findings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if all.len() < 256 * 1024 {
+            all.push('\n');
+            all.push_str(finding);
+        }
     }
 }
 
-const ACTIONS: [&str; 7] = [
+const ACTIONS: [&str; 9] = [
     "local_network",
     "traffic_usage",
     "dns_lookup",
@@ -98,6 +120,8 @@ const ACTIONS: [&str; 7] = [
     "tls_inspect",
     "ping",
     "traceroute",
+    "find_networks",
+    "discover",
 ];
 async fn run(ctx: Context, name: &str, input: Value) -> Result {
     let task = Task {
@@ -117,6 +141,8 @@ async fn run(ctx: Context, name: &str, input: Value) -> Result {
             "tls_inspect" => tls::inspect(&task, &input).await,
             "ping" => icmp::ping(&task, &input).await,
             "traceroute" => icmp::trace(&task, &input).await,
+            "find_networks" => discover::networks(&task, &input).await,
+            "discover" => discover::discover(&task, &input).await,
             _ => Err(invalid()),
         }
     };
@@ -127,11 +153,25 @@ async fn run(ctx: Context, name: &str, input: Value) -> Result {
         result = work => return result
     };
     task.commands.stop().await;
+    let findings = std::mem::take(
+        &mut *task
+            .summary
+            .findings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
+    let findings = if findings.is_empty() {
+        findings
+    } else {
+        // 取消后队列满时日志会被放弃，先让写入端排空已入队的探测日志。
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        format!("。已有发现：{findings}")
+    };
     task.ctx
         .log(
             LogLevel::Info,
             format!(
-                "{reason}，已完成 {} 次，成功 {} 次",
+                "{reason}，已完成 {} 次，成功 {} 次{findings}",
                 task.summary.done.get(),
                 task.summary.success.get()
             ),
@@ -178,7 +218,15 @@ fn manifest() -> std::result::Result<(), Box<dyn std::error::Error>> {
     assert_eq!(manifest.actions.len(), ACTIONS.len());
     for action in manifest.actions {
         assert!(ACTIONS.contains(&action.id.as_str()) && action.mobile);
-        assert_eq!(action.risk, custos_protocol::Risk::Safe);
+        let scan = ["find_networks", "discover"].contains(&action.id.as_str());
+        assert_eq!(
+            action.risk,
+            if scan {
+                custos_protocol::Risk::Caution
+            } else {
+                custos_protocol::Risk::Safe
+            }
+        );
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(action.input_schema);
         let schema: Value = serde_json::from_slice(&std::fs::read(path)?)?;
         assert_eq!(

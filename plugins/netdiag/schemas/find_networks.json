@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "networks": {
+      "title": "候选网段",
+      "description": "每个最大 /16，如 10.20.0.0/16。留空则使用本机所在的 /16 和路由表中的网段",
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "title": "网段",
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64
+      }
+    },
+    "timeout_ms": {
+      "title": "单次超时（毫秒）",
+      "type": "integer",
+      "minimum": 100,
+      "maximum": 5000,
+      "default": 800
+    },
+    "rate": {
+      "title": "每秒探测次数上限",
+      "description": "数值越大越快，也越可能触发安全设备告警",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000,
+      "default": 200
+    },
+    "concurrency": {
+      "title": "并发上限",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200,
+      "default": 64
+    },
+    "allow_public": {
+      "title": "允许公网地址",
+      "description": "仅在已获得授权时开启",
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "additionalProperties": false
+}

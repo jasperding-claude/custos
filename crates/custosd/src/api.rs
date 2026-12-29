@@ -204,6 +204,7 @@ async fn plugins(State(app): State<Shared>) -> Json<Value> {
                         ResultView::KeyValue => "keyvalue",
                         ResultView::Chart => "chart",
                         ResultView::Text => "text",
+                        ResultView::Topology => "topology",
                     };
                     json!({
                         "id": a.id, "title": a.title, "risk": risk,

@@ -2,7 +2,7 @@ use super::*;
 use std::collections::BTreeMap;
 use sysinfo::Networks;
 type Counts = BTreeMap<String, [u64; 2]>;
-async fn networks() -> Result<Networks> {
+pub async fn networks() -> Result<Networks> {
     tokio::task::spawn_blocking(Networks::new_with_refreshed_list)
         .await
         .map_err(|_| failed("读取网卡失败"))

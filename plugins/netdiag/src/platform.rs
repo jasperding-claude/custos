@@ -484,3 +484,149 @@ fn mac_speed() {
     assert_eq!(media_speed("2500Base-T"), Some(2500));
     assert_eq!(media_speed("auto"), None);
 }
+
+/// 本机文件描述符、临时端口或缓冲区耗尽。这不是目标端口的状态，应退让后重试。
+pub fn exhausted(e: &Error) -> bool {
+    let codes: &[i32] = if cfg!(windows) {
+        &[10024, 10048, 10049, 10055]
+    } else if cfg!(target_os = "macos") {
+        &[23, 24, 48, 49, 55]
+    } else {
+        &[23, 24, 98, 99, 105]
+    };
+    e.raw_os_error().is_some_and(|c| codes.contains(&c))
+}
+
+fn parse_neighbors(text: &str, kind: Format) -> Vec<std::net::Ipv4Addr> {
+    text.lines()
+        .filter_map(|line| {
+            let p: Vec<_> = line.split_whitespace().collect();
+            let (ip, mac) = match kind {
+                // 标志位 0x2 表示已完成解析。
+                Format::Linux => {
+                    let flags = u32::from_str_radix(p.get(2)?.strip_prefix("0x")?, 16).ok()?;
+                    (flags & 2 != 0).then_some((*p.first()?, *p.get(3)?))?
+                }
+                Format::Mac => (p.get(1)?.strip_prefix('(')?.strip_suffix(')')?, *p.get(3)?),
+                Format::Windows => (*p.first()?, *p.get(1)?),
+            };
+            let mac: Vec<u8> = mac
+                .split([':', '-'])
+                .map(|h| u8::from_str_radix(h, 16).ok())
+                .collect::<Option<_>>()?;
+            // 排除未解析、全零以及广播、组播地址。
+            (mac.len() == 6 && mac.iter().any(|b| *b != 0) && mac[0] & 1 == 0)
+                .then(|| ip.parse().ok())?
+        })
+        .collect()
+}
+
+/// 系统邻居表中的有效 IPv4 条目。
+pub async fn neighbors(commands: &Commands) -> Vec<std::net::Ipv4Addr> {
+    if cfg!(target_os = "linux") {
+        let text = tokio::fs::read_to_string("/proc/net/arp")
+            .await
+            .unwrap_or_default();
+        return parse_neighbors(&text, Format::Linux);
+    }
+    let (args, kind) = if cfg!(windows) {
+        ("-a", Format::Windows)
+    } else {
+        ("-an", Format::Mac)
+    };
+    parse_neighbors(
+        &commands.capture("arp", &[args]).await.unwrap_or_default(),
+        kind,
+    )
+}
+
+/// 解析 `routing` 返回的一行中的 IPv4 目的网段，默认路由返回前缀 0。
+pub fn destination(line: &str) -> Option<(std::net::Ipv4Addr, u8)> {
+    route_destination(line, cfg!(windows))
+}
+
+fn route_destination(line: &str, windows: bool) -> Option<(std::net::Ipv4Addr, u8)> {
+    let mut words = line.split_whitespace();
+    let first = words.next()?;
+    let (addr, prefix) = match first.split_once('/') {
+        Some((a, p)) => (a, Some(p.parse::<u8>().ok().filter(|p| *p <= 32)?)),
+        None => (first, None),
+    };
+    // macOS 会省略末尾的零，例如 192.168.1 或 172.16/12。
+    let mut octets = [0; 4];
+    let parts: Vec<_> = addr.split('.').collect();
+    if parts.len() > 4 {
+        return None;
+    }
+    for (slot, part) in octets.iter_mut().zip(&parts) {
+        *slot = part.parse().ok()?;
+    }
+    let prefix = match prefix {
+        Some(p) => p,
+        None if windows => {
+            let mask = words.next()?.parse::<std::net::Ipv4Addr>().ok()?.to_bits();
+            (mask.leading_ones() == mask.count_ones()).then_some(mask.count_ones() as u8)?
+        }
+        None => 8 * parts.len() as u8,
+    };
+    Some((octets.into(), prefix))
+}
+
+#[test]
+fn neighbor_and_route_tables() {
+    // 按三种系统的已知格式编写，非现场采集。
+    for (kind, text) in [
+        (
+            Format::Linux,
+            "IP address HW type Flags HW address Mask Device\n\
+             10.0.0.1 0x1 0x2 02:fc:00:00:00:05 * eth0\n\
+             10.0.0.2 0x1 0x0 00:00:00:00:00:00 * eth0",
+        ),
+        (
+            Format::Mac,
+            "? (10.0.0.1) at 2:fc:0:0:0:5 on en0 ifscope [ethernet]\n\
+             ? (10.0.0.2) at (incomplete) on en0 ifscope [ethernet]\n\
+             ? (10.0.0.255) at ff:ff:ff:ff:ff:ff on en0 ifscope [ethernet]\n\
+             ? (224.0.0.251) at 1:0:5e:0:0:fb on en0 ifscope permanent [ethernet]",
+        ),
+        (
+            Format::Windows,
+            "接口: 10.0.0.9 --- 0x4\n  Internet 地址         物理地址              类型\n\
+             \x20 10.0.0.1  02-fc-00-00-00-05  动态\n\
+             \x20 10.0.0.255  ff-ff-ff-ff-ff-ff  静态",
+        ),
+    ] {
+        assert_eq!(
+            parse_neighbors(text, kind),
+            [std::net::Ipv4Addr::new(10, 0, 0, 1)]
+        );
+    }
+    for (line, windows, expected) in [
+        (
+            "10.8.0.0/16 via 10.0.0.1 dev eth0",
+            false,
+            Some("10.8.0.0/16"),
+        ),
+        ("10.8.0.3 dev tun0 scope link", false, Some("10.8.0.3/32")),
+        ("192.168.1 link#6 UCS en0", false, Some("192.168.1.0/24")),
+        ("172.16/12 10.0.0.1 UGSc en0", false, Some("172.16.0.0/12")),
+        (
+            "10.0.0.0 255.255.0.0 1.1.1.1 2.2.2.2 25",
+            true,
+            Some("10.0.0.0/16"),
+        ),
+        (
+            "0.0.0.0 0.0.0.0 1.1.1.1 2.2.2.2 25",
+            true,
+            Some("0.0.0.0/0"),
+        ),
+        ("default via 10.0.0.1 dev eth0", false, None),
+        ("fe80::/64 dev eth0", false, None),
+    ] {
+        assert_eq!(
+            route_destination(line, windows).map(|(a, p)| format!("{a}/{p}")),
+            expected.map(str::to_owned),
+            "{line}"
+        );
+    }
+}

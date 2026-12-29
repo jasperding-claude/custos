@@ -50,6 +50,7 @@ pub enum ResultView {
     KeyValue,
     Chart,
     Text,
+    Topology,
 }
 
 fn check_id(field: &str, id: &str) -> Result<(), Error> {
