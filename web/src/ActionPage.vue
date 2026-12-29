@@ -110,6 +110,7 @@ async function execute(input: unknown) {
       输入会保存，请勿填写密码等敏感信息</small
     >
     <p v-if="schema?.title">{{ schema.title }}</p>
+    <p v-if="raw && schema?.description">{{ schema.description }}</p>
     <p v-if="dangerous" class="error">危险动作暂不可用</p>
     <p v-if="action.risk === 'caution'">请谨慎执行此操作</p>
     <template v-if="raw"

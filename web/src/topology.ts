@@ -5,6 +5,8 @@ export interface Metrics {
   avg_ms?: number
   p95_ms?: number
   jitter_ms?: number
+  up_mbps?: number
+  down_mbps?: number
 }
 export interface Node {
   id: string
@@ -26,6 +28,8 @@ export interface Edge {
   status?: Status
   message?: string
   metrics?: Metrics
+  /** 对端 iperf3 服务的端口与最低要求。 */
+  bandwidth?: { port?: number; min_mbps?: number } | null
 }
 export interface Graph {
   nodes: Node[]
@@ -296,6 +300,11 @@ export function problems(graph: Graph): Record<string, string> {
     const port = Number(e.port)
     if (e.port != null && !(Number.isInteger(port) && port >= 1 && port <= 65535))
       result[e.id] = '端口须为 1 至 65535'
+    if (e.bandwidth) {
+      const { port: at = 5201, min_mbps: min = 1 } = e.bandwidth
+      if (!(Number.isInteger(at) && at >= 1 && at <= 65535 && min >= 0.1))
+        result[e.id] = '带宽测试的端口或最低要求无效'
+    }
     const target = nodes.get(e.target)
     if (nodes.get(e.source)?.kind === 'local' && !target?.address)
       result[e.target] = '请填写地址'

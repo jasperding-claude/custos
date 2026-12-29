@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "在对端机器上执行，临时打开一个端口等待测试。执行后页面会显示一次性配对码。",
+  "properties": {
+    "port": {
+      "title": "监听端口",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535,
+      "default": 15201
+    },
+    "wait_s": {
+      "title": "等待时长（秒）",
+      "description": "无人连接时到时自动关闭",
+      "type": "integer",
+      "minimum": 5,
+      "maximum": 480,
+      "default": 300
+    }
+  },
+  "additionalProperties": false
+}

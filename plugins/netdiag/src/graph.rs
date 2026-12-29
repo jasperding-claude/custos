@@ -117,7 +117,15 @@ impl Graph {
 /// 从质量指标中取出连线所需的部分，省略没有数值的项。
 pub fn metrics(row: &Value) -> Value {
     let mut out = json!({});
-    for key in ["loss_percent", "avg_ms", "p95_ms", "jitter_ms"] {
+    let keys = [
+        "loss_percent",
+        "avg_ms",
+        "p95_ms",
+        "jitter_ms",
+        "up_mbps",
+        "down_mbps",
+    ];
+    for key in keys {
         if let Some(n) = row[key].as_f64() {
             out[key] = json!(rounded(n));
         }

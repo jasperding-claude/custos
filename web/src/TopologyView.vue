@@ -117,6 +117,8 @@ function numbers(e: Edge) {
     show('P95', m.p95_ms, ' 毫秒'),
     show('抖动', m.jitter_ms, ' 毫秒'),
     show('丢失', m.loss_percent, '%'),
+    show('上行', m.up_mbps, ' Mbit/s'),
+    show('下行', m.down_mbps, ' Mbit/s'),
   ]
     .filter(Boolean)
     .join('，')
@@ -308,6 +310,23 @@ function patchPort(e: Edge, value: string) {
         ? port
           ? { ...rest, protocol: 'tcp', port: Number(port) }
           : { ...rest, protocol: 'route' }
+        : x,
+    ),
+  })
+}
+/** 端口和最低要求都留空时不测试带宽。 */
+function patchBandwidth(e: Edge, key: 'port' | 'min_mbps', value: string) {
+  const next = { ...e.bandwidth }
+  if (value.trim()) next[key] = Number(value)
+  else delete next[key]
+  const { bandwidth: _, ...rest } = e
+  change({
+    ...graph.value,
+    edges: graph.value.edges.map((x) =>
+      x.id === e.id
+        ? Object.keys(next).length
+          ? { ...rest, bandwidth: next }
+          : rest
         : x,
     ),
   })
@@ -660,6 +679,23 @@ const value = (e: Event) => (e.target as HTMLInputElement).value
             /></label>
             <button type="button" @click="removeEdge(e.id)">删除连线</button>
             <span v-if="issues[e.id]" class="error">{{ issues[e.id] }}</span>
+          </div>
+          <div v-if="editable && (opened === e.id || e.bandwidth)" class="tools">
+            <label
+              >最低带宽<input
+                :value="e.bandwidth?.min_mbps"
+                inputmode="decimal"
+                placeholder="Mbit/s，留空不测"
+                @change="patchBandwidth(e, 'min_mbps', value($event))"
+            /></label>
+            <label
+              >iperf3 端口<input
+                :value="e.bandwidth?.port"
+                inputmode="numeric"
+                placeholder="默认 5201"
+                @change="patchBandwidth(e, 'port', value($event))"
+            /></label>
+            <small>需要对端运行 iperf3 -s，本机安装 iperf3；会占用链路</small>
           </div>
           <template v-if="opened === e.id && logs">
             <pre v-if="evidence.length">{{

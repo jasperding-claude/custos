@@ -90,3 +90,27 @@ risk = "safe"
 input_schema = "schemas/verify_topology.json"
 result_view = "topology"
 mobile = true
+
+[[actions]]
+id = "bandwidth_test"
+title = "带宽测试"
+risk = "caution"
+input_schema = "schemas/bandwidth_test.json"
+result_view = "table"
+mobile = true
+
+[[actions]]
+id = "bandwidth_listen"
+title = "带宽测试：在对端等待"
+risk = "caution"
+input_schema = "schemas/bandwidth_listen.json"
+result_view = "keyvalue"
+mobile = true
+
+[[actions]]
+id = "bandwidth_iperf3"
+title = "带宽测试：对端为 iperf3"
+risk = "caution"
+input_schema = "schemas/bandwidth_iperf3.json"
+result_view = "table"
+mobile = true

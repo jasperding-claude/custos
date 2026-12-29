@@ -39,6 +39,10 @@ features = ["verify"]
 [dependencies.encoding_rs]
 version = "0.8"
 
+# 带宽测试的配对与随机数。TLS 已依赖此包。
+[dependencies.ring]
+version = "0.17"
+
 # 非特权 ICMP 套接字，避免为每台主机启动 ping 进程。tokio 已依赖此包。
 [dependencies.socket2]
 version = "0.6"

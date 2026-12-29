@@ -77,6 +77,26 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 65535
+              },
+              "bandwidth": {
+                "title": "带宽要求",
+                "description": "对端须运行 iperf3 服务",
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "properties": {
+                  "port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535
+                  },
+                  "min_mbps": {
+                    "type": "number",
+                    "minimum": 0.1,
+                    "maximum": 1000000
+                  }
+                }
               }
             },
             "required": [
