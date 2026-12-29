@@ -46,21 +46,24 @@ Custos 是项目现场运维工具。本文件面向代码实施者（Codex）�
 
 主平台为 macOS，功能须在 macOS 上可用；Linux 与 Windows 不得编译失败。
 
-**CI 在本地执行，不使用 GitHub Actions**，仓库中不放工作流文件。提交 PR 前必须运行：
+**CI 在本地执行，不使用 GitHub Actions**，仓库中不放工作流文件。检查按改动范围选择，不必每次全跑：
+
+| 改动 | 需要运行 |
+|---|---|
+| 仅文档 | 无 |
+| 某个 crate 或插件 | `cargo fmt --all --check`，以及对该 crate 和依赖它的 crate 运行 clippy 与测试 |
+| 平台相关代码、含 C 等原生代码的依赖 | 上一项，加受影响系统的交叉编译检查 |
+| `web/` | 仅前端检查 |
+| 工具链、workspace 配置、`scripts/ci.sh`，或阶段收尾 | 完整的 `./scripts/ci.sh` |
+
+单个 crate 的检查示例（有依赖方时追加对应的 `-p`）：
 
 ```bash
-./scripts/ci.sh
+cargo clippy -p custos-protocol --all-targets --locked -- -D warnings
+cargo test -p custos-protocol --locked
 ```
 
-脚本先在当前系统上执行下列检查，再对其他系统的目标执行 `cargo clippy --target`（只检查编译，不运行测试）：
-
-```bash
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-```
-
-改动 `web/` 时还须在该目录通过：
+前端检查在 `web/` 目录运行：
 
 ```bash
 pnpm install --frozen-lockfile
@@ -70,6 +73,8 @@ pnpm test
 pnpm build
 ```
 
-PR 描述须写明在哪个系统上运行、结果如何，以及哪些系统的运行时行为尚未验证，不得把“编译通过”写成“测试通过”。
+开发中只跑正在修改的测试，提交 PR 前按上表跑一次即可。同一提交已通过的检查不重复运行。
+
+PR 描述须写明运行了哪些检查、在哪个系统上、结果如何，以及哪些系统的运行时行为尚未验证，不得把“编译通过”写成“测试通过”。
 
 不得为了通过 CI 而跳过、删除或弱化测试。
