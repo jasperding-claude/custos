@@ -1,0 +1,52 @@
+# Custos 开发约定（实施者必读）
+
+Custos 是项目现场运维工具。本文件面向代码实施者（Codex）。
+
+## 分工
+
+- **Claude**：架构、任务单、PR 审核。
+- **Codex**：按任务单写代码和测试，提交 PR，按审核意见修改。
+- **仓库所有者**：需求取舍与合并。
+
+## 工作流程
+
+1. 从 `docs/tasks/` 取一个任务，确认其依赖均已合并到 `main`。
+2. 从最新 `main` 建分支 `codex/<任务号>-<简述>`，例如 `codex/t001-workspace`。
+3. 一个任务一个 PR，只做任务单范围内的事。标题格式：`T001: 初始化工作区与 CI`。
+4. PR 描述按模板填写，逐条说明验收标准如何验证。
+5. 审核意见用新提交回应，审核期间不强推。
+
+任务单与实际情况冲突、或需要改动协议和架构时，**不要自行决定**：在 PR 中写明问题与建议，等确认后先改文档再改代码。
+
+## 必读文档
+
+- `docs/architecture.md`：架构与决策
+- `docs/protocol.md`：核心与插件之间的协议
+- `docs/roadmap.md`：阶段与任务清单
+
+## 架构红线
+
+- 认识具体产品（MySQL、Redis 等）的代码只能放在 `plugins/`，核心只放通用机制。
+- 插件只依赖 `custos-protocol` 与 `custos-plugin-sdk`，不得依赖 `custos-core`。
+- 界面只能通过 HTTP + SSE 访问核心，业务逻辑不得写进 Tauri command。
+- 操作系统差异集中在 `custos-platform`，其他 crate 不写 `#[cfg(windows)]` 等条件编译（测试除外）。
+- 密码等敏感值不得出现在命令行参数、日志、错误信息、事件或 `Debug` 输出中。
+- 插件的 stdout 只用于协议消息，日志走协议或 stderr。
+
+## 代码要求
+
+- 库代码不使用 `unwrap`、`expect`、`panic!` 处理可能发生的错误。
+- 库 crate 用 `thiserror` 定义错误类型，可执行程序可用 `anyhow`。
+- 不在异步任务里执行阻塞操作。
+- 新增依赖需在 PR 中说明理由。
+- 注释和文档用中文，标识符和日志用英文。
+
+提交前必须通过：
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+```
+
+不得为了通过 CI 而跳过、删除或弱化测试。

@@ -1,0 +1,108 @@
+# 插件协议 v0（草案）
+
+在接入两个关系库和 Redis 之前允许不兼容修改，之后冻结为 v1。
+
+## 传输
+
+- 核心启动插件进程，通过 stdin/stdout 交换 JSON-RPC 2.0 消息，不支持批量请求。
+- 每条消息为一行 UTF-8 JSON，以 `\n` 结尾，消息内部不得有未转义换行。
+- 单行上限 4 MiB，超出视为协议错误，由核心终止插件。
+- stdout 只能输出协议消息。stderr 由核心作为插件诊断日志收集。
+- 大数据写文件，协议只传路径和元数据。
+
+## 清单 `plugin.toml`
+
+清单是动作定义的唯一来源，核心不启动插件即可列出动作。
+
+```toml
+id = "custos.netdiag"
+name = "网络诊断"
+version = "0.1.0"
+protocol = 0
+
+[entry]
+linux-x86_64 = "bin/netdiag"
+macos-aarch64 = "bin/netdiag"
+windows-x86_64 = "bin/netdiag.exe"
+
+[[actions]]
+id = "tcp_check"
+title = "端口检测"
+risk = "safe"                  # safe | caution | dangerous
+input_schema = "schemas/tcp_check.json"
+result_view = "table"          # table | keyvalue | chart | text
+mobile = true                  # 缺省 false
+# implements = "backup.create/v1"  可选，标准能力
+```
+
+- `id` 只允许小写字母、数字、`.`、`_`、`-`，且须以字母开头。
+- 清单内路径均相对插件目录，不得为绝对路径或指向目录之外（包括经由符号链接）。
+- `input_schema` 使用 JSON Schema 2020-12，核心在调用前校验输入，不加载远程引用。
+
+`result_view` 对应的输出：
+
+| 值 | 输出结构 |
+|---|---|
+| `table` | `{"columns":[{"key","title"}],"rows":[{…}]}` |
+| `keyvalue` | `{"items":[{"label","value"}]}` |
+| `chart` | `{"series":[{"name","points":[[毫秒时间戳, 数值]]}]}` |
+| `text` | `{"text":"…"}` |
+
+## 方法：核心 → 插件
+
+### `initialize`（请求）
+
+启动后的第一条消息，10 秒内须响应。
+
+```json
+{"protocol_versions":[0],"core_version":"0.1.0","data_dir":"/…","locale":"zh-CN"}
+```
+
+响应中的 `id` 和 `version` 必须与清单一致，否则核心拒绝该插件：
+
+```json
+{"protocol_version":0,"plugin":{"id":"custos.netdiag","version":"0.1.0"}}
+```
+
+### `action.invoke`（请求）
+
+```json
+{"task_id":"…","action":"tcp_check","input":{},"connection":null}
+```
+
+- 动作结束时才响应 `{"output":{…}}`；同一插件可并发执行多个调用。
+- `connection` 供需要连接的插件使用，结构在第二阶段定义，其中的敏感字段不得写入日志。
+
+### `action.cancel`（通知）
+
+参数为 `{"task_id":"…"}`。插件应清理后以 `-32001` 结束原调用。10 秒内未结束时，核心终止插件进程树，该插件上其他运行中的任务一并失败。未知或已结束的 `task_id` 忽略。
+
+### `shutdown`（请求）
+
+响应 `null` 后退出。5 秒内未退出则由核心终止。
+
+## 通知：插件 → 核心
+
+- `task.progress`：`{"task_id","percent":0-100 或 null,"message"}`
+- `task.log`：`{"task_id","level":"debug|info|warn|error","message"}`
+
+某任务的通知必须先于该任务的响应发出；响应之后到达的通知被丢弃。
+
+## 错误
+
+除 JSON-RPC 标准错误码外：
+
+| 码 | 含义 |
+|---|---|
+| -32001 | 已取消 |
+| -32002 | 动作不存在 |
+| -32003 | 连接失败 |
+| -32004 | 认证失败 |
+| -32005 | 缺少外部工具 |
+| -32006 | 执行失败 |
+
+`message` 面向用户，不得包含敏感信息；`data` 可带结构化细节。
+
+## 兼容规则
+
+接收方忽略未知字段；未知请求返回 `-32601`，未知通知忽略。
