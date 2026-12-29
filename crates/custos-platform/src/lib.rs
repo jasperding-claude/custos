@@ -165,3 +165,6 @@ pub fn prepare_database(path: &Path) -> io::Result<()> {
 
 mod daemon;
 pub use daemon::{Signals, default_data_dir, private_dir, private_log, read_token, spawn_detached};
+
+mod keys;
+pub use keys::{KeyError, KeyProvider, KeyStore, MasterKey};

@@ -339,6 +339,7 @@ fn private_files_and_ownership() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let data = tmp.path().join("data");
     let config = files::Config {
+        key_store: custos_platform::KeyStore::File(data.clone()),
         data: data.clone(),
         plugins: tmp.path().join("custom/plugins"),
         port: 0,

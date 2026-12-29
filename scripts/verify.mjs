@@ -9,8 +9,12 @@
 //   --scan   额外探测本机所在网段（会向网段内所有地址发起连接，请先确认允许）
 //   --keep   保留编译产物和测试浏览器，下次运行更快
 // 只读取本机信息并发起普通网络探测，不修改系统设置，不上传任何内容。
-import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { spawn, spawnSync } from 'node:child_process'
 import {
+  copyFileSync,
+  cpSync,
+  mkdtempSync,
   createWriteStream,
   existsSync,
   mkdirSync,
@@ -211,6 +215,140 @@ await step('环境信息', async () => {
 await step('编译网络诊断插件', () =>
   command('cargo', ['build', '--locked', '-p', 'custos-netdiag'], { limit: 1800 }).then(() => ''),
 )
+
+async function verifyConnections(mode) {
+  const keychain = mode === 'keychain'
+  const suffix = process.platform === 'win32' ? '.exe' : ''
+  await command('cargo', ['build', '--locked', '-p', 'custosd', '-p', 'custos-echo'], { limit: 1800 })
+  if (finishing) return
+  const data = mkdtempSync(path.join(work, 'connections-'))
+  const dbPath = path.join(data, 'tasks.db')
+  const runtime = path.join(data, 'runtime.json')
+  const password = randomUUID()
+  const replacement = randomUUID()
+  let child, closed, port, token, account, cleanup
+
+  // 不输出请求体、响应体或插件诊断，避免验证失败时将测试密码写到日志。
+  async function api(route, method = 'GET', body) {
+    if (finishing) throw new Error('验证中断')
+    const reply = await fetch(`http://127.0.0.1:${port}/api/${route}`, {
+      method,
+      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(75000),
+    })
+    if (!reply.ok) throw new Error(`${method} ${route} 返回 ${reply.status}`)
+    return reply.status === 204 ? null : reply.json()
+  }
+
+  async function start() {
+    if (finishing) throw new Error('验证中断')
+    child = spawn(path.join(target, 'debug', 'custosd' + suffix),
+      ['--data-dir', data, '--port', '0', '--key-store', mode], { stdio: 'ignore' })
+    closed = new Promise((resolve) => child.once('close', resolve))
+    let failed = false
+    child.on('error', () => { failed = true })
+    port = await until(() => {
+      if (finishing || failed || child.exitCode !== null || child.signalCode) throw new Error('服务启动失败')
+      if (!existsSync(runtime)) return
+      const info = JSON.parse(readFileSync(runtime, 'utf8'))
+      if (info.pid === child.pid) return info.port
+    }, 60, '启动连接验证服务')
+    token = readFileSync(path.join(data, 'token'), 'utf8')
+  }
+
+  async function stop() {
+    if (!child) return
+    const proc = child
+    proc.kill()
+    const timer = setTimeout(() => proc.kill('SIGKILL'), 15000)
+    await closed
+    clearTimeout(timer)
+    child = undefined
+  }
+
+  // 只清理新建数据库随机分配且事先确认不存在的账号。同步执行以免清理命令被中断处理器终止。
+  function security(operation, name) {
+    const { status } = spawnSync('/usr/bin/security',
+      [operation + '-generic-password', '-s', 'dev.custos.master', '-a', name],
+      { stdio: 'ignore', timeout: 75000 })
+    if (status !== 0 && status !== 44) throw new Error('钥匙串操作失败 ' + operation + '，账号 ' + name)
+    return status === 0
+  }
+  async function cleanData() {
+    try {
+      await stop()
+      if (account) security('delete', account)
+    } finally {
+      remove(data)
+    }
+  }
+  const dispose = () => cleanup ??= cleanData()
+  running.push(dispose)
+  try {
+    const manifest = readFileSync('plugins/echo/plugin.toml', 'utf8')
+    const version = manifest.match(/^version = "([^"]+)"/m)[1]
+    const plugin = 'custos.echo'
+    const dir = path.join(data, 'plugins', plugin, version)
+    mkdirSync(path.join(dir, 'bin'), { recursive: true })
+    copyFileSync('plugins/echo/plugin.toml', path.join(dir, 'plugin.toml'))
+    cpSync('plugins/echo/schemas', path.join(dir, 'schemas'), { recursive: true })
+    const binary = 'custos-echo' + suffix
+    copyFileSync(path.join(target, 'debug', binary), path.join(dir, 'bin', binary))
+    await start()
+    if (keychain) {
+      say('如弹出钥匙串授权提示，请点击“允许”。')
+      const { DatabaseSync } = await import('node:sqlite')
+      const db = new DatabaseSync(dbPath, { readOnly: true })
+      try {
+        const row = db.prepare('SELECT account FROM master_keys WHERE version=1 AND verifier IS NULL').get()
+        if (!row || !/^[a-f0-9]{32}$/.test(row.account) || security('find', row.account))
+          throw new Error('无法确认临时钥匙串账号为空')
+        account = row.account
+      } finally {
+        db.close()
+      }
+    }
+    const config = { host: 'first' }
+    const saved = await api('connections', 'POST', { name: 'verify', plugin, config, secrets: { password } })
+    const route = 'connections/' + saved.id
+    if (keychain) {
+      await stop()
+      await start()
+    }
+    async function test(host) {
+      const { id } = await api(route + '/test', 'POST', {})
+      const task = await until(async () => {
+        const current = await api('tasks/' + id)
+        return current.ended_at && current
+      }, 90, '完成连接测试')
+      if (task.state !== 'succeeded' || task.result?.text !== host) throw new Error('连接测试失败')
+    }
+    await test('first')
+    if (!keychain) {
+      const edited = await api(route, 'PUT', {
+        name: 'edited', version: saved.version, config: { host: 'second' }, secrets: { password: replacement },
+      })
+      await test('second')
+      await api(route + '?version=' + edited.version, 'DELETE')
+      if ((await api('connections')).items.length) throw new Error('删除连接失败')
+    }
+    for (const ext of ['', '-wal', '-shm']) {
+      if (ext && !existsSync(dbPath + ext)) continue
+      const bytes = readFileSync(dbPath + ext)
+      if (bytes.includes(password) || bytes.includes(replacement)) throw new Error('数据库中存在明文凭据')
+    }
+  } finally {
+    try {
+      await dispose()
+    } finally {
+      if (running.includes(dispose)) running.splice(running.indexOf(dispose), 1)
+    }
+  }
+}
+
+await step('连接与凭据（密钥文件）', () => verifyConnections('file'))
+if (process.platform === 'darwin') await step('钥匙串', () => verifyConnections('keychain'))
 
 let gateway
 await step('本机网络', async () => {
@@ -663,7 +801,7 @@ async function app() {
   const bundle = path.join(target, 'release/bundle/macos/Custos.app')
   const data = path.join(work, 'app-data')
   mkdirSync(data, { recursive: true, mode: 0o700 })
-  const launch = () => command('open', ['--env', 'CUSTOS_DATA_DIR=' + data, bundle])
+  const launch = () => command('open', ['--env', 'CUSTOS_DATA_DIR=' + data, '--env', 'CUSTOS_KEY_STORE=file', bundle])
   const read = (name) => {
     try {
       return readFileSync(path.join(data, name), 'utf8')

@@ -34,16 +34,42 @@ async fn count(ctx: Context, input: Value) -> Result<Value, RpcError> {
     Ok(json!({"text":n.to_string()}))
 }
 
-const ACTIONS: [&str; 4] = ["echo", "count", "crash", "hang"];
+async fn test_connection(ctx: Context, input: Value) -> Result<Value, RpcError> {
+    let c = ctx.connection().ok_or_else(invalid)?;
+    if c.secrets
+        .get("password")
+        .is_none_or(|p| p.expose().is_empty())
+    {
+        return Err(invalid());
+    }
+    ctx.log(custos_protocol::LogLevel::Info, "Checking connection")
+        .await;
+    ctx.progress(None, "Connected").await;
+    match input["mode"].as_str() {
+        Some("fail") => Err(RpcError {
+            code: code::CONNECTION_FAILED,
+            message: "Connection failed".into(),
+            data: None,
+        }),
+        Some("wait") => {
+            ctx.cancelled().await;
+            Err(ctx.cancelled_error())
+        }
+        _ => Ok(json!({"text":c.config["host"]})),
+    }
+}
+
+const ACTIONS: [&str; 5] = ["echo", "count", "crash", "hang", "test_connection"];
 
 fn main() -> Result<(), custos_protocol::Error> {
-    let [echo, counter, crash, hang] = ACTIONS;
+    let [echo, counter, crash, hang, test] = ACTIONS;
     Plugin::new(ID, VERSION)
         .action(echo, |_, input| async move {
             let text = input["text"].as_str().ok_or_else(invalid)?;
             Ok(json!({"text": text}))
         })
         .action(counter, count)
+        .action(test, test_connection)
         .action(crash, |_, _| async { std::process::exit(1) })
         .action(hang, |ctx, _| async move {
             ctx.progress(None, "Waiting").await;

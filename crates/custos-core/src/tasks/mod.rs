@@ -1,4 +1,10 @@
 //! 持久化任务队列。时间戳为 Unix 毫秒，游标不包含当前位置。
+mod connections;
+pub(crate) use connections::needed as needs_connection;
+mod crypto;
+pub use connections::{ConnectionInput, SavedConnection, SecretPatch};
+use custos_platform::{KeyError, KeyProvider, KeyStore};
+use custos_protocol::Connection as Credentials;
 mod presets;
 mod store;
 use super::{Error, Event, PluginHost};
@@ -23,6 +29,20 @@ pub enum TaskError {
     Unknown,
     #[error("输入字段 {path} 不符合规则 {rule}")]
     InvalidInput { path: String, rule: String },
+    #[error("找不到连接")]
+    ConnectionMissing,
+    #[error("连接不适用于该插件或动作")]
+    ConnectionInvalid,
+    #[error("已有同名连接")]
+    ConnectionExists,
+    #[error("连接已被修改，请刷新后重试")]
+    ConnectionConflict,
+    #[error("连接仍被任务或已存配置引用")]
+    Referenced { tasks: Vec<i64>, presets: Vec<i64> },
+    #[error(transparent)]
+    Key(#[from] KeyError),
+    #[error("凭据加解密失败")]
+    Cipher,
     #[error("找不到任务")]
     NotFound,
     #[error("任务已结束")]
@@ -43,6 +63,24 @@ pub enum TaskError {
     InvalidConcurrency,
 }
 
+impl TaskError {
+    pub fn connection_code(&self) -> &'static str {
+        match self {
+            Self::Key(KeyError::Unavailable) => "keychain_unavailable",
+            Self::Key(KeyError::File) => "key_file_unavailable",
+            Self::Key(KeyError::Missing) => "master_key_missing",
+            Self::Key(KeyError::Mismatch) => "master_key_mismatch",
+            Self::Cipher => "credential_error",
+            Self::ConnectionMissing => "connection_not_found",
+            Self::ConnectionExists => "connection_exists",
+            Self::ConnectionConflict => "connection_conflict",
+            Self::Referenced { .. } => "connection_referenced",
+            Self::Storage => "storage",
+            _ => "invalid_connection",
+        }
+    }
+}
+
 type Result<T> = std::result::Result<T, TaskError>;
 impl From<sqlx::Error> for TaskError {
     fn from(_: sqlx::Error) -> Self {
@@ -57,6 +95,8 @@ impl From<serde_json::Error> for TaskError {
 
 #[derive(Serialize, Debug)]
 pub struct TaskSummary {
+    pub connection_id: Option<i64>,
+    pub connection_name: Option<String>,
     pub id: i64,
     pub plugin: String,
     pub plugin_version: String,
@@ -136,6 +176,7 @@ impl Subscription {
 }
 
 pub struct TaskEngine {
+    keys: Arc<crypto::Keys>,
     host: Arc<PluginHost>,
     readers: SqlitePool,
     signal: watch::Receiver<Status>,
@@ -144,10 +185,16 @@ pub struct TaskEngine {
 }
 
 enum Request {
+    Connection(
+        Box<connections::Edit>,
+        oneshot::Sender<Result<SavedConnection>>,
+    ),
     Create(
         String,
         String,
         Box<InvokeParams>,
+        Option<i64>,
+        Option<Box<Credentials>>,
         oneshot::Sender<Result<Task>>,
     ),
     Cancel(i64, oneshot::Sender<Result<()>>),
@@ -170,16 +217,45 @@ impl TaskEngine {
         concurrency: Option<usize>,
         retry_limit: Duration,
     ) -> Result<Self> {
+        let dir = path.parent().unwrap_or(Path::new(".")).to_owned();
+        Self::initialize(
+            path,
+            host,
+            concurrency,
+            retry_limit,
+            Arc::new(KeyStore::default_for(dir)),
+        )
+        .await
+    }
+
+    pub async fn open_with_keys(
+        path: &Path,
+        host: Arc<PluginHost>,
+        concurrency: Option<usize>,
+        provider: Arc<dyn KeyProvider>,
+    ) -> Result<Self> {
+        Self::initialize(path, host, concurrency, Duration::from_secs(30), provider).await
+    }
+
+    async fn initialize(
+        path: &Path,
+        host: Arc<PluginHost>,
+        concurrency: Option<usize>,
+        retry_limit: Duration,
+        provider: Arc<dyn KeyProvider>,
+    ) -> Result<Self> {
         let limit = concurrency.unwrap_or(4);
         if limit == 0 {
             return Err(TaskError::InvalidConcurrency);
         }
         let (mut store, readers) = Store::open(path).await?;
         store.recover().await?;
+        let keys = Arc::new(crypto::Keys::new(&mut store.db, provider).await?);
         let (requests, inbox) = mpsc::channel(32);
         let (stop, closing) = watch::channel(false);
 
         let engine = Self {
+            keys: keys.clone(),
             host: host.clone(),
             readers,
             signal: store.signal.subscribe(),
@@ -188,6 +264,8 @@ impl TaskEngine {
         };
         tokio::spawn(async move {
             let mut runner = Runner {
+                keys,
+                transient: HashMap::new(),
                 host,
                 store,
                 active: HashMap::new(),
@@ -212,10 +290,40 @@ impl TaskEngine {
 
     /// 输入持久化，请勿传入敏感值。
     pub async fn create(&self, plugin: &str, action: &str, input: Value) -> Result<Task> {
+        self.create_with_connection(plugin, action, input, None)
+            .await
+    }
+    pub async fn create_with_connection(
+        &self,
+        plugin: &str,
+        action: &str,
+        input: Value,
+        id: Option<i64>,
+    ) -> Result<Task> {
+        self.queue(plugin, action, input, id, None).await
+    }
+    async fn queue(
+        &self,
+        plugin: &str,
+        action: &str,
+        input: Value,
+        id: Option<i64>,
+        data: Option<Credentials>,
+    ) -> Result<Task> {
         let (version, params) = self.validate(plugin, action, input).await?;
+        if connections::needed(&self.host, plugin, action) != (id.is_some() || data.is_some()) {
+            return Err(TaskError::ConnectionInvalid);
+        }
         let (tx, rx) = oneshot::channel();
         self.submit(
-            Request::Create(plugin.into(), version, Box::new(params), tx),
+            Request::Create(
+                plugin.into(),
+                version,
+                Box::new(params),
+                id,
+                data.map(Box::new),
+                tx,
+            ),
             rx,
         )
         .await?
@@ -229,22 +337,22 @@ impl TaskEngine {
         input: Value,
     ) -> Result<(String, InvokeParams)> {
         // 按最大编号预检编码长度，避免入队后才发现超限。
-        let params = InvokeParams {
+        let mut params = InvokeParams {
             task_id: i64::MAX.to_string(),
             action: action.into(),
             input,
             connection: Value::Null,
         };
-        let (client, _) =
-            self.host
-                .prepare(plugin, &params, u64::MAX)
-                .await
-                .map_err(|e| match e {
-                    Error::Unknown => TaskError::Unknown,
-                    Error::Closed => self.unavailable(),
-                    Error::InvalidInput { path, rule } => TaskError::InvalidInput { path, rule },
-                    _ => TaskError::Closed,
-                })?;
+        let (client, _) = self
+            .host
+            .prepare(plugin, &mut params, u64::MAX)
+            .await
+            .map_err(|e| match e {
+                Error::Unknown => TaskError::Unknown,
+                Error::Closed => self.unavailable(),
+                Error::InvalidInput { path, rule } => TaskError::InvalidInput { path, rule },
+                _ => TaskError::Closed,
+            })?;
         Ok((client.plugin.manifest.version.to_string(), params))
     }
 
@@ -301,16 +409,20 @@ impl TaskEngine {
 
 type Outcome = std::result::Result<InvokeResult, Error>;
 enum Update {
+    Ready(Box<Task>, Result<Box<connections::Snapshot>>),
     Batch(i64, Vec<Event>),
     Done(i64, Outcome),
 }
 
 struct Running {
+    preparing: Option<tokio::task::AbortHandle>,
     plugin: String,
     cancelled: bool,
 }
 
 struct Runner {
+    keys: Arc<crypto::Keys>,
+    transient: HashMap<i64, Box<Credentials>>,
     host: Arc<PluginHost>,
     store: Store,
     active: HashMap<i64, Running>,
@@ -352,38 +464,88 @@ impl Runner {
         let (updates, mut stream) = mpsc::channel(8);
         let mut closing = false;
         let mut queued = true;
+        let mut ready: VecDeque<(Box<Task>, Box<connections::Snapshot>)> = VecDeque::new();
         loop {
             if !closing && (*stop.borrow() || stop.has_changed().is_err()) {
                 closing = true;
                 inbox.close();
                 self.host.begin_shutdown();
+                let preparing: Vec<_> = self
+                    .active
+                    .iter()
+                    .filter_map(|(&id, t)| t.preparing.as_ref().map(|_| id))
+                    .collect();
+                ready.clear();
+                for id in preparing {
+                    self.finish(id, End::plain("interrupted")).await?;
+                }
             }
             if closing && self.active.is_empty() {
                 return Ok(());
             }
-            if !closing && queued && self.active.len() < limit {
-                if let Some(task) = self.persist(async move |db| db.dequeue().await).await? {
-                    self.start(task, updates.clone()).await?;
+            // 等待主密钥不占插件执行名额。并行准备也有上限，满时只取无需解密的任务。
+            let preparing = self
+                .active
+                .values()
+                .filter(|t| t.preparing.is_some())
+                .count();
+            if !closing && self.active.len() - preparing < limit {
+                if let Some((task, snapshot)) = ready.pop_front() {
+                    if let Some(t) = self.active.get_mut(&task.summary.id) {
+                        t.preparing = None;
+                        self.invoke_saved(*task, *snapshot, updates.clone()).await?;
+                    }
+                    queued = true;
                     continue;
                 }
-                queued = false;
+                if queued {
+                    let skip = preparing >= limit;
+                    if let Some(task) = self.persist(async move |db| db.dequeue(skip).await).await?
+                    {
+                        self.start(task, updates.clone()).await?;
+                        continue;
+                    }
+                    queued = false;
+                }
             }
             tokio::select! {
                 _ = stop.changed(), if !closing => (),
                 Some(request) = inbox.recv(), if !closing => match request {
-                    Request::Create(plugin, version, params, tx) => {
-                        let task = self.store.insert(plugin, version, *params).await;
+                    Request::Connection(change, tx) => {
+                        let _ = tx.send(self.store.edit(*change).await);
+                    }
+                    Request::Create(plugin, version, params, id, data, tx) => {
+                        let task = self.store.insert(plugin, version, *params, id, data.as_deref()).await;
+                        if let (Ok(t), Some(data)) = (&task, data) {
+                            self.transient.insert(t.summary.id, data);
+                        }
                         queued |= task.is_ok();
                         let _ = tx.send(task);
                     }
                     Request::Cancel(id, tx) => {
-                        let _ = tx.send(self.cancel(id).await);
+                        let result = self.cancel(id).await;
+                        if result.is_ok() {
+                            ready.retain(|(t,_)| t.summary.id != id);
+                            queued = true;
+                        }
+                        let _ = tx.send(result);
                     }
                     Request::Preset(change, tx) => {
                         let _ = tx.send(self.store.change(*change).await);
                     }
                 },
                 Some(update) = stream.recv() => match update {
+                    Update::Ready(task, result) => {
+                        let id = task.summary.id;
+                        // 取消或关闭可能先于已经发出的准备结果到达。
+                        if self.active.contains_key(&id) {
+                            match result {
+                                Ok(snapshot) => ready.push_back((task,snapshot)),
+                                Err(e) => self.connection_failed(id,e).await?,
+                            }
+                            queued = true;
+                        }
+                    }
                     Update::Batch(id, events) => self.persist(async move |db| db.batch(id, &events).await).await?,
                     Update::Done(id, outcome) => self.complete(id, outcome, closing).await?,
                 }
@@ -393,6 +555,9 @@ impl Runner {
 
     async fn cancel(&mut self, id: i64) -> Result<()> {
         if let Some(task) = self.active.get_mut(&id) {
+            if task.preparing.is_some() {
+                return self.finish(id, End::plain("cancelled")).await;
+            }
             if !task.cancelled {
                 if self
                     .host
@@ -411,6 +576,7 @@ impl Runner {
             .finish(id, "queued", &End::plain("cancelled"))
             .await?
         {
+            self.transient.remove(&id);
             return Ok(());
         }
         let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?)")
@@ -425,33 +591,98 @@ impl Runner {
     }
 
     async fn start(&mut self, task: Task, updates: mpsc::Sender<Update>) -> Result<()> {
-        let TaskSummary {
-            id,
-            plugin,
-            plugin_version,
-            action,
-            ..
-        } = task.summary;
+        let id = task.summary.id;
+        let plugin = task.summary.plugin.clone();
+        let saved = task.summary.connection_id;
+        let data = self.transient.remove(&id);
         self.active.insert(
             id,
             Running {
                 plugin: plugin.clone(),
                 cancelled: false,
+                preparing: None,
             },
         );
         if self
             .host
             .clients
             .get(&plugin)
-            .is_none_or(|c| c.plugin.manifest.version.to_string() != plugin_version)
+            .is_none_or(|c| c.plugin.manifest.version.to_string() != task.summary.plugin_version)
         {
             return self.complete(id, Err(Error::Unknown), false).await;
         }
+        if connections::needed(&self.host, &plugin, &task.summary.action)
+            != (saved.is_some() || data.is_some())
+        {
+            return self
+                .connection_failed(id, TaskError::ConnectionInvalid)
+                .await;
+        }
+        if let Some(connection_id) = saved {
+            // 在下一笔写入前取快照，等钥匙串时继续处理其他任务和取消。
+            let snapshot =
+                match connections::Snapshot::read(&mut self.store.db, connection_id).await {
+                    Ok(s) => s,
+                    Err(e) => return self.connection_failed(id, e).await,
+                };
+            let keys = self.keys.clone();
+            if !snapshot.requires_key() || keys.cached().await {
+                return self.invoke_saved(task, snapshot, updates).await;
+            }
+            let waiter = tokio::spawn(async move {
+                // 只等共享密钥就绪，取得执行名额后才解密快照。
+                let result = keys.get().await.map(|_| Box::new(snapshot));
+                let _ = updates.send(Update::Ready(Box::new(task), result)).await;
+            });
+            self.active
+                .get_mut(&id)
+                .ok_or(TaskError::Storage)?
+                .preparing = Some(waiter.abort_handle());
+            return Ok(());
+        }
+        self.invoke(task, data, updates).await
+    }
+
+    async fn invoke_saved(
+        &mut self,
+        task: Task,
+        snapshot: connections::Snapshot,
+        updates: mpsc::Sender<Update>,
+    ) -> Result<()> {
+        match snapshot
+            .resolve(&self.host, &task.summary.plugin, &self.keys)
+            .await
+        {
+            Ok(data) => self.invoke(task, Some(Box::new(data)), updates).await,
+            Err(e) => self.connection_failed(task.summary.id, e).await,
+        }
+    }
+
+    async fn connection_failed(&mut self, id: i64, e: TaskError) -> Result<()> {
+        self.finish(
+            id,
+            End {
+                error: Some((e.connection_code().into(), e.to_string())),
+                ..End::plain("failed")
+            },
+        )
+        .await
+    }
+
+    async fn invoke(
+        &mut self,
+        task: Task,
+        data: Option<Box<Credentials>>,
+        updates: mpsc::Sender<Update>,
+    ) -> Result<()> {
+        let TaskSummary {
+            id, plugin, action, ..
+        } = task.summary;
         let params = InvokeParams {
             task_id: id.to_string(),
             action,
             input: task.input,
-            connection: Value::Null,
+            connection: data.as_deref().map_or(Value::Null, crate::redact::wire),
         };
         let (events, rx) = mpsc::channel(64);
         // 在处理下一个取消前，确保 Invoke 已进入同一插件的命令队列。
@@ -468,8 +699,14 @@ impl Runner {
     }
 
     async fn complete(&mut self, id: i64, outcome: Outcome, closing: bool) -> Result<()> {
-        let task = self.active.remove(&id).ok_or(TaskError::Storage)?;
-        let end = End::resolve(outcome, task.cancelled, closing);
+        let task = self.active.get(&id).ok_or(TaskError::Storage)?;
+        self.finish(id, End::resolve(outcome, task.cancelled, closing))
+            .await
+    }
+    async fn finish(&mut self, id: i64, end: End) -> Result<()> {
+        if let Some(waiter) = self.active.remove(&id).and_then(|t| t.preparing) {
+            waiter.abort();
+        }
         if !self
             .persist(async move |db| db.finish(id, "running", &end).await)
             .await?

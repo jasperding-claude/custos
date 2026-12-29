@@ -138,3 +138,42 @@ fn paths() {
         }
     }
 }
+
+#[test]
+fn connection_and_preview_references() -> Result<(), Error> {
+    let action = format!("{SAMPLE}\nconnection=true");
+    reject(&action, "actions[0].connection");
+    let valid = format!("{action}\n[connection]\nschema='schemas/c.json'\ntest='tcp_check'");
+    reject(
+        &valid.replace("test='tcp_check'", "test='gone'"),
+        "connection.test",
+    );
+    reject(&valid.replace("safe", "caution"), "connection.test");
+    reject(
+        &valid.replace("connection=true", "connection=false"),
+        "connection.test",
+    );
+    reject(
+        &valid.replace("schemas/c.json", "../c.json"),
+        "connection.schema",
+    );
+    let preview = format!(
+        "{valid}\n[[actions]]\nid='apply'\nconnection=true\ntitle='apply'\nrisk='dangerous'\ninput_schema='schemas/tcp_check.json'\nresult_view='text'\npreview='tcp_check'"
+    );
+    assert_eq!(
+        Manifest::parse(&preview)?.actions[1].preview.as_deref(),
+        Some("tcp_check")
+    );
+    for invalid in [
+        preview.replace(
+            "id='apply'\nconnection=true",
+            "id='apply'\nconnection=false",
+        ),
+        preview.replace("preview='tcp_check'", "preview='gone'"),
+        preview.replace("preview='tcp_check'", "preview='apply'"),
+        preview.replace("'schemas/tcp_check.json'", "'other.json'"),
+    ] {
+        reject(&invalid, "actions[1].preview");
+    }
+    Ok(())
+}

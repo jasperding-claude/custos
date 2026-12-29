@@ -12,13 +12,22 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     sync::{mpsc, watch},
     time::{Instant, sleep_until},
 };
 
 type Inbox = mpsc::UnboundedReceiver<Command>;
-type Writer = mpsc::UnboundedSender<Message>;
+enum Outbound {
+    Control(Message),
+    Invoke(custos_protocol::Secret<Vec<u8>>, bool),
+}
+struct Writer(mpsc::UnboundedSender<Outbound>);
+impl Writer {
+    fn send(&self, message: Message) {
+        let _ = self.0.send(Outbound::Control(message));
+    }
+}
 
 pub(super) async fn run(
     plugin: Arc<Plugin>,
@@ -73,6 +82,7 @@ pub(super) async fn run(
 }
 
 struct Pending {
+    redactor: super::redact::Redactor,
     task_id: String,
     events: mpsc::Sender<Event>,
     reply: Reply,
@@ -129,17 +139,34 @@ impl Session {
         };
         let mut reader = MessageReader::new(stdout);
         let (tx, mut rx) = mpsc::unbounded_channel();
+        let tx = Writer(tx);
+        // stderr 是共享字节流，无法可靠划分任务或跨块匹配。发过连接后只排空，不保留。
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let private = Arc::new(AtomicBool::new(false));
+        let flag = private.clone();
         // 与监督循环并发轮询的唯一写者。仅在整个会话销毁时中断写入。
         let mut writer = tokio::task::JoinSet::new();
         writer.spawn(async move {
             while let Some(message) = rx.recv().await {
-                write_message(&mut stdin, &message).await?;
+                match message {
+                    Outbound::Control(message) => write_message(&mut stdin, &message).await?,
+                    Outbound::Invoke(bytes, connected) => {
+                        if connected {
+                            flag.store(true, Ordering::Release);
+                        }
+                        stdin.write_all(bytes.expose()).await?;
+                        stdin.flush().await?;
+                    }
+                }
             }
             Ok::<_, custos_protocol::Error>(())
         });
         let drain = async {
             let mut buf = [0; 8192];
             while let Ok(n @ 1..) = diagnostics.read(&mut buf).await {
+                if private.load(Ordering::Acquire) {
+                    continue;
+                }
                 if let Ok(mut tail) = stderr.lock() {
                     let remove = (tail.len() + n).saturating_sub(65536);
                     tail.drain(..remove);
@@ -158,7 +185,7 @@ impl Session {
         tokio::pin!(drain, wait);
         let init = Id::String("init".into());
         let shutdown = Id::String("shutdown".into());
-        let _ = tx.send(request(
+        tx.send(request(
             init,
             method::INITIALIZE,
             Some(json!({
@@ -187,7 +214,7 @@ impl Session {
                         return Error::Closed;
                     }
                     closing = Some(Instant::now() + self.timeouts.shutdown);
-                    let _ = tx.send(request(shutdown.clone(), method::SHUTDOWN, None));
+                    tx.send(request(shutdown.clone(), method::SHUTDOWN, None));
                 }
                 _ = deadline(closing) => return Error::Closed,
                 _ = sleep_until(handshake), if self.first.is_some() => return Error::InitializeTimeout,
@@ -261,9 +288,19 @@ impl Session {
             Message::Response { id, outcome } => {
                 if let std::collections::hash_map::Entry::Occupied(task) = self.pending.entry(id) {
                     let answer = match outcome {
-                        Ok(value) => Ok(serde_json::from_value::<InvokeResult>(value)
-                            .map_err(|_| Error::Protocol)?),
-                        Err(error) => Err(Error::Action(error)),
+                        Ok(value) => {
+                            let mut result = serde_json::from_value::<InvokeResult>(value)
+                                .map_err(|_| Error::Protocol)?;
+                            task.get().redactor.value(&mut result.output);
+                            Ok(result)
+                        }
+                        Err(mut error) => {
+                            task.get().redactor.text(&mut error.message);
+                            if let Some(data) = &mut error.data {
+                                task.get().redactor.value(data);
+                            }
+                            Err(Error::Action(error))
+                        }
                     };
                     let _ = task.remove().reply.send(answer);
                 }
@@ -273,7 +310,7 @@ impl Session {
                     .map_err(|_| Error::Protocol)?;
             }
             Message::Request { id, .. } => {
-                let _ = tx.send(Message::Response {
+                tx.send(Message::Response {
                     id,
                     outcome: Err(RpcError {
                         code: code::METHOD_NOT_FOUND,
@@ -295,10 +332,11 @@ impl Session {
             return;
         }
         let id = Id::Number(call.id.into());
-        let _ = tx.send(call.message);
+        let _ = tx.0.send(Outbound::Invoke(call.message, call.connected));
         self.pending.insert(
             id,
             Pending {
+                redactor: call.redactor,
                 task_id: call.task_id,
                 events: call.events,
                 reply: call.reply,
@@ -312,7 +350,7 @@ impl Session {
             && p.deadline.is_none()
         {
             p.deadline = Some(Instant::now() + self.timeouts.cancel);
-            let _ = tx.send(Message::Notification {
+            tx.send(Message::Notification {
                 method: method::ACTION_CANCEL.into(),
                 params: Some(json!({"task_id":p.task_id})),
             });
@@ -320,7 +358,7 @@ impl Session {
     }
 
     fn notify(&mut self, name: &str, params: Value) -> serde_json::Result<()> {
-        let event = match name {
+        let mut event = match name {
             method::TASK_PROGRESS => Event::Progress(serde_json::from_value(params)?),
             method::TASK_LOG => Event::Log(serde_json::from_value(params)?),
             _ => return Ok(()),
@@ -329,9 +367,14 @@ impl Session {
             Event::Progress(p) => &p.task_id,
             Event::Log(p) => &p.task_id,
         };
-        if let Some(p) = self.pending.values().find(|p| p.task_id == *task)
-            && let Err(mpsc::error::TrySendError::Full(event)) = p.events.try_send(event)
-        {
+        if let Some(p) = self.pending.values().find(|p| p.task_id == *task) {
+            p.redactor.text(match &mut event {
+                Event::Progress(v) => &mut v.message,
+                Event::Log(v) => &mut v.message,
+            });
+            let Err(mpsc::error::TrySendError::Full(event)) = p.events.try_send(event) else {
+                return Ok(());
+            };
             let events = p.events.clone();
             self.delivery = Some(Box::pin(async move {
                 let _ = events.send(event).await;

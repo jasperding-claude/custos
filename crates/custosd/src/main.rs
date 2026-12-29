@@ -79,8 +79,15 @@ async fn serve(config: files::Config, token: Vec<u8>) -> Result<()> {
     let host = Arc::new(PluginHost::load(&config.plugins, &config.data, Default::default()).await?);
     let listener = TcpListener::bind(("127.0.0.1", config.port)).await?;
     let port = listener.local_addr()?.port();
-    let engine =
-        Arc::new(TaskEngine::open(&config.data.join("tasks.db"), host.clone(), None).await?);
+    let engine = Arc::new(
+        TaskEngine::open_with_keys(
+            &config.data.join("tasks.db"),
+            host.clone(),
+            None,
+            Arc::new(config.key_store),
+        )
+        .await?,
+    );
     let (streams, closed) = watch::channel(());
     let listener = Listener {
         tcp: listener,

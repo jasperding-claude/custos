@@ -126,7 +126,7 @@ export async function appInterface(tools) {
   await step('App 界面：版本不一致时提示并重启服务', async () => {
     child = spawn(path.join(target, 'debug/custos-desktop'), {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, CUSTOS_DATA_DIR: data, CUSTOS_RUNTIME_DIR: runtimeDir },
+      env: { ...process.env, CUSTOS_DATA_DIR: data, CUSTOS_KEY_STORE: 'file', CUSTOS_RUNTIME_DIR: runtimeDir },
     })
     child.stdin.on('error', () => {})
     createInterface({ input: child.stderr }).on('line', (line) => log('  app: ' + line))

@@ -1,18 +1,19 @@
 use crate::{Error, Message};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use zeroize::{Zeroize, Zeroizing};
 
 const LIMIT: usize = 4 * 1024 * 1024;
 
 pub struct MessageReader<R> {
     reader: BufReader<R>,
-    line: Vec<u8>,
+    line: Zeroizing<Vec<u8>>,
 }
 
 impl<R: AsyncRead + Unpin> MessageReader<R> {
     pub fn new(reader: R) -> Self {
         Self {
             reader: BufReader::new(reader),
-            line: Vec::new(),
+            line: Zeroizing::default(),
         }
     }
 
@@ -37,7 +38,7 @@ impl<R: AsyncRead + Unpin> MessageReader<R> {
             self.reader.consume(len + usize::from(end.is_some()));
             if end.is_some() {
                 let result = serde_json::from_slice(&self.line).map_err(|_| Error::InvalidMessage);
-                self.line.clear();
+                self.line.zeroize();
                 return result.map(Some);
             }
         }
@@ -45,7 +46,7 @@ impl<R: AsyncRead + Unpin> MessageReader<R> {
 }
 
 // 在序列化过程中限制缓冲区，避免为超大结果再分配完整副本。
-struct Line(Vec<u8>);
+struct Line(Zeroizing<Vec<u8>>);
 
 impl std::io::Write for Line {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -67,7 +68,7 @@ pub async fn write_message(
     writer: &mut (impl AsyncWrite + Unpin),
     message: &Message,
 ) -> Result<(), Error> {
-    let mut line = Line(Vec::new());
+    let mut line = Line(Zeroizing::default());
     serde_json::to_writer(&mut line, message).map_err(|error| {
         if error.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) {
             Error::TooLong

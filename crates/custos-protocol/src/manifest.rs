@@ -10,6 +10,7 @@ pub struct Manifest {
     pub version: semver::Version,
     pub protocol: u32,
     pub entry: BTreeMap<String, String>,
+    pub connection: Option<ConnectionSpec>,
     pub actions: Vec<Action>,
 }
 
@@ -20,11 +21,21 @@ struct RawManifest {
     version: String,
     protocol: u32,
     entry: BTreeMap<String, String>,
+    connection: Option<ConnectionSpec>,
     actions: Vec<Action>,
 }
 
 #[derive(Debug, Deserialize)]
+pub struct ConnectionSpec {
+    pub schema: String,
+    pub test: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct Action {
+    #[serde(default)]
+    pub connection: bool,
+    pub preview: Option<String>,
     pub id: String,
     pub title: String,
     pub risk: Risk,
@@ -130,7 +141,40 @@ impl TryFrom<RawManifest> for Manifest {
                 &action.input_schema,
             )?;
         }
+        if let Some(c) = &raw.connection {
+            check_path("connection.schema", &c.schema)?;
+            if !raw
+                .actions
+                .iter()
+                .any(|a| a.id == c.test && a.connection && a.risk == Risk::Safe)
+            {
+                return Err(Error::InvalidManifest(
+                    "connection.test: expected an existing safe action with connection = true"
+                        .into(),
+                ));
+            }
+        }
+        for (i, a) in raw.actions.iter().enumerate() {
+            if a.connection && raw.connection.is_none() {
+                return Err(Error::InvalidManifest(format!(
+                    "actions[{i}].connection: missing [connection]"
+                )));
+            }
+            if let Some(id) = &a.preview
+                && !raw.actions.iter().any(|p| {
+                    &p.id == id
+                        && p.risk == Risk::Safe
+                        && p.input_schema == a.input_schema
+                        && p.connection == a.connection
+                })
+            {
+                return Err(Error::InvalidManifest(format!(
+                    "actions[{i}].preview: expected an existing safe action with the same input_schema and connection"
+                )));
+            }
+        }
         Ok(Self {
+            connection: raw.connection,
             id: raw.id,
             name: raw.name,
             version,

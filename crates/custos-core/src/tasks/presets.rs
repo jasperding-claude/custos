@@ -7,6 +7,7 @@ const MAX_NAME: usize = 100;
 
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct PresetSummary {
+    pub connection_id: Option<i64>,
     pub id: i64,
     pub name: String,
     pub plugin: String,
@@ -39,12 +40,14 @@ pub(super) enum Change {
         plugin: String,
         action: String,
         input: String,
+        connection_id: Option<i64>,
     },
     Update {
         id: i64,
         version: i64,
         name: String,
         input: String,
+        binding: Option<Option<i64>>,
     },
     Delete {
         id: i64,
@@ -54,6 +57,7 @@ pub(super) enum Change {
 
 fn summary(r: &SqliteRow) -> Result<PresetSummary> {
     Ok(PresetSummary {
+        connection_id: r.try_get("connection_id")?,
         id: r.try_get("id")?,
         name: r.try_get("name")?,
         plugin: r.try_get("plugin")?,
@@ -131,29 +135,44 @@ impl Store {
                 plugin,
                 action,
                 input,
+                connection_id,
             } => {
+                connections::reference(&mut tx, &plugin, connection_id).await?;
                 let sql = format!(
-                    "INSERT INTO presets(name,plugin,action,input,version,created_at,updated_at)
-                     VALUES(?,?,?,?,1,{NOW},{NOW}) RETURNING *"
+                    "INSERT INTO presets(name,plugin,action,input,connection_id,version,created_at,updated_at)
+                     VALUES(?,?,?,?,?,1,{NOW},{NOW}) RETURNING *"
                 );
                 sqlx::query(&sql)
                     .bind(name)
                     .bind(plugin)
                     .bind(action)
                     .bind(input)
+                    .bind(connection_id)
                     .fetch_one(&mut *tx)
                     .await?
             }
             Change::Update {
-                id, name, input, ..
+                id,
+                name,
+                input,
+                binding,
+                ..
             } => {
+                let (plugin, previous): (String, Option<i64>) =
+                    sqlx::query_as("SELECT plugin,connection_id FROM presets WHERE id=?")
+                        .bind(id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                let connection_id = binding.unwrap_or(previous);
+                connections::reference(&mut tx, &plugin, connection_id).await?;
                 let sql = format!(
-                    "UPDATE presets SET name=?,input=?,version=version+1,updated_at={NOW}
+                    "UPDATE presets SET name=?,input=?,connection_id=?,version=version+1,updated_at={NOW}
                      WHERE id=? RETURNING *"
                 );
                 sqlx::query(&sql)
                     .bind(name)
                     .bind(input)
+                    .bind(connection_id)
                     .bind(id)
                     .fetch_one(&mut *tx)
                     .await?
@@ -175,7 +194,7 @@ impl TaskEngine {
     /// 按插件、动作和名称排序。不读取输入内容。
     pub async fn presets(&self) -> Result<Vec<PresetSummary>> {
         sqlx::query(
-            "SELECT id,name,plugin,action,version,created_at,updated_at FROM presets
+            "SELECT id,connection_id,name,plugin,action,version,created_at,updated_at FROM presets
              ORDER BY plugin,action,name",
         )
         .fetch_all(&self.readers)
@@ -202,9 +221,24 @@ impl TaskEngine {
         action: &str,
         input: Value,
     ) -> Result<Preset> {
+        self.create_bound_preset(name, plugin, action, input, None)
+            .await
+    }
+    pub async fn create_bound_preset(
+        &self,
+        name: &str,
+        plugin: &str,
+        action: &str,
+        input: Value,
+        connection_id: Option<i64>,
+    ) -> Result<Preset> {
         let name = clean_name(name)?;
         let (_, params) = self.validate(plugin, action, input).await?;
+        if connection_id.is_some() && !connections::needed(&self.host, plugin, action) {
+            return Err(TaskError::ConnectionInvalid);
+        }
         self.change(Change::Create {
+            connection_id,
             name,
             plugin: plugin.into(),
             action: action.into(),
@@ -221,12 +255,30 @@ impl TaskEngine {
         name: &str,
         input: Value,
     ) -> Result<Preset> {
+        self.patch_preset(id, version, name, input, None).await
+    }
+
+    /// 外层 None 表示未提供字段，内层 None 表示显式解除绑定。
+    pub async fn patch_preset(
+        &self,
+        id: i64,
+        version: i64,
+        name: &str,
+        input: Value,
+        binding: Option<Option<i64>>,
+    ) -> Result<Preset> {
         let name = clean_name(name)?;
         let current = self.preset(id).await?.summary;
         let (_, params) = self
             .validate(&current.plugin, &current.action, input)
             .await?;
+        if binding.flatten().is_some()
+            && !connections::needed(&self.host, &current.plugin, &current.action)
+        {
+            return Err(TaskError::ConnectionInvalid);
+        }
         self.change(Change::Update {
+            binding,
             id,
             version,
             name,

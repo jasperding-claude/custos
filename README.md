@@ -59,3 +59,9 @@ mise exec -- cargo test --workspace --locked
 在仓库根目录执行 `mise exec -- ./scripts/dev.sh`。脚本编译服务和插件，在仓库内的 `.dev/` 安装插件并保存任务与令牌，安装前端依赖并启动服务。打开 http://127.0.0.1:5173/ ，按 Ctrl-C 同时停止两端。
 
 开发代理仅供本机可信环境使用。本机进程可通过代理调用 API，代理自动注入令牌。任务输入会持久化，请勿填写密码等敏感值。
+
+### 连接主密钥
+
+`custosd --key-store keychain|file` 选择主密钥来源。macOS 和 Windows 默认使用系统钥匙串。Linux 常在无桌面会话、无 Secret Service 的服务器上运行，默认使用数据目录的 `master.key`，显式选择钥匙串会报不可用。文件模式依赖目录和文件权限，能同时读取数据库和密钥的人可以解密凭据。请分别安全备份，恢复时使用原来的密钥来源。钥匙串访问失败不会自动改用文件。
+
+`scripts/dev.sh` 和 `scripts/verify.sh` 使用文件模式。桌面验证可设置 `CUSTOS_KEY_STORE=file`，仅为 App 新启动的服务追加 `--key-store file`，不改变已运行服务。该变量只指定后端，不传递密钥。请仅在受信任的启动环境中设置，使用独立的验证数据目录。
