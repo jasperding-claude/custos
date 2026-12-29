@@ -13,7 +13,7 @@ for arg in "$@"; do
     case "$arg" in
         --keep) keep=1 ;;
         --clean)
-            rm -rf "$work"
+            rm -rf "$work" verify-result
             echo "已清理。"
             exit 0
             ;;
@@ -91,7 +91,8 @@ trap clean EXIT
 # 由 verify.mjs 停止进程并打包，本脚本等它结束后再清理。
 trap : INT TERM HUP
 
-rm -f "$archive"
+# 旧版脚本把结果直接放在仓库目录下，一并清除。
+rm -rf "$archive" verify-result
 mise trust --quiet
 mise install
 mise exec -- node scripts/verify.mjs "$@"

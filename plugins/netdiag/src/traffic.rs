@@ -16,7 +16,14 @@ pub async fn local(task: &Task) -> Result {
         items.push(item("网卡", "未知"));
         task.log(false, "无法读取网卡信息".into()).await;
     }
-    for (name, data) in interfaces.list() {
+    let mut idle = vec![];
+    let mut list: Vec<_> = interfaces.list().iter().collect();
+    list.sort_by_key(|(name, _)| name.as_str());
+    for (name, data) in list {
+        if data.ip_networks().is_empty() {
+            idle.push(name.as_str());
+            continue;
+        }
         let addresses = data
             .ip_networks()
             .iter()
@@ -42,6 +49,9 @@ pub async fn local(task: &Task) -> Result {
             format!("{} {addresses}", data.mac_address()),
         ));
     }
+    if !idle.is_empty() {
+        items.push(item("无地址的网卡", idle.join("、")));
+    }
     let routes = platform::routing(&task.commands).await.unwrap_or_default();
     if routes.is_empty() {
         items.push(item("路由", "未知"));
@@ -49,7 +59,9 @@ pub async fn local(task: &Task) -> Result {
     }
     let mut gateways = std::collections::BTreeSet::new();
     for (route, gw) in routes {
-        items.push(item("路由", route));
+        if platform::notable(&route, gw.as_deref()) {
+            items.push(item("路由", route));
+        }
         gateways.extend(gw);
     }
     items.push(item(
@@ -94,8 +106,20 @@ trait Counters {
     async fn snapshot(&self) -> Result<Counts>;
 }
 
+/// 正在用于通信的网卡：有可路由的地址，且不是回环。macOS 的 lo0 还带有链路本地地址，
+/// 而多数隧道和点对点接口只有链路本地地址，平时没有流量。
+fn in_use(ips: &[std::net::IpAddr]) -> bool {
+    use std::net::IpAddr;
+    !ips.iter().any(IpAddr::is_loopback)
+        && ips.iter().any(|ip| match ip {
+            IpAddr::V4(ip) => !ip.is_link_local(),
+            IpAddr::V6(ip) => !ip.is_unicast_link_local(),
+        })
+}
+
 struct System {
-    include_loopback: bool,
+    /// 用户指定了网卡名称时，不按用途筛选。
+    every: bool,
 }
 impl Counters for System {
     async fn snapshot(&self) -> Result<Counts> {
@@ -104,9 +128,8 @@ impl Counters for System {
             .list()
             .iter()
             .filter(|(_, d)| {
-                !d.ip_networks().is_empty()
-                    && (self.include_loopback
-                        || d.ip_networks().iter().any(|n| !n.addr.is_loopback()))
+                let ips: Vec<_> = d.ip_networks().iter().map(|n| n.addr).collect();
+                !ips.is_empty() && (self.every || in_use(&ips))
             })
             .map(|(n, d)| (n.clone(), [d.total_received(), d.total_transmitted()]))
             .collect())
@@ -193,7 +216,7 @@ pub async fn usage(task: &Task, v: &Value) -> Result {
     sample(
         task,
         System {
-            include_loopback: selected.is_some(),
+            every: selected.is_some(),
         },
         seconds,
         selected,
@@ -271,6 +294,19 @@ async fn sample(
         ],
         rows,
     ))
+}
+
+#[test]
+fn interfaces_in_use() {
+    let used = |ips: &[&str]| {
+        let ips: Vec<_> = ips.iter().filter_map(|s| s.parse().ok()).collect();
+        in_use(&ips)
+    };
+    assert!(used(&["10.0.0.5", "fe80::1"]));
+    assert!(used(&["2001:db8::1"]));
+    assert!(!used(&["127.0.0.1", "::1", "fe80::1"]));
+    assert!(!used(&["fe80::1"]));
+    assert!(!used(&["169.254.3.4"]));
 }
 
 #[test]

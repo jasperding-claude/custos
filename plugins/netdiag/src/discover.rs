@@ -69,13 +69,24 @@ impl Env {
         ip.is_loopback() || self.local.iter().any(|(_, net)| net.contains(ip))
     }
 
-    /// 未指定范围时探测的网段。返回过大而未纳入的网段，由调用方告知用户。
+    /// 未指定范围时探测的网段。过大的网段只取本机和网关所在的 /24，
+    /// 第二项为被缩小的网段，由调用方告知用户。
     fn defaults(&self) -> (Vec<Net>, Vec<Net>) {
-        self.local
-            .iter()
-            .filter(|(ip, net)| !ip.is_link_local() && net.prefix() <= 30)
-            .map(|(_, net)| *net)
-            .partition(|net| net.size() <= MAX_HOSTS)
+        let (mut nets, mut reduced) = (vec![], vec![]);
+        for (own, net) in &self.local {
+            if own.is_link_local() || net.prefix() > 30 {
+                continue;
+            }
+            if net.size() <= MAX_HOSTS {
+                nets.push(*net);
+                continue;
+            }
+            reduced.push(*net);
+            nets.push(Net::new(*own, 24));
+            let near = self.gateways.iter().filter(|g| net.contains(**g));
+            nets.extend(near.map(|g| Net::new(*g, 24)));
+        }
+        (distinct(nets), distinct(reduced))
     }
 }
 
@@ -316,19 +327,21 @@ pub async fn discover(task: &Task, v: &Value) -> Result {
     let mut notes: Vec<String> = vec![];
     let mut nets = requested(v, &env)?;
     if nets.is_empty() {
-        let (fit, large) = env.defaults();
-        if !large.is_empty() {
-            let list: Vec<_> = distinct(large).iter().map(Net::to_string).collect();
+        let (chosen, reduced) = env.defaults();
+        if !reduced.is_empty() {
+            let list = |nets: &[Net]| {
+                let names: Vec<_> = nets.iter().map(Net::to_string).collect();
+                names.join("、")
+            };
             notes.push(format!(
-                "本机网段 {} 超过 {MAX_HOSTS} 个地址，未探测。请在“网段”中填写其中较小的范围",
-                list.join("、")
+                "本机网段 {} 超过 {MAX_HOSTS} 个地址，本次只探测 {}。要探测其他部分，请在“网段”中分批填写",
+                list(&reduced),
+                list(&chosen)
             ));
         }
-        nets = fit;
+        nets = chosen;
         if nets.is_empty() {
-            return Err(reject(notes.pop().unwrap_or_else(|| {
-                "没有找到可探测的本机网段，请填写要探测的网段".into()
-            })));
+            return Err(reject("没有找到可探测的本机网段，请填写要探测的网段"));
         }
     }
     let nets = distinct(nets);
@@ -817,11 +830,24 @@ mod tests {
     #[test]
     fn default_scope() {
         let env = env();
-        // 过大的网段单独返回，链路本地与点对点地址不纳入。
+        // 过大的网段缩小为本机所在的 /24，链路本地与点对点地址不纳入。
         assert_eq!(
             env.defaults(),
-            (vec![net("10.1.2.0/24")], vec![net("172.17.0.0/16")])
+            (
+                vec![net("10.1.2.0/24"), net("172.17.0.0/24")],
+                vec![net("172.17.0.0/16")]
+            )
         );
+        // 办公网常见的大网段：本机与网关相距较远时两处都探测。
+        let office = Env {
+            local: vec![(Ipv4Addr::new(10, 6, 53, 97), net("10.6.0.0/18"))],
+            gateways: [Ipv4Addr::new(10, 6, 0, 1)].into(),
+            ..Env::default()
+        };
+        let (chosen, reduced) = office.defaults();
+        assert_eq!(chosen, [net("10.6.0.0/24"), net("10.6.53.0/24")]);
+        assert_eq!(reduced, [net("10.6.0.0/18")]);
+        assert!(check_size(&chosen, scan::SERVICES.len(), 200).is_ok());
         assert_eq!(
             distinct(candidates(&env)),
             [
