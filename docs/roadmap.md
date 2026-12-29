@@ -13,7 +13,8 @@
 | [T005](tasks/T005-task-engine.md) | 任务引擎与事件存储 | T004 |
 | [T006](tasks/T006-http-api.md) | custosd 与 HTTP + SSE | T005 |
 | [T007](tasks/T007-netdiag.md) | 网络诊断插件 | T003 |
-| T008 | 前端与 Tauri 外壳 | T006、T007，待选定前端框架后写任务单 |
+| [T008](tasks/T008-web.md) | Vue 3 前端 | T006 |
+| [T009](tasks/T009-desktop.md) | Tauri 桌面外壳 | T007、T008 |
 
 完成标志：在 macOS 桌面 App 中运行端口检测，实时看到日志，能取消，断线重连后日志不缺失。
 
