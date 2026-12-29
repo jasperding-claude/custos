@@ -1,0 +1,135 @@
+# 插件协议 v0（草案）
+
+在接入两个关系库和 Redis 之前允许不兼容修改，之后冻结为 v1。
+
+## 传输
+
+- 核心启动插件进程，通过 stdin/stdout 交换 JSON-RPC 2.0 消息，不支持批量请求。
+- 每条消息为一行 UTF-8 JSON，以 `\n` 结尾，消息内部不得有未转义换行。
+- 单行上限 4 MiB，超出视为协议错误，由核心终止插件。
+- stdout 只能输出协议消息。stderr 由核心作为插件诊断日志收集。
+- 大数据写文件，协议只传路径和元数据。
+
+## 清单 `plugin.toml`
+
+清单是动作定义的唯一来源，核心不启动插件即可列出动作。
+
+```toml
+id = "custos.netdiag"
+name = "网络诊断"
+version = "0.1.0"
+protocol = 0
+
+[entry]
+linux-x86_64 = "bin/netdiag"
+macos-aarch64 = "bin/netdiag"
+windows-x86_64 = "bin/netdiag.exe"
+
+[[actions]]
+id = "tcp_check"
+title = "端口检测"
+risk = "safe"                  # safe | caution | dangerous
+input_schema = "schemas/tcp_check.json"
+result_view = "table"          # table | keyvalue | chart | text | topology
+mobile = true                  # 缺省 false
+# implements = "backup.create/v1"  可选，标准能力
+```
+
+- 插件和动作的 `id` 只允许小写字母、数字、`.`、`_`、`-`，须以字母开头，且不得以 `.` 结尾。
+- `version` 须为合法的语义化版本（SemVer 2.0），它与 `id` 一起构成安装目录名。
+- 校验失败时须指出出错的字段或行号，便于插件作者排查。
+- 清单内路径均相对插件目录，不得为绝对路径或指向目录之外（包括经由符号链接）。
+- `input_schema` 使用 JSON Schema 2020-12，核心在调用前校验输入，不加载远程引用。
+
+`result_view` 对应的输出：
+
+| 值 | 输出结构 |
+|---|---|
+| `table` | `{"columns":[{"key","title"}],"rows":[{…}]}` |
+| `keyvalue` | `{"items":[{"label","value"}]}` |
+| `chart` | `{"series":[{"name","points":[[毫秒时间戳, 数值]]}]}` |
+| `text` | `{"text":"…"}` |
+| `topology` | 见下文「网络图」（T010 起支持） |
+
+### 网络图
+
+`topology` 结果与网络图输入共用同一结构：
+
+```json
+{
+  "nodes": [{"id":"local","label":"本机","address":"10.0.0.5","kind":"local"}],
+  "edges": [{
+    "id":"e1","source":"local","target":"db","protocol":"tcp","port":5432,
+    "status":"ok","metrics":{"loss_percent":0,"avg_ms":1.2,"p95_ms":2.0,"jitter_ms":0.3},
+    "message":""
+  }]
+}
+```
+
+- `kind`：`local`、`host`、`gateway`、`hop`。`address` 可缺省，例如不响应的路由跳。
+- `metrics` 的各字段均可缺省，另有可选的 `up_mbps`、`down_mbps`（实测可用）和 `used_up_mbps`、`used_down_mbps`（现有流量）。
+- `status`：`ok`、`unstable`、`failed`、`unverified`；作为输入时省略 `status` 与 `metrics`。
+- 输入 schema 中标记 `"format":"custos-topology"` 的字段，由前端以网络图编辑器呈现，不支持时退化为 JSON 编辑框。
+
+## 方法：核心 → 插件
+
+### `initialize`（请求）
+
+启动后的第一条消息，10 秒内须响应。
+
+```json
+{"protocol_versions":[0],"core_version":"0.1.0","data_dir":"/…","locale":"zh-CN"}
+```
+
+响应中的 `id` 和 `version` 必须与清单一致，否则核心拒绝该插件：
+
+```json
+{"protocol_version":0,"plugin":{"id":"custos.netdiag","version":"0.1.0"}}
+```
+
+### `action.invoke`（请求）
+
+```json
+{"task_id":"…","action":"tcp_check","input":{},"connection":null}
+```
+
+- 动作结束时才响应 `{"output":{…}}`；同一插件可并发执行多个调用。
+- `connection` 供需要连接的插件使用，结构在第二阶段定义，其中的敏感字段不得写入日志。
+
+### `action.cancel`（通知）
+
+参数为 `{"task_id":"…"}`。插件应清理后以 `-32001` 结束原调用。10 秒内未结束时，核心终止插件进程树，该插件上其他运行中的任务一并失败。未知或已结束的 `task_id` 忽略。
+
+取消是请求而非保证。若动作在收到取消时已经完成，或处于不可中断的步骤并最终完成，插件必须返回**真实结果**（成功或具体错误），只有确实因取消而中止时才返回 `-32001`。核心据此判定任务终态，不得因为发送过取消就视为已取消。
+
+### `shutdown`（请求）
+
+插件停止接受新调用，向所有运行中的调用发出取消信号，最多等待 3 秒供其清理，然后响应 `null` 并退出。5 秒内未退出则由核心终止。
+
+stdin 关闭表示核心已退出，插件按同样方式清理后自行退出。
+
+## 通知：插件 → 核心
+
+- `task.progress`：`{"task_id","percent":0-100 或 null,"message"}`
+- `task.log`：`{"task_id","level":"debug|info|warn|error","message"}`
+
+某任务的通知必须先于该任务的响应发出；响应之后到达的通知被丢弃。
+
+## 错误
+
+除 JSON-RPC 标准错误码外：
+
+| 码 | 含义 |
+|---|---|
+| -32001 | 已取消 |
+| -32002 | 动作不存在 |
+| -32003 | 连接失败 |
+| -32004 | 认证失败 |
+| -32005 | 缺少外部工具 |
+| -32006 | 执行失败 |
+
+`message` 面向用户，不得包含敏感信息；`data` 可带结构化细节。
+
+## 兼容规则
+
+接收方忽略未知字段；未知请求返回 `-32601`，未知通知忽略。
