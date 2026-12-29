@@ -1,0 +1,274 @@
+use super::*;
+use sqlx::{
+    ConnectOptions, Connection, Row, SqliteConnection,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
+};
+
+pub(super) struct Store {
+    pub db: SqliteConnection,
+    pub signal: watch::Sender<Status>,
+}
+
+impl Store {
+    pub async fn open(path: &Path) -> Result<(Self, SqlitePool)> {
+        let path = path.to_owned();
+        let opts = tokio::task::spawn_blocking(move || {
+            custos_platform::prepare_database(&path)?;
+            Ok::<_, std::io::Error>(
+                SqliteConnectOptions::new()
+                    .filename(path)
+                    .journal_mode(SqliteJournalMode::Wal)
+                    .foreign_keys(true)
+                    .busy_timeout(Duration::from_secs(5))
+                    .disable_statement_logging(),
+            )
+        })
+        .await
+        .map_err(|_| TaskError::Storage)?
+        .map_err(|_| TaskError::Storage)?;
+        let mut db = opts.connect().await?;
+        let mut tx = db.begin().await?;
+        match sqlx::query_scalar::<_, i64>("PRAGMA user_version")
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            0 => {
+                sqlx::raw_sql(include_str!("001.sql"))
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            1 => (),
+            _ => return Err(TaskError::Storage),
+        }
+        tx.commit().await?;
+        let readers = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(opts.read_only(true))
+            .await?;
+        Ok((
+            Self {
+                db,
+                signal: watch::channel(Status::Active).0,
+            },
+            readers,
+        ))
+    }
+
+    pub async fn recover(&mut self) -> Result<()> {
+        let mut tx = self.db.begin().await?;
+        let ids = sqlx::query_scalar(
+            "UPDATE tasks SET state='interrupted', ended_at=CAST(unixepoch('subsec')*1000 AS INTEGER)
+             WHERE state='running' RETURNING id",
+        ).fetch_all(&mut *tx).await?;
+        for id in ids {
+            state_event(&mut tx, id, "interrupted").await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn insert(
+        &mut self,
+        plugin: String,
+        version: String,
+        params: InvokeParams,
+    ) -> Result<Task> {
+        let mut tx = self.db.begin().await?;
+        let row = sqlx::query(
+            "INSERT INTO tasks(plugin,plugin_version,action,input,state,created_at)
+             VALUES(?,?,?,?,'queued',CAST(unixepoch('subsec')*1000 AS INTEGER)) RETURNING *",
+        )
+        .bind(plugin)
+        .bind(version)
+        .bind(params.action)
+        .bind(params.input.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let task = detail(row)?;
+        state_event(&mut tx, task.summary.id, "queued").await?;
+        tx.commit().await?;
+        self.signal.send_replace(Status::Active);
+        Ok(task)
+    }
+
+    pub async fn dequeue(&mut self) -> Result<Option<Task>> {
+        let mut tx = self.db.begin().await?;
+        let row = sqlx::query(
+            "UPDATE tasks SET state='running',started_at=CAST(unixepoch('subsec')*1000 AS INTEGER)
+            WHERE id=(SELECT id FROM tasks WHERE state='queued' ORDER BY id LIMIT 1) AND state='queued' RETURNING *",
+        )
+            .fetch_optional(&mut *tx).await?;
+        let task = row.map(detail).transpose()?;
+        if let Some(t) = &task {
+            state_event(&mut tx, t.summary.id, "running").await?;
+        }
+        tx.commit().await?;
+        if task.is_some() {
+            self.signal.send_replace(Status::Active);
+        }
+        Ok(task)
+    }
+
+    pub async fn finish(&mut self, id: i64, from: &str, end: &End) -> Result<bool> {
+        let mut tx = self.db.begin().await?;
+        let (code, message) = end
+            .error
+            .as_ref()
+            .map(|(c, m)| (c.as_str(), m.as_str()))
+            .unzip();
+        let changed = sqlx::query(
+            "UPDATE tasks SET state=?,result=?,error_code=?,error_message=?,
+             ended_at=CAST(unixepoch('subsec')*1000 AS INTEGER)
+             WHERE id=? AND state=?",
+        )
+        .bind(end.state)
+        .bind(end.output.as_ref().map(|v| v.to_string()))
+        .bind(code)
+        .bind(message)
+        .bind(id)
+        .bind(from)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if changed {
+            state_event(&mut tx, id, end.state).await?;
+        }
+        tx.commit().await?;
+        if changed {
+            self.signal.send_replace(Status::Active);
+        }
+        Ok(changed)
+    }
+
+    pub async fn batch(&mut self, id: i64, events: &[Event]) -> Result<()> {
+        let mut tx = self.db.begin().await?;
+        for event in events {
+            let (kind, data) = match event {
+                Event::Log(v) => ("log", serde_json::to_string(v)?),
+                Event::Progress(v) => ("progress", serde_json::to_string(v)?),
+            };
+            append(&mut tx, id, kind, data).await?;
+        }
+        tx.commit().await?;
+        self.signal.send_replace(Status::Active);
+        Ok(())
+    }
+}
+
+async fn state_event(db: &mut SqliteConnection, id: i64, state: &str) -> Result<()> {
+    append(
+        db,
+        id,
+        "state",
+        serde_json::json!({"state":state}).to_string(),
+    )
+    .await
+}
+
+async fn append(db: &mut SqliteConnection, id: i64, kind: &str, data: String) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO events(task_id,kind,payload,created_at)
+         VALUES(?,?,?,CAST(unixepoch('subsec')*1000 AS INTEGER))",
+    )
+    .bind(id)
+    .bind(kind)
+    .bind(data)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+fn summary(r: &SqliteRow) -> Result<TaskSummary> {
+    Ok(TaskSummary {
+        id: r.try_get("id")?,
+        plugin: r.try_get("plugin")?,
+        plugin_version: r.try_get("plugin_version")?,
+        action: r.try_get("action")?,
+        state: r.try_get("state")?,
+        created_at: r.try_get("created_at")?,
+        started_at: r.try_get("started_at")?,
+        ended_at: r.try_get("ended_at")?,
+    })
+}
+
+fn detail(r: SqliteRow) -> Result<Task> {
+    Ok(Task {
+        summary: summary(&r)?,
+        input: serde_json::from_str(r.try_get("input")?)?,
+        result: r
+            .try_get::<Option<&str>, _>("result")?
+            .map(serde_json::from_str)
+            .transpose()?,
+        error_code: r.try_get("error_code")?,
+        error_message: r.try_get("error_message")?,
+    })
+}
+
+impl TaskEngine {
+    pub async fn get(&self, id: i64) -> Result<Task> {
+        detail(
+            sqlx::query("SELECT * FROM tasks WHERE id=?")
+                .bind(id)
+                .fetch_optional(&self.readers)
+                .await?
+                .ok_or(TaskError::NotFound)?,
+        )
+    }
+
+    /// 按创建顺序倒序，下一页传上一页末项的 id。
+    pub async fn list(&self, before: Option<i64>, limit: u32) -> Result<Vec<TaskSummary>> {
+        sqlx::query(
+            "SELECT id,plugin,plugin_version,action,state,created_at,started_at,ended_at
+             FROM tasks WHERE id < ? ORDER BY id DESC LIMIT ?",
+        )
+        .bind(before.unwrap_or(i64::MAX))
+        .bind(limit.min(500))
+        .fetch_all(&self.readers)
+        .await?
+        .iter()
+        .map(summary)
+        .collect()
+    }
+
+    pub async fn max_event_id(&self) -> Result<i64> {
+        Ok(sqlx::query_scalar("SELECT COALESCE(MAX(id),0) FROM events")
+            .fetch_one(&self.readers)
+            .await?)
+    }
+
+    pub async fn events(&self, id: i64, after: i64, limit: u32) -> Result<Vec<TaskEvent>> {
+        page(&self.readers, Some(id), after, limit).await
+    }
+}
+
+pub(super) async fn page(
+    pool: &SqlitePool,
+    task: Option<i64>,
+    after: i64,
+    limit: u32,
+) -> Result<Vec<TaskEvent>> {
+    let query = match task {
+        Some(id) => {
+            sqlx::query("SELECT * FROM events WHERE task_id=? AND id>? ORDER BY id LIMIT ?")
+                .bind(id)
+        }
+        None => sqlx::query("SELECT * FROM events WHERE id>? ORDER BY id LIMIT ?"),
+    };
+    query
+        .bind(after)
+        .bind(limit.min(500))
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(|r| {
+            Ok(TaskEvent {
+                id: r.try_get("id")?,
+                task_id: r.try_get("task_id")?,
+                kind: r.try_get("kind")?,
+                payload: serde_json::from_str(r.try_get("payload")?)?,
+                created_at: r.try_get("created_at")?,
+            })
+        })
+        .collect()
+}

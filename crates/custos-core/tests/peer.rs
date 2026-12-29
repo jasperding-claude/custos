@@ -62,6 +62,10 @@ fn peer(exe: &Path) -> Result {
                     }
                     break;
                 }
+                "partial" => {
+                    io::stdout().write_all(b"{")?;
+                    break;
+                }
                 "invalid" => println!("invalid"),
                 "oversize" => println!("{}", "x".repeat(4194305)),
                 "finish" | "blocked" | "also_blocked" | "cancel_success" => {
@@ -161,6 +165,10 @@ async fn check(host: Arc<PluginHost>) -> Result {
     assert!(host.load_errors().is_empty(), "{:?}", host.load_errors());
     let (a, b) = tokio::join!(invoke(&host, ID, "a"), invoke(&host, ID, "b"));
     assert_eq!(a?, b?);
+    assert!(matches!(
+        invoke(&host, "partial", "bad").await,
+        Err(Error::Exited)
+    ));
     for name in ["invalid", "oversize"] {
         assert!(matches!(
             invoke(&host, name, "bad").await,
@@ -241,6 +249,7 @@ fn main() -> Result {
         "finish",
         "unread",
         "invalid",
+        "partial",
         "oversize",
         "mismatch",
         "timeout",

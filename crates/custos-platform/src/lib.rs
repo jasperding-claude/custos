@@ -139,3 +139,26 @@ impl Drop for ProcessTree {
 
 #[cfg(test)]
 mod tests;
+
+/// 在阻塞线程中、SQLite 打开前调用。Unix SQLite 以主库模式创建 WAL 和 SHM。
+pub fn prepare_database(path: &Path) -> io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            match options.create(suffix.is_empty()).open(name) {
+                Ok(file) => file.set_permissions(std::fs::Permissions::from_mode(0o600))?,
+                Err(e) if !suffix.is_empty() && e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    options.open(path)?;
+    Ok(())
+}
