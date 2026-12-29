@@ -281,3 +281,195 @@ fn ordered_results_and_precision() -> Result {
     }
     p.finish()
 }
+
+type Outcome = (Vec<(String, String)>, Vec<u64>, Value);
+
+impl Process {
+    /// 返回日志（级别与内容）、进度百分比和最终响应。
+    fn collect(&self) -> Result<Outcome> {
+        let (mut logs, mut progress) = (vec![], vec![]);
+        loop {
+            let message = self.read()?;
+            let params = &message["params"];
+            match message["method"].as_str() {
+                Some("task.log") => logs.push((
+                    params["level"].as_str().unwrap_or_default().to_owned(),
+                    params["message"].as_str().unwrap_or_default().to_owned(),
+                )),
+                Some("task.progress") => progress.extend(params["percent"].as_u64()),
+                _ => return Ok((logs, progress, message)),
+            }
+        }
+    }
+}
+
+#[test]
+fn discovers_loopback() -> Result {
+    let listeners = [
+        std::net::TcpListener::bind("127.0.0.1:0")?,
+        std::net::TcpListener::bind("127.0.0.1:0")?,
+    ];
+    let mut open = vec![];
+    for l in &listeners {
+        open.push(l.local_addr()?.port());
+    }
+    open.sort_unstable();
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+        l.local_addr()?.port()
+    };
+    let mut p = Process::start()?;
+    p.invoke(
+        "discover",
+        json!({
+            "networks":["127.0.0.1"], "ports":format!("{},{closed},{}", open[1], open[0]),
+            "count":2, "interval_ms":0, "rate":1000
+        }),
+    )?;
+    let (logs, progress, reply) = p.collect()?;
+    let output = &reply["result"]["output"];
+    let nodes = output["nodes"]
+        .as_array()
+        .ok_or_else(|| reply.to_string())?;
+    let host = nodes
+        .iter()
+        .find(|n| n["id"] == "127.0.0.1")
+        .ok_or("missing host")?;
+    let ports: Vec<_> = host["ports"]
+        .as_array()
+        .ok_or("ports")?
+        .iter()
+        .map(|p| p["port"].as_u64())
+        .collect();
+    assert_eq!(
+        ports,
+        open.iter().map(|p| Some(u64::from(*p))).collect::<Vec<_>>()
+    );
+    let edges = output["edges"].as_array().ok_or("edges")?;
+    for port in &open {
+        let edge = edges
+            .iter()
+            .find(|e| e["port"] == *port)
+            .ok_or("missing edge")?;
+        assert_eq!(edge["protocol"], "tcp");
+        assert_eq!(edge["status"], "ok");
+        assert_eq!(edge["metrics"]["loss_percent"], 0.0);
+        // 每次探测都有日志：扫描一次，稳定性两次。
+        let count = logs
+            .iter()
+            .filter(|(level, m)| level == "info" && m.starts_with(&format!("127.0.0.1:{port} ")))
+            .count();
+        assert_eq!(count, 3, "{logs:?}");
+    }
+    assert!(
+        edges
+            .iter()
+            .any(|e| e["protocol"] == "route" && e["status"] == "ok")
+    );
+    assert!(
+        logs.iter()
+            .any(|(level, m)| level == "debug" && m.contains(&format!(":{closed} 关闭")))
+    );
+    assert!(
+        logs.iter()
+            .any(|(_, m)| m.contains("存活 1 台，开放端口 2 个"))
+    );
+    assert!(
+        progress.is_sorted() && progress.last() == Some(&100),
+        "{progress:?}"
+    );
+    p.finish()
+}
+
+#[test]
+fn cancelled_discovery_reports_findings() -> Result {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let mut p = Process::start()?;
+    // 稳定性测量的间隔很长，任务停在这一阶段等待取消。
+    p.invoke(
+        "discover",
+        json!({"networks":["127.0.0.1"],"ports":port.to_string(),"count":20,"interval_ms":5000}),
+    )?;
+    loop {
+        let m = p.read()?;
+        if m["params"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("稳定性第 1 次"))
+        {
+            break;
+        }
+    }
+    p.send(json!({"method":"action.cancel","params":{"task_id":"t"}}))?;
+    let (logs, _, reply) = p.collect()?;
+    assert_eq!(reply["error"]["code"], -32001);
+    let last = &logs.last().ok_or("missing summary")?.1;
+    assert!(
+        last.contains("已取消") && last.contains(&format!("开放 127.0.0.1:{port}")),
+        "{last}"
+    );
+    p.finish()
+}
+
+#[test]
+fn rejects_unsafe_scope() -> Result {
+    let mut p = Process::start()?;
+    for (action, input, expected) in [
+        ("discover", json!({"networks":["8.8.8.8"]}), "公网"),
+        (
+            "discover",
+            json!({"networks":["224.0.0.1"],"allow_public":true}),
+            "组播",
+        ),
+        ("discover", json!({"networks":["10.0.0.0/16"]}), "1024"),
+        (
+            "discover",
+            json!({"networks":["10.0.0.0/24"],"ports":"1-65535"}),
+            "65535",
+        ),
+        (
+            "discover",
+            json!({"networks":["10.0.0.1"],"ports":"0"}),
+            "端口格式",
+        ),
+        ("discover", json!({"networks":["-h"]}), "网段格式"),
+        ("discover", json!({"rate":1001}), "输入格式"),
+        (
+            "discover",
+            json!({"networks":["10.0.0.0/22"],"concurrency":1}),
+            "存活",
+        ),
+        ("find_networks", json!({"networks":["10.0.0.0/15"]}), "/16"),
+        ("find_networks", json!({"networks":["8.8.0.0/16"]}), "公网"),
+    ] {
+        p.invoke(action, input)?;
+        let reply = p.read()?;
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(expected)),
+            "{reply}"
+        );
+    }
+    p.finish()
+}
+
+#[test]
+fn finds_loopback_network() -> Result {
+    let mut p = Process::start()?;
+    p.invoke(
+        "find_networks",
+        json!({"networks":["127.0.0.0/24"],"rate":1000,"timeout_ms":100}),
+    )?;
+    let (logs, progress, reply) = p.collect()?;
+    let rows = reply["result"]["output"]["rows"]
+        .as_array()
+        .ok_or_else(|| reply.to_string())?;
+    assert_eq!(rows.len(), 1, "{reply}");
+    assert_eq!(rows[0]["network"], "127.0.0.0/24");
+    assert_eq!(rows[0]["address"], "127.0.0.1");
+    assert!(logs.iter().any(|(_, m)| m.contains("不代表不可达")));
+    assert_eq!(progress.last(), Some(&100));
+    p.finish()
+}

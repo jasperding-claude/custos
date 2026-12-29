@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "networks": {
+      "title": "网段",
+      "description": "如 192.168.1.0/24 或单个 IP。留空则探测本机所在网段",
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "title": "网段",
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64
+      }
+    },
+    "ports": {
+      "title": "端口",
+      "description": "如 22,80,8000-8100。留空则检查常用端口",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "trace": {
+      "title": "追踪链路",
+      "type": "boolean",
+      "default": true
+    },
+    "count": {
+      "title": "开放端口的稳定性测量次数",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 20,
+      "default": 4
+    },
+    "interval_ms": {
+      "title": "稳定性测量间隔（毫秒）",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 5000,
+      "default": 1000
+    },
+    "timeout_ms": {
+      "title": "单次超时（毫秒）",
+      "type": "integer",
+      "minimum": 100,
+      "maximum": 5000,
+      "default": 800
+    },
+    "rate": {
+      "title": "每秒探测次数上限",
+      "description": "数值越大越快，也越可能触发安全设备告警",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000,
+      "default": 200
+    },
+    "concurrency": {
+      "title": "并发上限",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200,
+      "default": 64
+    },
+    "allow_public": {
+      "title": "允许公网地址",
+      "description": "仅在已获得授权时开启",
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "additionalProperties": false
+}

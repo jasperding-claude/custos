@@ -66,3 +66,19 @@ input_schema = "schemas/traceroute.json"
 result_view = "table"
 mobile = true
 
+
+[[actions]]
+id = "find_networks"
+title = "探查可达网段"
+risk = "caution"
+input_schema = "schemas/find_networks.json"
+result_view = "table"
+mobile = true
+
+[[actions]]
+id = "discover"
+title = "探测网段与端口"
+risk = "caution"
+input_schema = "schemas/discover.json"
+result_view = "topology"
+mobile = true

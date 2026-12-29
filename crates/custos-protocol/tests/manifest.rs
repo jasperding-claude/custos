@@ -28,6 +28,8 @@ fn example() -> Result<(), Error> {
     assert!(m.actions[0].mobile);
     assert_eq!(m.actions[0].risk, Risk::Safe);
     assert_eq!(m.actions[0].result_view, ResultView::Table);
+    let m = Manifest::parse(&SAMPLE.replace("\"table\"", "\"topology\""))?;
+    assert_eq!(m.actions[0].result_view, ResultView::Topology);
     let m = Manifest::parse(&SAMPLE.replace("mobile = true", "implements = 'backup.create/v1'"))?;
     assert!(!m.actions[0].mobile);
     assert_eq!(m.actions[0].implements.as_deref(), Some("backup.create/v1"));

@@ -118,13 +118,12 @@ impl Options {
 }
 
 pub fn quality(extra: &[(&str, &str)], rows: Vec<Value>) -> Value {
-    let mut cols = vec![
-        ("host", "目标"),
-        ("ip", "实际地址"),
-        ("resolve_ms", "解析（毫秒）"),
-    ];
+    // 结论与说明靠前，指标列较多，避免结论被挤出可视区域。
+    let mut cols = vec![("host", "目标"), ("ip", "实际地址")];
     cols.extend_from_slice(extra);
     cols.extend([
+        ("status", "结论"),
+        ("message", "说明"),
         ("sent", "发送"),
         ("success", "成功"),
         ("loss_percent", "丢失率（%）"),
@@ -133,8 +132,7 @@ pub fn quality(extra: &[(&str, &str)], rows: Vec<Value>) -> Value {
         ("p95_ms", "P95（毫秒）"),
         ("max_ms", "最大（毫秒）"),
         ("jitter_ms", "抖动（毫秒）"),
-        ("status", "结论"),
-        ("message", "说明"),
+        ("resolve_ms", "解析（毫秒）"),
     ]);
     table(&cols, rows)
 }

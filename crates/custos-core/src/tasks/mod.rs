@@ -133,7 +133,12 @@ pub struct TaskEngine {
 }
 
 enum Request {
-    Create(String, String, InvokeParams, oneshot::Sender<Result<Task>>),
+    Create(
+        String,
+        String,
+        Box<InvokeParams>,
+        oneshot::Sender<Result<Task>>,
+    ),
     Cancel(i64, oneshot::Sender<Result<()>>),
 }
 
@@ -217,7 +222,7 @@ impl TaskEngine {
             Request::Create(
                 plugin.into(),
                 client.plugin.manifest.version.to_string(),
-                params,
+                Box::new(params),
                 tx,
             ),
             rx,
@@ -349,7 +354,7 @@ impl Runner {
                 _ = stop.changed(), if !closing => (),
                 Some(request) = inbox.recv(), if !closing => match request {
                     Request::Create(plugin, version, params, tx) => {
-                        let task = self.store.insert(plugin, version, params).await;
+                        let task = self.store.insert(plugin, version, *params).await;
                         queued |= task.is_ok();
                         let _ = tx.send(task);
                     }

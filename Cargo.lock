@@ -409,6 +409,7 @@ dependencies = [
  "hickory-resolver",
  "rcgen",
  "serde_json",
+ "socket2",
  "sysinfo",
  "tokio",
  "tokio-rustls",
