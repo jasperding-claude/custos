@@ -1,0 +1,68 @@
+id = "custos.mysql"
+name = "MySQL"
+version = "0.1.0"
+protocol = 0
+
+[entry]
+linux-x86_64 = "bin/custos-mysql"
+linux-aarch64 = "bin/custos-mysql"
+macos-aarch64 = "bin/custos-mysql"
+macos-x86_64 = "bin/custos-mysql"
+windows-x86_64 = "bin/custos-mysql.exe"
+
+[connection]
+schema = "schemas/connection.json"
+test = "test_connection"
+
+[[actions]]
+id = "test_connection"
+title = "测试连接"
+risk = "safe"
+input_schema = "schemas/none.json"
+result_view = "keyvalue"
+mobile = true
+connection = true
+
+[[actions]]
+id = "overview"
+title = "实例概况"
+risk = "safe"
+input_schema = "schemas/none.json"
+result_view = "keyvalue"
+mobile = true
+connection = true
+
+[[actions]]
+id = "sessions"
+title = "当前会话"
+risk = "safe"
+input_schema = "schemas/sessions.json"
+result_view = "table"
+mobile = true
+connection = true
+
+[[actions]]
+id = "locks"
+title = "锁等待"
+risk = "safe"
+input_schema = "schemas/none.json"
+result_view = "table"
+mobile = true
+connection = true
+
+[[actions]]
+id = "kill_session_preview"
+title = "预览终止会话"
+risk = "safe"
+input_schema = "schemas/kill_session.json"
+result_view = "keyvalue"
+connection = true
+
+[[actions]]
+id = "kill_session"
+title = "终止会话"
+risk = "dangerous"
+preview = "kill_session_preview"
+input_schema = "schemas/kill_session.json"
+result_view = "keyvalue"
+connection = true

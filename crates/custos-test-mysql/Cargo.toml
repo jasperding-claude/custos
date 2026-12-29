@@ -1,0 +1,13 @@
+[package]
+name = "custos-test-mysql"
+description = "仅供测试：启动临时的 MySQL 服务端"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+tempfile = "3"
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+
+[lints]
+workspace = true

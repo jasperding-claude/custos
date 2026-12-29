@@ -367,6 +367,17 @@ async function verifyConnections(mode) {
 
 await step('连接与凭据（密钥文件）', () => verifyConnections('file'))
 if (process.platform === 'darwin') await step('钥匙串', () => verifyConnections('keychain'))
+// 测试自行启动临时服务端，数据放在系统临时目录，结束后删除。不接触已有的 MySQL。
+await step('MySQL 插件', async () => {
+  const text = await command(
+    'cargo',
+    ['test', '--locked', '-p', 'custos-mysql', '--test', 'server', '--', '--nocapture'],
+    { limit: 1800, show: /panicked|^Error/ },
+  )
+  if (/^SKIPPED/m.test(text))
+    return ['跳过', '本机没有 mysqld，可设置 CUSTOS_TEST_MYSQLD 指定其路径']
+  return '服务端版本 ' + (text.match(/testing against (\S+)/)?.[1] ?? '未知')
+})
 
 let gateway
 await step('本机网络', async () => {

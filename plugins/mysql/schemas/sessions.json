@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "user": {
+      "title": "账号",
+      "description": "只显示该账号的会话，留空表示全部",
+      "type": "string",
+      "maxLength": 80
+    },
+    "database": {
+      "title": "数据库",
+      "description": "只显示正在使用该库的会话，留空表示全部",
+      "type": "string",
+      "maxLength": 64
+    },
+    "min_seconds": {
+      "title": "最短时长（秒）",
+      "description": "只显示当前状态已持续至少这么久的会话",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 31536000,
+      "default": 0
+    },
+    "include_idle": {
+      "title": "包含空闲会话",
+      "type": "boolean",
+      "default": true
+    },
+    "limit": {
+      "title": "最多显示",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 500,
+      "default": 100
+    }
+  },
+  "additionalProperties": false
+}

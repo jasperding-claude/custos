@@ -50,7 +50,14 @@ function read(): unknown {
 const errors = ref<Record<string, string>>({})
 const message = ref(''),
   busy = ref(false)
-const dangerous = computed(() => props.action.risk === 'dangerous')
+// 选择连接与确认危险操作的界面尚未提供。
+const blocked = computed(() =>
+  props.action.risk === 'dangerous'
+    ? '危险动作需预览并确认，当前界面暂不支持执行。'
+    : props.action.connection
+      ? '此动作需选择连接，当前界面暂不支持执行。'
+      : '',
+)
 const prompt = ref<HTMLDialogElement>()
 const cancelButton = ref<HTMLButtonElement>()
 let previous: HTMLElement | null = null
@@ -67,7 +74,7 @@ function accept() {
   void execute(input)
 }
 function submit() {
-  if (busy.value || dangerous.value) return
+  if (busy.value || blocked.value) return
   const input = read()
   if (input === undefined) return
   if (props.action.risk === 'caution') {
@@ -80,7 +87,7 @@ function submit() {
   void execute(input)
 }
 async function execute(input: unknown) {
-  if (busy.value || dangerous.value) return
+  if (busy.value || blocked.value) return
   busy.value = true
   try {
     const task = await session.api.create(props.plugin, props.action.id, input)
@@ -111,7 +118,7 @@ async function execute(input: unknown) {
     >
     <p v-if="schema?.title">{{ schema.title }}</p>
     <p v-if="raw && schema?.description">{{ schema.description }}</p>
-    <p v-if="dangerous">危险动作需预览并确认，当前界面暂不支持执行。</p>
+    <p v-if="blocked">{{ blocked }}</p>
     <p v-if="action.risk === 'caution'">请谨慎执行此操作</p>
     <template v-if="raw"
       ><p>请以 JSON 填写参数</p>
@@ -137,7 +144,7 @@ async function execute(input: unknown) {
       size="large"
       native-type="submit"
       :loading="busy"
-      :disabled="busy || dangerous"
+      :disabled="busy || !!blocked"
       >执行动作</ElButton
     >
   </form>

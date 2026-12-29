@@ -189,6 +189,20 @@ it('危险操作禁止提交，未知结构保留默认输入', async () => {
   expect(create).not.toHaveBeenCalled()
   expect(root.querySelector('button')?.disabled).toBe(true)
 })
+it('需要连接的动作禁止提交', async () => {
+  const create = vi.fn()
+  const root = await mount(
+    ActionPage,
+    {
+      plugin: 'p',
+      action: { id: 'a', input_schema: { type: 'object' }, risk: 'safe', connection: true },
+    },
+    { create },
+  )
+  expect(root.textContent).toContain('需选择连接')
+  root.querySelector('form')!.dispatchEvent(new Event('submit'))
+  expect(create).not.toHaveBeenCalled()
+})
 it('先订阅再合并历史，重连与取消冲突均刷新详情，终态以接口为准', async () => {
   vi.useFakeTimers()
   const detail = vi.fn().mockResolvedValue(task)

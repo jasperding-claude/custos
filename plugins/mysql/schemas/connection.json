@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "host": {
+      "title": "主机",
+      "description": "MySQL 服务端的主机名或 IP，须能从运行 Custos 服务的机器访问",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253
+    },
+    "port": {
+      "title": "端口",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535,
+      "default": 3306
+    },
+    "user": {
+      "title": "用户名",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80
+    },
+    "password": {
+      "title": "密码",
+      "description": "加密保存。账号没有密码时留空",
+      "type": "string",
+      "writeOnly": true,
+      "maxLength": 1024
+    },
+    "tls": {
+      "title": "加密方式",
+      "description": "preferred：优先加密，服务端不支持时退回明文。required：必须加密，但不校验服务端身份。verify：必须加密，并校验证书和主机名。disabled：不加密",
+      "type": "string",
+      "enum": ["preferred", "required", "verify", "disabled"],
+      "default": "preferred"
+    },
+    "ca_file": {
+      "title": "CA 证书文件",
+      "description": "仅用于 verify。PEM 格式，填写运行 Custos 服务的机器上的绝对路径。留空时使用内置的公共 CA",
+      "type": "string",
+      "maxLength": 4096
+    },
+    "tools_dir": {
+      "title": "客户端工具目录",
+      "description": "mysqldump 等工具所在目录，备份与恢复时使用。留空时自动查找",
+      "type": "string",
+      "maxLength": 4096
+    }
+  },
+  "required": ["host", "user"],
+  "additionalProperties": false
+}
