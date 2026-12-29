@@ -89,10 +89,15 @@ impl Options {
             jitter: number(v, "jitter_ms", 0., 60000.)?.unwrap_or(10.),
         })
     }
+    /// 以实际发出的次数统计。
+    pub fn counted(self, count: u64) -> Self {
+        Self { count, ..self }
+    }
+
     pub fn metrics(self, samples: &[f64]) -> Value {
         let n = samples.len();
         let loss = 100. * (self.count - n as u64) as f64 / self.count as f64;
-        let mut row = json!({"sent":self.count,"success":n,"loss_percent":loss,"status":"failed","min_ms":null,"max_ms":null,"avg_ms":null,"p95_ms":null,"jitter_ms":null});
+        let mut row = json!({"sent":self.count,"success":n,"loss_percent":loss,"status":"failed","min_ms":null,"max_ms":null,"avg_ms":null,"p95_ms":null,"jitter_ms":null,"message":""});
         if n > 0 {
             let avg = samples.iter().sum::<f64>() / n as f64;
             let jitter = samples.windows(2).map(|w| (w[0] - w[1]).abs()).sum::<f64>()
@@ -105,13 +110,18 @@ impl Options {
             row["max_ms"] = json!(sorted[n - 1]);
             row["avg_ms"] = json!(avg);
             row["jitter_ms"] = json!(jitter);
-            row["status"] = json!(if (loss > 0. && loss >= self.loss)
-                || (jitter > avg * self.ratio / 100. && jitter > self.jitter)
-            {
-                "unstable"
-            } else {
-                "ok"
-            });
+            // 不稳定时说明原因，用户才能判断是丢包还是延迟波动。
+            let mut reasons = vec![];
+            if loss > 0. && loss >= self.loss {
+                reasons.push(format!("丢失 {loss:.0}%"));
+            }
+            if jitter > avg * self.ratio / 100. && jitter > self.jitter {
+                reasons.push(format!(
+                    "延迟波动大：抖动 {jitter:.1} 毫秒，平均 {avg:.1} 毫秒"
+                ));
+            }
+            row["status"] = json!(if reasons.is_empty() { "ok" } else { "unstable" });
+            row["message"] = json!(reasons.join("，"));
         }
         row
     }
@@ -152,13 +162,13 @@ pub async fn choose<T, F: Future<Output = Result<T>>>(
     (None, errors)
 }
 
-struct Target<'a> {
+pub struct Target<'a> {
     name: &'a str,
     port: u16,
     ips: std::result::Result<Vec<IpAddr>, &'static str>,
     elapsed: f64,
 }
-async fn prepare(name: &str, port: u16) -> Target<'_> {
+pub async fn prepare(name: &str, port: u16) -> Target<'_> {
     let start = Instant::now();
     let ips = addresses(name).await;
     Target {
@@ -168,11 +178,13 @@ async fn prepare(name: &str, port: u16) -> Target<'_> {
         elapsed: ms(start),
     }
 }
-async fn group<F: Future<Output = ()>>(
+/// 对一个目标反复探测。指定 `until` 时到时即停，指标只统计实际发出的次数。
+pub async fn group<F: Future<Output = ()>>(
     log: impl Fn(bool, String) -> F + Copy,
     target: Target<'_>,
     opt: Options,
     limit: Duration,
+    until: Option<Instant>,
 ) -> Value {
     let Target {
         name,
@@ -183,10 +195,15 @@ async fn group<F: Future<Output = ()>>(
     let mut samples = vec![];
     let mut reasons = vec![];
     let mut fixed: Option<IpAddr> = None;
+    let mut sent = 0;
     for i in 1..=opt.count {
         if i > 1 {
             tokio::time::sleep(opt.interval).await;
+            if until.is_some_and(|t| Instant::now() >= t) {
+                break;
+            }
         }
+        sent = i;
         let list = match &ips {
             Ok(ips) => {
                 if fixed.is_some() {
@@ -230,11 +247,14 @@ async fn group<F: Future<Output = ()>>(
             })
             .or_else(|| list.first().copied());
     }
-    let mut row = opt.metrics(&samples);
+    let mut row = opt.counted(sent).metrics(&samples);
     row["host"] = json!(name);
     row["ip"] = json!(fixed);
     row["port"] = json!(port);
     row["resolve_ms"] = json!(elapsed);
+    if let Some(why) = row["message"].as_str().filter(|s| !s.is_empty()) {
+        reasons.insert(0, why.to_owned());
+    }
     row["message"] = json!(reasons.join("、"));
     row
 }
@@ -291,7 +311,7 @@ pub async fn tcp(task: &Task, v: &Value) -> Result {
     let rows = stream::iter(
         targets
             .into_iter()
-            .map(|t| group(|ok, msg| task.log(ok, msg), t, opt, limit))
+            .map(|t| group(|ok, msg| task.log(ok, msg), t, opt, limit, None))
             .collect::<Vec<_>>(),
     )
     .buffered(32)
@@ -312,7 +332,14 @@ mod tests {
         assert_eq!(partial["p95_ms"], 3.);
         assert_eq!(partial["avg_ms"], 2.);
         assert_eq!(partial["jitter_ms"], 2.);
-        assert_eq!(opt.metrics(&[1., 50., 1.])["status"], "unstable");
+        assert_eq!(partial["message"], "丢失 33%");
+        let shaky = opt.metrics(&[1., 50., 1.]);
+        assert_eq!(shaky["status"], "unstable");
+        assert_eq!(
+            shaky["message"],
+            "延迟波动大：抖动 49.0 毫秒，平均 17.3 毫秒"
+        );
+        assert_eq!(opt.metrics(&[1., 2., 1.])["message"], "");
         assert_eq!(opt.metrics(&[1., 2., 1.])["status"], "ok");
         assert_eq!(
             Options::parse(&json!({"count":2,"loss_percent":60}))?.metrics(&[7.])["status"],
@@ -353,6 +380,7 @@ async fn injected_addresses() -> std::result::Result<(), Box<dyn std::error::Err
             target,
             opt,
             Duration::from_millis(500),
+            None,
         )
         .await;
         assert_eq!(row["sent"], 2);

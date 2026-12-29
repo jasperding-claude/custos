@@ -131,7 +131,7 @@ async fn lifecycle() -> Test {
     for (method, path) in [
         ("POST", "shutdown"),
         ("GET", "../api/info"),
-        ("DELETE", "tasks/1"),
+        ("PATCH", "tasks/1"),
         ("GET", "http://example.com"),
     ] {
         let result = first.request(method, path, None).await;

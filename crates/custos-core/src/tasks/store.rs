@@ -28,17 +28,18 @@ impl Store {
         .map_err(|_| TaskError::Storage)?;
         let mut db = opts.connect().await?;
         let mut tx = db.begin().await?;
-        match sqlx::query_scalar::<_, i64>("PRAGMA user_version")
+        // 每个迁移脚本执行后将 user_version 加一。
+        let applied: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *tx)
-            .await?
-        {
-            0 => {
-                sqlx::raw_sql(include_str!("001.sql"))
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            1 => (),
-            _ => return Err(TaskError::Storage),
+            .await?;
+        let migrations = [include_str!("001.sql"), include_str!("002.sql")];
+        // 数据库由更新的版本创建时拒绝打开，避免破坏数据。
+        let pending = usize::try_from(applied)
+            .ok()
+            .and_then(|n| migrations.get(n..))
+            .ok_or(TaskError::Storage)?;
+        for script in pending {
+            sqlx::raw_sql(script).execute(&mut *tx).await?;
         }
         tx.commit().await?;
         let readers = SqlitePoolOptions::new()

@@ -5,6 +5,7 @@ import { ApiError, decode, type Action } from './api'
 import { prepare, validate } from './schema'
 import { useSession } from './session'
 import Field from './Field.vue'
+import Presets from './Presets.vue'
 import ElButton from 'element-plus/es/components/button/index'
 import 'element-plus/theme-chalk/el-button.css'
 const props = defineProps<{ plugin: string; action: Action }>()
@@ -18,8 +19,34 @@ const seed =
     : undefined
 session.repeat = undefined
 const prepared = prepare(schema, seed)
-const raw = prepared.raw
+const raw = ref(prepared.raw)
 const value = ref(prepared.value)
+function load(input: unknown) {
+  const next = prepare(schema, input)
+  raw.value = next.raw
+  value.value = next.value
+  errors.value = {}
+  message.value = ''
+}
+/** 读取并校验当前填写的内容，不合格时显示原因并返回 undefined。 */
+function read(): unknown {
+  message.value = ''
+  errors.value = {}
+  let input: unknown
+  try {
+    input = raw.value
+      ? decode(String(value.value))
+      : validate(schema, value.value, errors.value)
+  } catch {
+    message.value = '请输入有效的 JSON'
+    return
+  }
+  if (Object.keys(errors.value).length) {
+    message.value = '请检查标记的字段'
+    return
+  }
+  return input
+}
 const errors = ref<Record<string, string>>({})
 const message = ref(''),
   busy = ref(false)
@@ -41,21 +68,8 @@ function accept() {
 }
 function submit() {
   if (busy.value || dangerous.value) return
-  message.value = ''
-  errors.value = {}
-  let input: unknown
-  try {
-    input = raw
-      ? decode(String(value.value))
-      : validate(schema, value.value, errors.value)
-  } catch {
-    message.value = '请输入有效的 JSON'
-    return
-  }
-  if (Object.keys(errors.value).length) {
-    message.value = '请检查标记的字段'
-    return
-  }
+  const input = read()
+  if (input === undefined) return
   if (props.action.risk === 'caution') {
     pending = input
     previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
@@ -101,7 +115,8 @@ async function execute(input: unknown) {
     <template v-if="raw"
       ><p>请以 JSON 填写参数</p>
       <textarea
-        rows="12"
+        rows="18"
+        aria-label="JSON 参数"
         :value="String(value)"
         @input="value = ($event.target as HTMLTextAreaElement).value"
       />
@@ -133,4 +148,10 @@ async function execute(input: unknown) {
       <button @click="accept">确认执行</button>
     </div>
   </dialog>
+  <Presets
+    :plugin="plugin"
+    :action="action.id"
+    :read="read"
+    @load="load"
+  />
 </template>

@@ -83,6 +83,12 @@ pub fn router(
         .route("/api/tasks/{id}", get(detail))
         .route("/api/tasks/{id}/cancel", post(cancel))
         .route("/api/tasks/{id}/events", get(history))
+        .route("/api/presets", get(presets).post(create_preset))
+        .route(
+            "/api/presets/{id}",
+            get(preset).put(update_preset).delete(delete_preset),
+        )
+        .route("/api/presets/{id}/run", post(run_preset))
         .route("/api/events", get(events))
         .route("/api/shutdown", post(shutdown))
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -124,6 +130,22 @@ impl IntoResponse for ApiError {
             TaskError::InvalidInput { path, rule } => failure(
                 Status::UNPROCESSABLE_ENTITY,
                 json!({"code":"invalid_input","message":"输入校验失败","path":path,"rule":rule}),
+            ),
+            TaskError::PresetNotFound => {
+                error(Status::NOT_FOUND, "preset_not_found", "已存配置不存在")
+            }
+            TaskError::PresetConflict => error(
+                Status::CONFLICT,
+                "preset_conflict",
+                "配置已被修改，请刷新后重试",
+            ),
+            TaskError::PresetExists => {
+                error(Status::CONFLICT, "preset_exists", "同一动作下已有同名配置")
+            }
+            TaskError::PresetName => error(
+                Status::UNPROCESSABLE_ENTITY,
+                "invalid_name",
+                "名称须为 1 至 100 个字符，且不含换行等控制字符",
             ),
             TaskError::Closed => error(
                 Status::SERVICE_UNAVAILABLE,
@@ -227,11 +249,16 @@ struct Create {
 }
 
 async fn create(State(app): State<Shared>, Json(c): Json<Create>) -> Reply<Response> {
+    launch(&app, &c.plugin, &c.action, c.input).await
+}
+
+/// 创建任务。直接执行与按已存配置执行共用同一套限制。
+async fn launch(app: &App, plugin: &str, action: &str, input: Value) -> Reply<Response> {
     if app
         .host
         .plugins()
-        .find(|p| p.id == c.plugin)
-        .and_then(|p| p.actions.iter().find(|a| a.id == c.action))
+        .find(|p| p.id == plugin)
+        .and_then(|p| p.actions.iter().find(|a| a.id == action))
         .is_some_and(|a| a.risk == Risk::Dangerous)
     {
         return Ok(error(
@@ -240,8 +267,73 @@ async fn create(State(app): State<Shared>, Json(c): Json<Create>) -> Reply<Respo
             "暂不允许执行危险动作",
         ));
     }
-    let task = app.engine.create(&c.plugin, &c.action, c.input).await?;
+    let task = app.engine.create(plugin, action, input).await?;
     Ok((Status::CREATED, Json(task)).into_response())
+}
+
+async fn presets(State(app): State<Shared>) -> Reply<Response> {
+    Ok(Json(json!({"items":app.engine.presets().await?})).into_response())
+}
+
+/// 忽略多余字段，因此可以直接提交 `GET /api/presets/{id}` 的内容来导入。
+#[derive(Deserialize)]
+struct NewPreset {
+    name: String,
+    plugin: String,
+    action: String,
+    input: Value,
+}
+
+async fn create_preset(State(app): State<Shared>, Json(p): Json<NewPreset>) -> Reply<Response> {
+    let preset = app
+        .engine
+        .create_preset(&p.name, &p.plugin, &p.action, p.input)
+        .await?;
+    Ok((Status::CREATED, Json(preset)).into_response())
+}
+
+async fn preset(State(app): State<Shared>, Path(id): Path<i64>) -> Reply<impl IntoResponse> {
+    Ok(Json(app.engine.preset(id).await?))
+}
+
+#[derive(Deserialize)]
+struct PresetEdit {
+    version: i64,
+    name: String,
+    input: Value,
+}
+
+async fn update_preset(
+    State(app): State<Shared>,
+    Path(id): Path<i64>,
+    Json(p): Json<PresetEdit>,
+) -> Reply<impl IntoResponse> {
+    let preset = app
+        .engine
+        .update_preset(id, p.version, &p.name, p.input)
+        .await?;
+    Ok(Json(preset))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Version {
+    version: i64,
+}
+
+async fn delete_preset(
+    State(app): State<Shared>,
+    Path(id): Path<i64>,
+    Query(v): Query<Version>,
+) -> Reply<Status> {
+    app.engine.delete_preset(id, v.version).await?;
+    Ok(Status::NO_CONTENT)
+}
+
+async fn run_preset(State(app): State<Shared>, Path(id): Path<i64>) -> Reply<Response> {
+    let preset = app.engine.preset(id).await?;
+    let summary = preset.summary;
+    launch(&app, &summary.plugin, &summary.action, preset.input).await
 }
 
 async fn detail(State(app): State<Shared>, Path(id): Path<i64>) -> Reply<impl IntoResponse> {

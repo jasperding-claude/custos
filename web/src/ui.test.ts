@@ -43,6 +43,7 @@ async function mount(
     .provide(transport, {
       ...http,
       plugins: async () => ({ plugins: [], errors: [] }),
+      presets: async () => ({ items: [] }),
       subscribe(o) {
         observer = o
         return vi.fn()
@@ -333,7 +334,7 @@ it('必填优先，组内按定义顺序，自动展开错误选项', async () =
     threshold:{type:'number', minimum:0}, z:{type:'integer', default:1}, a:{type:'string', default:'x'}
   }}
   const root = await mount(ActionPage, {plugin:'p', action:{id:'a',risk:'safe',input_schema}})
-  const inputs = root.querySelectorAll('input')
+  const inputs = root.querySelectorAll<HTMLInputElement>('form.panel input')
   expect(Array.from(inputs, i => i.getAttribute('aria-label'))).toEqual(['z','a','threshold'])
   expect(inputs[0].inputMode).toBe('numeric')
   expect(inputs[2].inputMode).toBe('decimal')

@@ -346,3 +346,28 @@ summary { cursor: pointer; color: var(--accent); padding: 8px 0 }
     order: 4;
   }
 }
+.presets ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.presets li {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+.presets .actions,
+.save {
+  display: flex;
+  gap: 8px;
+}
+.save {
+  margin-top: 14px;
+  max-width: 520px;
+}
+.save button {
+  flex: none;
+}
+dialog.wide {
+  width: min(760px, 92vw);
+  max-width: none;
+}

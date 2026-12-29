@@ -235,7 +235,8 @@ await step('域名解析', async () => {
 })
 const quality = (row) =>
   row.status === 'ok' || row.status === 'unstable'
-    ? `${row.ip} 平均 ${row.avg_ms} 毫秒，丢失 ${row.loss_percent}%`
+    ? `${row.ip} 平均 ${row.avg_ms} 毫秒，丢失 ${row.loss_percent}%` +
+      (row.status === 'unstable' ? `，不稳定（${row.message}）` : '')
     : ['需确认', `${row.ip} ${row.status}：${row.message}`]
 await step('ping 本机', async () =>
   quality((await action('ping', { host: '127.0.0.1', count: 3, interval_ms: 200 })).rows[0]),
@@ -274,6 +275,31 @@ await step('探测本机端口', async () => {
   const { nodes } = await action('discover', { networks: ['127.0.0.1'], count: 1 })
   const ports = nodes.find((n) => n.id === '127.0.0.1').ports
   return '开放：' + (ports.map((p) => p.port).join(' ') || '无常用端口')
+})
+const sample = (port) => ({
+  nodes: [
+    { id: 'me', label: '本机', kind: 'local' },
+    { id: 'self', label: '本机服务', address: '127.0.0.1' },
+    { id: 'web', label: '外网', address: 'www.baidu.com' },
+    { id: 'gone', label: '不存在的地址', address: '192.0.2.77' },
+  ],
+  edges: [
+    { id: 'up', source: 'me', target: 'web', port: 443 },
+    { id: 'refused', source: 'me', target: 'self', port },
+    { id: 'silent', source: 'me', target: 'gone', port: 80 },
+    { id: 'other', source: 'web', target: 'gone', port: 80 },
+  ],
+})
+await step('按网络图验证', async () => {
+  const input = { topology: sample(1), count: 3, interval_ms: 200, timeout_ms: 1500 }
+  const { edges } = await action('verify_topology', input, 150)
+  const status = Object.fromEntries(edges.map((e) => [e.id, e.status]))
+  if (!['ok', 'unstable'].includes(status.up)) throw new Error('外网连线：' + edges[0].message)
+  if (status.refused !== 'failed' || !edges[1].message.includes('拒绝'))
+    throw new Error('关闭的端口：' + edges[1].message)
+  if (status.silent !== 'failed') throw new Error('不存在的地址被判为 ' + status.silent)
+  if (status.other !== 'unverified') throw new Error('其他机器之间的连线被判为 ' + status.other)
+  return '不通的诊断：' + edges[2].message
 })
 if (flags.has('--scan'))
   await step('探测本机所在网段', async () => {
@@ -329,7 +355,7 @@ async function ui() {
   const open = async (title) => {
     await page.goto(base + '#/')
     await page.locator('.card', { hasText: title }).first().click()
-    await page.locator('form').waitFor()
+    await page.locator('form').first().waitFor()
   }
   const fill = async (field, value) => {
     const input = page.locator(`[data-path="${field}"] input`)
@@ -392,7 +418,7 @@ async function ui() {
       await online()
       const count = await page.locator('.card').count()
       await shot('1-首页')
-      if (count < 9) throw new Error(`只显示了 ${count} 个动作`)
+      if (count < 14) throw new Error(`只显示了 ${count} 个动作`)
       return count + ' 个动作'
     })
     await step('界面：表单校验与端口检测', async () => {
@@ -463,6 +489,41 @@ async function ui() {
       await page.waitForURL(/#\/tasks\/\d+$/)
       await state('成功', 60)
       await shot('6-探测结果')
+    })
+    await step('界面：保存网络图并验证', async () => {
+      await open('按网络图验证')
+      const json = page.getByLabel('JSON 参数')
+      if (!(await json.inputValue()).includes('应用服务器')) throw new Error('没有显示示例')
+      const input = { topology: sample(1), count: 2, interval_ms: 200, timeout_ms: 1000 }
+      // 去掉需要路由追踪的连线，缩短用时。
+      input.topology.edges = input.topology.edges.filter((e) => e.id !== 'silent')
+      await json.fill(JSON.stringify(input))
+      await page.getByLabel('配置名称').fill('验证用网络图')
+      await page.getByRole('button', { name: '保存', exact: true }).click()
+      await page.getByText('已保存「验证用网络图」').waitFor()
+      // 导出后重新导入，得到自动编号的副本。
+      const list = page.locator('.presets li')
+      await list.first().getByRole('button', { name: '导出' }).click()
+      const text = await page.getByLabel('配置内容', { exact: true }).inputValue()
+      await page.locator('dialog[open]').getByRole('button', { name: '关闭' }).click()
+      await page.getByRole('button', { name: '导入', exact: true }).click()
+      await page.getByLabel('粘贴配置内容').fill(text)
+      await page.getByRole('button', { name: '确认导入' }).click()
+      await page.getByText('已导入「验证用网络图 (2)」').waitFor()
+      await page.reload()
+      await list.nth(1).waitFor()
+      if ((await json.inputValue()).includes('本机服务')) throw new Error('刷新后仍保留旧内容')
+      await list.nth(1).getByRole('button', { name: '载入' }).click()
+      await page.getByText('已载入「验证用网络图 (2)」').waitFor()
+      await shot('6-已存网络图')
+      await run()
+      await state('成功', 40)
+      if (!(await page.getByText('主机可达但端口被拒绝').count())) throw new Error('没有显示诊断结论')
+      await shot('6-验证结果')
+      await open('按网络图验证')
+      for (const label of ['删除', '确认删除'])
+        await list.first().getByRole('button', { name: label }).click()
+      await page.getByText('已删除').waitFor()
     })
     await step('界面：任务记录与手机宽度', async () => {
       await page.goto(base + '#/tasks')

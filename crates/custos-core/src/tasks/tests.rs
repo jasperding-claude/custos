@@ -546,3 +546,105 @@ async fn retry_state_transitions_and_interrupt_wait() -> Test {
     })
     .await?
 }
+
+#[tokio::test]
+async fn presets() -> Test {
+    timeout(Duration::from_secs(5), async {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        // 旧版数据库只有第一个迁移，已有任务须保留。
+        {
+            let (mut store, pool) = Store::open(&path).await?;
+            sqlx::raw_sql("DROP TABLE presets; PRAGMA user_version = 1;")
+                .execute(&mut store.db)
+                .await?;
+            let params = InvokeParams {
+                task_id: String::new(),
+                action: "gone".into(),
+                input: json!("x"),
+                connection: Value::Null,
+            };
+            store.insert("old".into(), "1".into(), params).await?;
+            pool.close().await;
+            store.db.close().await?;
+        }
+        let (host, rx) = fake()?;
+        let e = TaskEngine::open(&path, host, None).await?;
+        assert_eq!(e.get(1).await?.summary.plugin, "old");
+
+        let first = e
+            .create_preset(" 机房 ", "test", "run", json!("private-input"))
+            .await?;
+        assert!(!format!("{first:?}").contains("private-input"));
+        let id = first.summary.id;
+        assert_eq!(
+            (first.summary.name.as_str(), first.summary.version),
+            ("机房", 1)
+        );
+        assert_eq!(e.presets().await?, [first.summary]);
+        assert_eq!(e.preset(id).await?.input, json!("private-input"));
+
+        let failed = |r: Result<Preset>| r.err();
+        let create = |name: &str, action: &'static str, input| {
+            let (name, e) = (name.to_owned(), &e);
+            async move { e.create_preset(&name, "test", action, input).await }
+        };
+        assert_eq!(
+            failed(create("机房", "run", json!("x")).await),
+            Some(TaskError::PresetExists)
+        );
+        assert_eq!(
+            failed(create("a", "gone", json!("x")).await),
+            Some(TaskError::Unknown)
+        );
+        assert!(matches!(
+            failed(create("a", "run", json!(1)).await),
+            Some(TaskError::InvalidInput { .. })
+        ));
+        let long = "长".repeat(101);
+        for name in ["", "  ", "a\nb", &long] {
+            assert_eq!(
+                failed(create(name, "run", json!("x")).await),
+                Some(TaskError::PresetName)
+            );
+        }
+        let other = create("备用", "run", json!("y")).await?.summary.id;
+
+        // 改名不能与其他配置重复，保留原名可以。
+        assert_eq!(
+            failed(e.update_preset(id, 1, "备用", json!("x")).await),
+            Some(TaskError::PresetExists)
+        );
+        let updated = e.update_preset(id, 1, "机房", json!("new")).await?;
+        assert_eq!((updated.summary.version, updated.input), (2, json!("new")));
+        assert_eq!(
+            failed(e.update_preset(id, 1, "机房", json!("lost")).await),
+            Some(TaskError::PresetConflict)
+        );
+        assert_eq!(e.delete_preset(id, 1).await, Err(TaskError::PresetConflict));
+        assert_eq!(e.preset(id).await?.input, json!("new"));
+
+        e.delete_preset(id, 2).await?;
+        assert_eq!(e.delete_preset(id, 2).await, Err(TaskError::PresetNotFound));
+        assert_eq!(failed(e.preset(id).await), Some(TaskError::PresetNotFound));
+        assert_eq!(e.presets().await?.len(), 1);
+        drop(rx);
+        e.shutdown().await?;
+
+        // 重新打开后保留，且编号不复用。
+        let (host, rx) = fake()?;
+        let e = TaskEngine::open(&path, host, None).await?;
+        assert_eq!(e.presets().await?[0].id, other);
+        assert_eq!(
+            e.create_preset("机房", "test", "run", json!("z"))
+                .await?
+                .summary
+                .id,
+            other + 1
+        );
+        drop(rx);
+        e.shutdown().await?;
+        Ok(())
+    })
+    .await?
+}
