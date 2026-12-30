@@ -11,7 +11,7 @@ use custos_protocol::LogLevel;
 use mysql_async::{Params, Value as Field};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{ErrorKind, Write},
     path::PathBuf,
@@ -29,7 +29,7 @@ const CHUNK: usize = 256 * 1024;
 /// 长时间没有任何数据，通常是网络已断开而对端没有通知。
 const STALL: Duration = Duration::from_secs(2 * 3600);
 /// 协议限制单条消息为 4 MiB，表过多时不在摘要中逐个列出。
-const SUMMARY: usize = 2 * 1024 * 1024;
+const SUMMARY: usize = 1536 * 1024;
 
 #[derive(Default)]
 struct Database {
@@ -58,15 +58,17 @@ struct Plan {
     structure: bool,
     data: bool,
     lock: bool,
+    /// 视图、触发器等的所有者账号，恢复时须存在。
+    definers: BTreeSet<String>,
     binlog: Option<Value>,
     notes: Vec<String>,
 }
 
-fn invalid(message: impl Into<String>) -> Fault {
+pub fn invalid(message: impl Into<String>) -> Fault {
     Fault::new("invalid_input", message)
 }
 
-fn denied(message: impl Into<String>) -> Fault {
+pub fn denied(message: impl Into<String>) -> Fault {
     Fault::new("permission_denied", message)
 }
 
@@ -78,7 +80,7 @@ fn list(input: &Value) -> Vec<String> {
     names
 }
 
-fn sample(names: &[String]) -> String {
+pub fn sample(names: &[String]) -> String {
     let shown = names
         .iter()
         .take(10)
@@ -91,7 +93,7 @@ fn sample(names: &[String]) -> String {
     }
 }
 
-fn size(bytes: u64) -> String {
+pub fn size(bytes: u64) -> String {
     let mut value = bytes as f64;
     for unit in ["B", "KiB", "MiB"] {
         if value < 1024.0 {
@@ -106,7 +108,7 @@ fn size(bytes: u64) -> String {
     format!("{value:.2} GiB")
 }
 
-const SYSTEM: [&str; 4] = ["information_schema", "performance_schema", "sys", "ndbinfo"];
+pub const SYSTEM: [&str; 4] = ["information_schema", "performance_schema", "sys", "ndbinfo"];
 
 impl Plan {
     /// 核对对象存在、权限足够，并记录备份前的状态。
@@ -168,6 +170,7 @@ impl Plan {
             structure: content != "data",
             data: content != "structure",
             lock: false,
+            definers: BTreeSet::new(),
             binlog: None,
             notes: vec![],
         };
@@ -259,6 +262,21 @@ impl Plan {
                 "表 {} 不存在，或当前账号看不到",
                 sample(&selected)
             )));
+        }
+        for (kind, column) in [
+            ("views", "table_schema"),
+            ("triggers", "trigger_schema"),
+            ("routines", "routine_schema"),
+            ("events", "event_schema"),
+        ] {
+            let rows = db
+                .rows(
+                    &format!("SELECT DISTINCT definer FROM information_schema.{kind} WHERE {column} IN ({marks})"),
+                    params.clone(),
+                    CATALOG,
+                )
+                .await?;
+            self.definers.extend(rows.iter().filter_map(|r| text(r, 0)));
         }
         if !self.tables.is_empty() {
             return Ok(());
@@ -524,7 +542,7 @@ impl Plan {
             "kind":if self.tables.is_empty() {"backup"} else {"export"},
             "databases":list,"tables_omitted":omitted,
             "server_version":db.version,"tool":tool.label(),"charset":"utf8mb4",
-            "started_at":started,"binlog_before":self.binlog,"notes":self.notes,
+            "started_at":started,"binlog_before":self.binlog,"definers":self.definers,"notes":self.notes,
         });
         if !self.tables.is_empty() {
             s["content"] = input["content"].as_str().unwrap_or("all").into();
@@ -591,7 +609,7 @@ fn write(path: PathBuf, mut parts: mpsc::Receiver<Part>) -> std::io::Result<Writ
 }
 
 /// 收集标准错误。始终读完，避免管道写满后阻塞工具。
-async fn errors(mut from: impl AsyncRead + Unpin) -> Vec<u8> {
+pub async fn errors(mut from: impl AsyncRead + Unpin) -> Vec<u8> {
     let mut kept = vec![];
     let mut buf = [0; 8192];
     while let Ok(n @ 1..) = from.read(&mut buf).await {
@@ -860,7 +878,7 @@ fn verify(status: ExitStatus, errors: &[String], completed: bool, plan: &Plan) -
     Ok(())
 }
 
-fn cancelled() -> Fault {
+pub fn cancelled() -> Fault {
     Fault::new("cancelled", "Cancelled")
 }
 

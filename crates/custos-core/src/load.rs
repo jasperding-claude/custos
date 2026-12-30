@@ -115,6 +115,13 @@ fn load(dir: &Path) -> io::Result<Plugin> {
                 "backup.restore/v1 requires dangerous, preview and one integer custos-backup field",
             ));
         }
+        if action.implements.as_deref() == Some("backup.verify/v1")
+            && backup_field(&schema).is_none()
+        {
+            return Err(io::Error::other(
+                "backup.verify/v1 requires one integer custos-backup field",
+            ));
+        }
         let validator = jsonschema::draft202012::options()
             .build(&schema)
             .map_err(|e| {

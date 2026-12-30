@@ -1,5 +1,24 @@
 use super::*;
 
+/// 以已有备份为输入的动作。
+fn reads(a: &custos_protocol::Action) -> bool {
+    matches!(
+        a.implements.as_deref(),
+        Some("backup.restore/v1" | "backup.verify/v1")
+    )
+}
+/// 自动备份已成功且仍可用时返回其编号与摘要。
+pub(in crate::tasks) async fn completed(
+    db: &mut SqliteConnection,
+    id: i64,
+) -> Result<custos_protocol::BackupBefore> {
+    let b = Backup::get(db, id).await?;
+    check(&b, &b.plugin)?;
+    Ok(custos_protocol::BackupBefore {
+        id,
+        summary: b.summary,
+    })
+}
 // 清单的插件编号不能以 @ 开头。校验任务只走队列，不启动插件或解密凭据。
 pub(in crate::tasks) const CORE: &str = "@core";
 pub(in crate::tasks) fn reference(
@@ -9,10 +28,12 @@ pub(in crate::tasks) fn reference(
     input: &Value,
 ) -> Result<Option<i64>> {
     let client = host.clients.get(plugin).ok_or(TaskError::Unknown)?;
-    let restore = client.plugin.manifest.actions.iter().any(|a| {
-        a.implements.as_deref() == Some("backup.restore/v1")
-            && (a.id == action || a.preview.as_deref() == Some(action))
-    });
+    let restore = client
+        .plugin
+        .manifest
+        .actions
+        .iter()
+        .any(|a| reads(a) && (a.id == action || a.preview.as_deref() == Some(action)));
     if !restore {
         return Ok(None);
     }
@@ -44,8 +65,71 @@ fn check(b: &Backup, plugin: &str) -> Result<()> {
     Ok(())
 }
 impl TaskEngine {
+    /// 从预览结果中取得执行前须完成的备份。预览是否有效由写入任务的事务核对。
+    pub(in crate::tasks) async fn backup_before(
+        &self,
+        plugin: &str,
+        preview: i64,
+        connection: Option<i64>,
+    ) -> Result<(Option<Box<Submission>>, bool)> {
+        let output = match self.get(preview).await {
+            Ok(t) => t.result.unwrap_or_default(),
+            Err(TaskError::NotFound) => return Ok((None, false)),
+            Err(e) => return Err(e),
+        };
+        let Some(before) = output.get("backup_before") else {
+            return Ok((None, false));
+        };
+        if before.is_null() {
+            return Ok((None, true));
+        }
+        let action = before["action"].as_str().unwrap_or_default();
+        let title = self
+            .host
+            .clients
+            .get(plugin)
+            .and_then(|c| {
+                let actions = &c.plugin.manifest.actions;
+                actions.iter().find(|a| {
+                    a.id == action
+                        && a.implements.as_deref() == Some("backup.create/v1")
+                        && a.connection == connection.is_some()
+                        && a.risk != Risk::Dangerous
+                })
+            })
+            .ok_or(TaskError::BackupBefore)?
+            .title
+            .clone();
+        let (version, params) = self
+            .validate(plugin, action, before["input"].clone())
+            .await
+            .map_err(|e| match e {
+                TaskError::InvalidInput { .. } => TaskError::BackupBefore,
+                e => e,
+            })?;
+        let submission = Submission {
+            before: None,
+            skipped: false,
+            plugin: plugin.into(),
+            version,
+            action: params.action,
+            input: params.input,
+            connection_id: connection,
+            backup_id: None,
+            transient: None,
+            risk: Risk::Caution,
+            title,
+            preview: None,
+            test: false,
+            confirm: None,
+        };
+        Ok((Some(Box::new(submission)), false))
+    }
+
     pub async fn verify_backup(&self, id: i64) -> Result<Task> {
         let submission = Submission {
+            before: None,
+            skipped: false,
             plugin: CORE.into(),
             version: env!("CARGO_PKG_VERSION").into(),
             action: "backup.verify".into(),
@@ -73,6 +157,8 @@ pub(in crate::tasks) enum Commit {
         name: String,
     },
     Verified(i64, bool),
+    /// 已由插件实际恢复并核对。
+    Tested(i64),
     Discard,
 }
 impl Commit {
@@ -90,6 +176,16 @@ impl Commit {
                     .bind(backup)
                     .fetch_one(db)
                     .await?;
+                return Ok(());
+            }
+            Self::Tested(backup) => {
+                sqlx::query(
+                    "UPDATE backups SET verified=1,verified_at=?1,tested_at=?1 WHERE id=?2 RETURNING id",
+                )
+                .bind(now)
+                .bind(backup)
+                .fetch_one(db)
+                .await?;
                 return Ok(());
             }
             Self::Publish {
@@ -213,6 +309,11 @@ impl Job {
         let id = b.id;
         let job = self.clone();
         let restore = plugin != CORE;
+        let tests = host.clients.get(plugin).is_some_and(|c| {
+            c.plugin.manifest.actions.iter().any(|a| {
+                a.id == params.action && a.implements.as_deref() == Some("backup.verify/v1")
+            })
+        });
         let checked = blocking(move || {
             b.location.verify(&b.files, &job)?;
             let dir = b.location.dir();
@@ -251,7 +352,11 @@ impl Job {
             }
             Err(e) => return Err(e),
         };
-        end.backup = Some(Commit::Verified(id, true));
+        end.backup = Some(if tests && end.state == "succeeded" {
+            Commit::Tested(id)
+        } else {
+            Commit::Verified(id, true)
+        });
         Ok(end)
     }
 }
@@ -316,8 +421,7 @@ impl Runner {
             || self.host.clients.get(&s.plugin).is_some_and(|c| {
                 c.plugin.manifest.actions.iter().any(|a| {
                     a.id == s.action && a.implements.as_deref() == Some("backup.create/v1")
-                        || a.implements.as_deref() == Some("backup.restore/v1")
-                            && (a.id == s.action || a.preview.as_deref() == Some(&s.action))
+                        || reads(a) && (a.id == s.action || a.preview.as_deref() == Some(&s.action))
                 })
             })
     }
@@ -356,6 +460,7 @@ impl Runner {
             connection: data.as_deref().map_or(Value::Null, crate::redact::wire),
             workspace: None,
             artifacts: vec![],
+            backup_before: self.before(id),
         };
         if let Some(backup) = t.backup_id {
             let b = match Backup::get(&mut self.store.db, backup).await.and_then(|b| {
@@ -525,7 +630,7 @@ mod tests {
             sqlx::query_scalar::<_, i64>("PRAGMA user_version")
                 .fetch_one(&pool)
                 .await?,
-            6
+            7
         );
         let unknown = root_path.join(".partial-unknown");
         tokio::task::spawn_blocking(move || fs::create_dir(unknown)).await??;

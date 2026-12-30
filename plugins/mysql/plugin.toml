@@ -94,6 +94,50 @@ input_schema = "schemas/export.json"
 result_view = "keyvalue"
 connection = true
 
+[[actions]]
+id = "restore_preview"
+title = "预览恢复"
+risk = "safe"
+input_schema = "schemas/restore.json"
+result_view = "keyvalue"
+connection = true
+
+[[actions]]
+id = "restore"
+title = "恢复"
+risk = "dangerous"
+implements = "backup.restore/v1"
+preview = "restore_preview"
+input_schema = "schemas/restore.json"
+result_view = "keyvalue"
+connection = true
+
+[[actions]]
+id = "verify_backup"
+title = "恢复验证"
+risk = "caution"
+implements = "backup.verify/v1"
+input_schema = "schemas/verify_backup.json"
+result_view = "keyvalue"
+connection = true
+
+[[actions]]
+id = "import_preview"
+title = "预览导入"
+risk = "safe"
+input_schema = "schemas/import.json"
+result_view = "keyvalue"
+connection = true
+
+[[actions]]
+id = "import"
+title = "导入 SQL 文件"
+risk = "dangerous"
+preview = "import_preview"
+input_schema = "schemas/import.json"
+result_view = "keyvalue"
+connection = true
+
 [[views]]
 id = "overview"
 title = "概况"

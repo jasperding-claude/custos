@@ -91,3 +91,12 @@ preview = "restore_preview"
 input_schema = "schemas/restore.json"
 result_view = "text"
 connection = true
+
+[[actions]]
+id = "test_backup"
+title = "测试恢复验证"
+risk = "caution"
+implements = "backup.verify/v1"
+input_schema = "schemas/restore.json"
+result_view = "text"
+connection = true

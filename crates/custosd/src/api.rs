@@ -156,7 +156,10 @@ impl IntoResponse for ApiError {
             TaskError::BackupConflict => {
                 error(Status::CONFLICT, "backup_conflict", &self.0.to_string())
             }
-            TaskError::BackupInvalid | TaskError::BackupUnavailable | TaskError::BackupIo => {
+            TaskError::BackupBefore
+            | TaskError::BackupInvalid
+            | TaskError::BackupUnavailable
+            | TaskError::BackupIo => {
                 error(Status::CONFLICT, "backup_unavailable", &self.0.to_string())
             }
             TaskError::ConfirmationRequired(detail) => failure(

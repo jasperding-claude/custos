@@ -42,6 +42,7 @@ impl Store {
             include_str!("004.sql"),
             include_str!("005.sql"),
             include_str!("006.sql"),
+            include_str!("007.sql"),
         ];
         // 数据库由更新的版本创建时拒绝打开，避免破坏数据。
         let pending = usize::try_from(applied)
@@ -114,35 +115,62 @@ impl Store {
 
     pub async fn insert(&mut self, s: &Submission) -> Result<Task> {
         let mut tx = self.db.begin().await?;
+        let before = match &s.before {
+            Some(b) => Some(Self::place(&mut tx, &self.clock, b, None).await?),
+            None => None,
+        };
+        let task = Self::place(&mut tx, &self.clock, s, before.map(|t| t.summary.id)).await?;
+        tx.commit().await?;
+        self.signal.send_replace(Status::Active);
+        Ok(task)
+    }
+
+    async fn place(
+        tx: &mut SqliteConnection,
+        clock: &Clock,
+        s: &Submission,
+        before: Option<i64>,
+    ) -> Result<Task> {
         if let Some(id) = s.backup_id {
-            backups::check_reference(&mut tx, id, &s.plugin).await?;
+            backups::check_reference(tx, id, &s.plugin).await?;
         }
-        let (name, version) = connections::reference(&mut tx, &s.plugin, s.connection_id)
+        let (name, version) = connections::reference(tx, &s.plugin, s.connection_id)
             .await?
             .unzip();
-        let preview = s
-            .check(&mut tx, name.as_deref(), version, &self.clock)
-            .await?;
+        let preview = s.check(tx, name.as_deref(), version, clock).await?;
         let risk = match s.risk {
             Risk::Safe => "safe",
             Risk::Caution => "caution",
             Risk::Dangerous => "dangerous",
         };
         let row = sqlx::query(
-            "INSERT INTO tasks(plugin,plugin_version,action,input,connection_id,connection_name,transient,state,created_at,risk,connection_version,connection_test,backup_id)
-             VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?,?) RETURNING *")
+            "INSERT INTO tasks(plugin,plugin_version,action,input,connection_id,connection_name,transient,state,created_at,risk,connection_version,connection_test,backup_id,backup_before)
+             VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?,?,?) RETURNING *")
             .bind(&s.plugin).bind(&s.version).bind(&s.action).bind(s.input.to_string())
             .bind(s.connection_id).bind(name.as_deref().or_else(||s.transient.as_ref().map(|c|c.name.as_str())))
-            .bind(s.transient.is_some()).bind((self.clock)().0).bind(risk).bind(version).bind(s.test).bind(s.backup_id)
+            .bind(s.transient.is_some()).bind(clock().0).bind(risk).bind(version).bind(s.test).bind(s.backup_id).bind(before)
             .fetch_one(&mut *tx).await?;
         let task = detail(row)?;
         if let Some(id) = preview {
             sqlx::query("UPDATE tasks SET preview_used_by=? WHERE id=? AND preview_used_by IS NULL RETURNING id")
                 .bind(task.summary.id).bind(id).fetch_one(&mut *tx).await?;
         }
-        state_event(&mut tx, task.summary.id, "queued").await?;
-        tx.commit().await?;
-        self.signal.send_replace(Status::Active);
+        if before.is_some() || s.skipped {
+            let id = task.summary.id;
+            let (event, detail) = match before {
+                Some(b) => ("backup.before", format!("task {id} waits for backup {b}")),
+                None => ("backup.skipped", format!("task {id} runs without backup")),
+            };
+            audit::Record {
+                plugin: Some(&s.plugin),
+                action: Some(&s.action),
+                connection_id: s.connection_id,
+                connection_name: name.as_deref(),
+            }
+            .write(tx, event, &detail)
+            .await?;
+        }
+        state_event(tx, task.summary.id, "queued").await?;
         Ok(task)
     }
 
@@ -152,6 +180,7 @@ impl Store {
             "UPDATE tasks SET state='running',started_at=CAST(unixepoch('subsec')*1000 AS INTEGER)
             WHERE id=(SELECT id FROM tasks WHERE state='queued'
               AND (NOT ? OR NOT EXISTS (SELECT 1 FROM connection_secrets WHERE connection_id=tasks.connection_id))
+              AND NOT EXISTS (SELECT 1 FROM tasks b WHERE b.id=tasks.backup_before AND b.state IN ('queued','running'))
               ORDER BY id LIMIT 1) AND state='queued' RETURNING *",
         )
             .bind(skip_encrypted)
@@ -273,6 +302,7 @@ fn summary(r: &SqliteRow) -> Result<TaskSummary> {
 fn detail(r: SqliteRow) -> Result<Task> {
     Ok(Task {
         backup_id: r.try_get("backup_id")?,
+        backup_before: r.try_get("backup_before")?,
         risk: r.try_get("risk")?,
         connection_version: r.try_get("connection_version")?,
         summary: summary(&r)?,

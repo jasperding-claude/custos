@@ -30,6 +30,24 @@ impl Tool {
         format!("mysqldump {a}.{b}.{c}")
     }
 
+    /// 同一目录中的 mysql 客户端。
+    pub fn client(&self) -> Result<PathBuf> {
+        self.path
+            .parent()
+            .map(|d| executable(d, "mysql"))
+            .filter(|p| p.is_file())
+            .ok_or_else(|| {
+                Fault::new(
+                    "tool_missing",
+                    format!(
+                        "{} 所在目录中没有 mysql 客户端，恢复需要它。{}",
+                        self.path.display(),
+                        install()
+                    ),
+                )
+            })
+    }
+
     /// 8.0 起的工具以新的排序规则登录，5.7 不认识，会改用 latin1 解释收到的语句：
     /// 中文名称找不到，中文条件则静默匹配不到数据。8.4 起可以登录后再行设置。
     pub fn misreads(&self, server: Version) -> bool {
@@ -245,10 +263,7 @@ pub async fn check(ctx: &Context, db: &Db) -> Result {
     if (chosen.version.0, chosen.version.1) < (db.number.0, db.number.1) {
         items.push(item("注意", "工具版本低于服务端，建议安装相同或更新的版本"));
     }
-    let client = chosen
-        .path
-        .parent()
-        .is_some_and(|d| executable(d, "mysql").is_file());
+    let client = chosen.client().is_ok();
     items.push(item(
         "恢复所需的 mysql 客户端",
         if client { "已找到" } else { "未找到" },
@@ -341,7 +356,7 @@ pub async fn options(
                 .ok_or_else(|| {
                     Fault::new(
                         "ca_invalid",
-                        "备份工具需要 CA 证书文件，请在连接中填写服务端证书的 CA",
+                        "客户端工具需要 CA 证书文件，请在连接中填写服务端证书的 CA",
                     )
                 })?;
         }
@@ -380,7 +395,7 @@ fn render(entries: &[(&str, String)]) -> Result<String> {
                 };
                 Fault::new(
                     "invalid_input",
-                    format!("{what}过长或含空字符，备份工具不支持"),
+                    format!("{what}过长或含空字符，客户端工具不支持"),
                 )
             })
         })

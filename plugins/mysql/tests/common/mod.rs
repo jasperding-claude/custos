@@ -1,7 +1,7 @@
 //! 直接驱动插件进程。每个测试文件只使用其中一部分。
 #![allow(dead_code)]
 use custos_test_mysql::Result;
-use mysql_async::{Conn, OptsBuilder};
+use mysql_async::{Conn, OptsBuilder, Row, prelude::Queryable};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -100,9 +100,24 @@ impl Plugin {
         connection: &Value,
         workspace: Option<&Path>,
     ) -> Result {
+        self.begin_with(action, input, connection, json!({"workspace":workspace}))
+    }
+    /// `extra` 为核心附加的其他参数。
+    pub fn begin_with(
+        &mut self,
+        action: &str,
+        input: Value,
+        connection: &Value,
+        extra: Value,
+    ) -> Result {
         self.next += 1;
         let id = self.next;
-        self.send(json!({"id":id,"method":"action.invoke","params":{"action":action,"input":input,"task_id":self.task_id(),"connection":connection,"workspace":workspace}}))
+        let mut params =
+            json!({"action":action,"input":input,"task_id":self.task_id(),"connection":connection});
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            params[k] = v.clone();
+        }
+        self.send(json!({"id":id,"method":"action.invoke","params":params}))
     }
     pub fn cancel(&mut self) -> Result {
         let id = self.task_id();
@@ -183,4 +198,73 @@ pub fn plugin_for(version: &str) -> &'static str {
     } else {
         "caching_sha2_password"
     }
+}
+
+/// 库中全部内容的文本形式，用于比较。
+pub async fn snapshot(conn: &mut Conn, database: &str) -> Result<Vec<String>> {
+    let quoted = format!("`{}`", database.replace('`', "``"));
+    conn.query_drop(format!("USE {quoted}")).await?;
+    let mut all = vec![];
+    let mut show = vec![];
+    let names: Vec<(String, String)> = conn.query("SHOW FULL TABLES").await?;
+    for (name, _) in names {
+        let t = format!("`{}`", name.replace('`', "``"));
+        show.push(format!("SHOW CREATE TABLE {t}"));
+        show.push(format!("SELECT * FROM {t} ORDER BY 1"));
+    }
+    for (kind, column) in [
+        (
+            "TRIGGER",
+            "TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA",
+        ),
+        (
+            "EVENT",
+            "EVENT_NAME FROM information_schema.EVENTS WHERE EVENT_SCHEMA",
+        ),
+        (
+            "PROCEDURE",
+            "ROUTINE_NAME FROM information_schema.ROUTINES WHERE ROUTINE_TYPE='PROCEDURE' AND ROUTINE_SCHEMA",
+        ),
+        (
+            "FUNCTION",
+            "ROUTINE_NAME FROM information_schema.ROUTINES WHERE ROUTINE_TYPE='FUNCTION' AND ROUTINE_SCHEMA",
+        ),
+    ] {
+        let names: Vec<String> = conn
+            .query(format!("SELECT {column}=DATABASE() ORDER BY 1"))
+            .await?;
+        show.extend(names.iter().map(|n| format!("SHOW CREATE {kind} `{n}`")));
+    }
+    for sql in show {
+        let rows: Vec<Row> = conn.query(&sql).await?;
+        for row in rows {
+            // 触发器的创建时间不随备份保留。
+            let trigger = sql.contains("TRIGGER");
+            // 调试格式会截断内容，因此转为完整的 SQL 字面量。
+            let values: Vec<_> = row
+                .unwrap()
+                .into_iter()
+                .take(if trigger { 6 } else { 99 })
+                .map(|v| v.as_sql(true))
+                .collect();
+            // 是否写出列的字符集不影响含义。
+            all.push(
+                format!("{sql} => {values:?}")
+                    .replace("text CHARACTER SET utf8mb4 ", "text ")
+                    // mysqldump 会去掉这个只影响 GRANT 的旧标志。
+                    .replace("NO_AUTO_CREATE_USER,", ""),
+            );
+        }
+    }
+    Ok(all)
+}
+
+/// 逐项比较，只列出不同之处。
+pub fn same(left: &[String], right: &[String]) -> Result {
+    assert_eq!(left.len(), right.len());
+    let differ: Vec<_> = left.iter().zip(right).filter(|(a, b)| a != b).collect();
+    if differ.is_empty() {
+        return Ok(());
+    }
+    Err(format!("{differ:#?}").into())
 }

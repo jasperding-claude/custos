@@ -59,7 +59,7 @@ async fn test_connection(ctx: Context, input: Value) -> Result<Value, RpcError> 
     }
 }
 
-const ACTIONS: [&str; 10] = [
+const ACTIONS: [&str; 11] = [
     "crash_preview",
     "hang_preview",
     "echo",
@@ -70,6 +70,7 @@ const ACTIONS: [&str; 10] = [
     "backup",
     "restore_preview",
     "restore",
+    "test_backup",
 ];
 
 fn main() -> Result<(), custos_protocol::Error> {
@@ -84,6 +85,7 @@ fn main() -> Result<(), custos_protocol::Error> {
         create,
         preview_restore,
         apply_restore,
+        try_restore,
     ] = ACTIONS;
     Plugin::new(ID, VERSION)
         .action(echo, |_, input| async move {
@@ -93,7 +95,17 @@ fn main() -> Result<(), custos_protocol::Error> {
         .action(counter, count)
         .action(test, test_connection)
         .action(create, backup)
-        .action(preview_restore, restore)
+        .action(try_restore, restore)
+        .action(preview_restore, async |ctx, input| {
+            let mut out = restore(ctx, input.clone()).await?;
+            match input["before"].as_str().unwrap_or("none") {
+                "none" => (),
+                "skip" => out["backup_before"] = Value::Null,
+                "invalid" => out["backup_before"] = json!({"action":"count","input":{}}),
+                mode => out["backup_before"] = json!({"action":"backup","input":{"mode":mode}}),
+            }
+            Ok(out)
+        })
         .action(apply_restore, restore)
         .action(preview_crash, |_, _| async {
             Ok(json!({"text":"回显插件将立即退出，同一进程中的其他任务也会失败。"}))
@@ -183,6 +195,9 @@ async fn backup(ctx: Context, input: Value) -> Result<Value, RpcError> {
 }
 
 async fn restore(ctx: Context, _: Value) -> Result<Value, RpcError> {
+    let before = ctx
+        .backup_before()
+        .map(|b| (b.id, b.summary["kind"] == "echo"));
     tokio::task::spawn_blocking(move || {
         let [a] = ctx.artifacts() else {
             return Err(invalid());
@@ -195,7 +210,7 @@ async fn restore(ctx: Context, _: Value) -> Result<Value, RpcError> {
         {
             return Err(invalid());
         }
-        Ok(json!({"text":"echo"}))
+        Ok(json!({"text":"echo","before":before}))
     })
     .await
     .map_err(|_| invalid())?

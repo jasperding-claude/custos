@@ -195,7 +195,10 @@ impl PluginHost {
         if *self.stop.borrow() {
             return Err(Error::Closed);
         }
-        if params.workspace.is_some() || !params.artifacts.is_empty() {
+        if params.workspace.is_some()
+            || !params.artifacts.is_empty()
+            || params.backup_before.is_some()
+        {
             return Err(Error::Unknown);
         }
         // 危险动作只能由任务引擎在确认和审计提交后入队。
@@ -255,6 +258,9 @@ impl PluginHost {
         }
         if !params.artifacts.is_empty() {
             obj["artifacts"] = serde_json::json!(params.artifacts);
+        }
+        if let Some(before) = &params.backup_before {
+            obj["backup_before"] = serde_json::json!(before);
         }
         obj["connection"] = params.connection.take();
         let mut message = custos_protocol::Message::Request {

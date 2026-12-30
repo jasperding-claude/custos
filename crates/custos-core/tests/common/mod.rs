@@ -35,6 +35,7 @@ pub fn params(task: &str, action: &str, input: Value) -> InvokeParams {
     InvokeParams {
         workspace: None,
         artifacts: vec![],
+        backup_before: None,
         task_id: task.into(),
         action: action.into(),
         input,

@@ -229,6 +229,7 @@ fn start(
         data_dir,
         workspace: p.workspace.map(Arc::from),
         artifacts: p.artifacts.into(),
+        backup_before: p.backup_before.map(Arc::new),
         connection: connection.map(Arc::new),
         task_id: Arc::from(p.task_id.as_str()),
         cancel: rx,
