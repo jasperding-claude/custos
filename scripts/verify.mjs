@@ -328,6 +328,40 @@ async function verifyConnections(mode) {
     }
     await test('first')
     if (!keychain) {
+      const complete = async ({ id }) => {
+        const task = await until(async () => {
+          const current = await api('tasks/' + id)
+          return current.ended_at && current
+        }, 90, '完成备份任务')
+        if (task.state !== 'succeeded') throw new Error('备份任务失败')
+        return task.result
+      }
+      const created = await complete(await api('tasks', 'POST', {
+        plugin, action: 'backup', input: {}, connection_id: saved.id,
+      }))
+      const item = 'backups/' + created.backup_id
+      await complete(await api(item + '/verify', 'POST'))
+      const file = 'http://127.0.0.1:' + port + '/api/' + item + '/files/0'
+      const download = (method, headers) => fetch(file, {
+        method, headers: { ...headers, authorization: 'Bearer ' + token },
+        signal: AbortSignal.timeout(30000),
+      })
+      const head = await download('HEAD', {})
+      const tag = head.headers.get('etag')
+      if (!head.ok || !tag) throw new Error('备份下载缺少校验标识')
+      const first = await download('GET', { range: 'bytes=0-5' })
+      const rest = await download('GET', { range: 'bytes=6-', 'if-range': tag })
+      if (first.status !== 206 || rest.status !== 206 ||
+          (await first.text()) + (await rest.text()) !== 'Custos echo backup')
+        throw new Error('备份断点续传失败')
+      const locked = await api(item, 'PATCH', { version: (await api(item)).version, locked: true })
+      if (!locked.locked) throw new Error('备份锁定失败')
+      await api(item, 'PATCH', { version: locked.version, locked: false })
+      await api(item, 'DELETE', { name: saved.name })
+      if ((await api('backups')).items.length) throw new Error('备份删除失败')
+      say('echo 备份、校验、断点续传、锁定和删除通过')
+    }
+    if (!keychain) {
       const edited = await api(route, 'PUT', {
         environment: 'test', name: 'edited', version: saved.version, config: { host: 'second' }, secrets: { password: replacement },
       })

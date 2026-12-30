@@ -9,6 +9,7 @@ use tempfile::NamedTempFile;
 
 pub struct Config {
     pub data: PathBuf,
+    pub backup_dir: Option<PathBuf>,
     pub plugins: PathBuf,
     pub port: u16,
     pub audit_days: u32,
@@ -19,11 +20,13 @@ impl Config {
     pub fn parse() -> Result<Self> {
         let (mut data, mut plugins, mut port) = (None, None, 0);
         let mut audit_days = custos_core::tasks::DEFAULT_AUDIT_DAYS;
+        let mut backup_dir = None;
         let mut key_store = None;
         let mut args = env::args_os().skip(1);
         while let Some(key) = args.next() {
             let value = args.next().ok_or("missing option value")?;
             match key.to_str() {
+                Some("--backup-dir") => backup_dir = Some(PathBuf::from(value)),
                 Some("--data-dir") => data = Some(PathBuf::from(value)),
                 Some("--plugin-dir") => plugins = Some(PathBuf::from(value)),
                 Some("--key-store") => {
@@ -43,7 +46,7 @@ impl Config {
                 Some("--port") => port = value.to_str().ok_or("invalid port")?.parse()?,
                 _ => {
                     return Err(
-                        "usage: custosd [--data-dir DIR] [--plugin-dir DIR] [--port PORT] [--audit-retention-days DAYS] [--key-store keychain|file]".into(),
+                        "usage: custosd [--data-dir DIR] [--backup-dir DIR] [--plugin-dir DIR] [--port PORT] [--audit-retention-days DAYS] [--key-store keychain|file]".into(),
                     );
                 }
             }
@@ -60,6 +63,7 @@ impl Config {
                 Some(false) => KeyStore::File(data.clone()),
                 None => KeyStore::default_for(data.clone()),
             },
+            backup_dir,
             data,
             plugins,
             audit_days,

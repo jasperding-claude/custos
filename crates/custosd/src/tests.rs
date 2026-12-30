@@ -341,6 +341,7 @@ fn private_files_and_ownership() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let data = tmp.path().join("data");
     let config = files::Config {
+        backup_dir: None,
         audit_days: custos_core::tasks::DEFAULT_AUDIT_DAYS,
         key_store: custos_platform::KeyStore::File(data.clone()),
         data: data.clone(),

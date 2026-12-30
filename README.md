@@ -30,6 +30,10 @@ open target/release/bundle/macos/Custos.app
 
 在 Linux 上编译需要 WebKitGTK 开发库（Debian、Ubuntu 为 `libwebkit2gtk-4.1-dev`）。
 
+## 备份文件
+
+备份默认保存在数据目录的 `backups/` 中，仅当前用户可读写，**目前未加密**，请注意保管含有业务数据的文件。可用 `custosd --backup-dir 目录` 指定其他位置，目录须为空或由 Custos 建立；更改后已有备份留在原处，仍可使用。
+
 ## 在真实机器上验证
 
 ```bash

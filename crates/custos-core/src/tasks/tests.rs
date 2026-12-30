@@ -9,6 +9,7 @@ type Inbox = mpsc::UnboundedReceiver<Command>;
 
 fn submission(plugin: &str) -> Submission {
     Submission {
+        backup_id: None,
         plugin: plugin.into(),
         version: "0.1.0".into(),
         action: "run".into(),
@@ -882,6 +883,8 @@ async fn damaged_or_missing_connection_fails_without_invoking_plugin() -> Test {
 async fn oversized_connection_error_omits_values() -> Test {
     let (host, mut rx) = connected()?;
     let p = InvokeParams {
+        workspace: None,
+        artifacts: vec![],
         action: "test_connection".into(),
         task_id: "large".into(),
         input: json!({}),
@@ -907,6 +910,8 @@ async fn plugin_receives_current_and_staged_values() -> Test {
         "staged":{"password":"future-password"}
     }))?;
     let params = InvokeParams {
+        workspace: None,
+        artifacts: vec![],
         task_id: "1".into(),
         action: "test_connection".into(),
         input: json!({}),

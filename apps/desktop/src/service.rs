@@ -350,6 +350,8 @@ impl Service {
             "GET" => Method::GET,
             "POST" => Method::POST,
             "PUT" => Method::PUT,
+            // 目前只有修改备份的备注与锁定使用。
+            "PATCH" if path.starts_with("backups/") => Method::PATCH,
             "DELETE" => Method::DELETE,
             _ => return Err(failure("invalid_request", "不支持的请求方法")),
         };
@@ -418,6 +420,13 @@ fn check(path: &str) -> Result<()> {
         s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || extra.contains(&b))
     };
+    // 通用转发会把响应全部读入内存，备份下载须等专用流式通道。
+    if matches!(
+        route.split('/').collect::<Vec<_>>().as_slice(),
+        ["backups", _, "files", _]
+    ) {
+        return Err(failure("invalid_request", "不允许的接口路径"));
+    }
     let first = route.split('/').next().unwrap_or_default();
     // 插件和视图编号允许内部的点，但绝不允许点路径段。
     let valid = |id: &str| {
@@ -459,6 +468,8 @@ mod tests {
             assert!(check(ok).is_ok(), "{ok}");
         }
         for bad in [
+            "backups/1/files/0",
+            "backups/2/files/1?x=1",
             "",
             "/plugins",
             "views/../shutdown",

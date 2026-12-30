@@ -88,6 +88,8 @@ impl Plugin {
 /// 每次调用独立的上下文。通知队列满时等待，处理函数结束后丢弃新通知。
 #[derive(Clone)]
 pub struct Context {
+    workspace: Option<Arc<str>>,
+    artifacts: Arc<[custos_protocol::Artifact]>,
     connection: Option<Arc<Connection>>,
     task_id: Arc<str>,
     cancel: watch::Receiver<bool>,
@@ -96,6 +98,14 @@ pub struct Context {
 }
 
 impl Context {
+    pub fn workspace(&self) -> Option<&std::path::Path> {
+        self.workspace.as_deref().map(std::path::Path::new)
+    }
+    /// 由核心校验的只读输入。
+    pub fn artifacts(&self) -> &[custos_protocol::Artifact] {
+        &self.artifacts
+    }
+
     /// 核心为实时查询分配独立编号，普通任务编号为十进制整数。
     pub fn is_view(&self) -> bool {
         self.task_id.starts_with(custos_protocol::VIEW_PREFIX)

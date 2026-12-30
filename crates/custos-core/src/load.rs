@@ -106,6 +106,15 @@ fn load(dir: &Path) -> io::Result<Plugin> {
                 action.input_schema
             )));
         }
+        if action.implements.as_deref() == Some("backup.restore/v1")
+            && (action.risk != custos_protocol::Risk::Dangerous
+                || action.preview.is_none()
+                || backup_field(&schema).is_none())
+        {
+            return Err(io::Error::other(
+                "backup.restore/v1 requires dangerous, preview and one integer custos-backup field",
+            ));
+        }
         let validator = jsonschema::draft202012::options()
             .build(&schema)
             .map_err(|e| {
@@ -235,4 +244,24 @@ fn sensitive_fields_are_top_level_strings() {
             matches!(result,Err(e) if e.to_string().contains(name)&&e.to_string().contains("writeOnly"))
         );
     }
+}
+
+pub(crate) fn backup_field(schema: &Value) -> Option<&str> {
+    fn count(v: &Value) -> usize {
+        match v {
+            Value::Object(map) => {
+                usize::from(v["format"] == "custos-backup") + map.values().map(count).sum::<usize>()
+            }
+            Value::Array(items) => items.iter().map(count).sum(),
+            _ => 0,
+        }
+    }
+    if count(schema) != 1 {
+        return None;
+    }
+    schema["properties"]
+        .as_object()?
+        .iter()
+        .find(|(_, v)| v["format"] == "custos-backup" && v["type"] == "integer")
+        .map(|(k, _)| k.as_str())
 }

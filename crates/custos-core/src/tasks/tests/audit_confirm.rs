@@ -71,7 +71,7 @@ async fn confirm_cases() -> Test {
         Duration::from_millis(300),
         Arc::new(KeyStore::File(dir.path().into())),
         365,
-        Arc::new(move || (w.load(SeqCst), t.load(SeqCst))),
+        (Arc::new(move || (w.load(SeqCst), t.load(SeqCst))), None),
     )
     .await?;
     let a = e.create_connection("test", input("prod")).await?.id;

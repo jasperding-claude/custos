@@ -168,3 +168,4 @@ pub use daemon::{Signals, default_data_dir, private_dir, private_log, read_token
 
 mod keys;
 pub use keys::{KeyError, KeyProvider, KeyStore, MasterKey};
+pub mod backup;

@@ -1,3 +1,4 @@
+mod backups;
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
@@ -78,6 +79,15 @@ pub fn router(
             "/api/info",
             get(|| async { Json(json!({"version":env!("CARGO_PKG_VERSION")})) }),
         )
+        .route("/api/backups", get(backups::list))
+        .route(
+            "/api/backups/{id}",
+            get(backups::detail)
+                .patch(backups::patch)
+                .delete(backups::delete),
+        )
+        .route("/api/backups/{id}/verify", post(backups::verify))
+        .route("/api/backups/{id}/files/{n}", get(backups::download))
         .route("/api/plugins", get(plugins))
         .route("/api/connections", get(connections).post(create_connection))
         .route(
@@ -136,6 +146,19 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let code = self.0.connection_code();
         match self.0 {
+            TaskError::BackupNotFound | TaskError::BackupMissing => {
+                error(Status::NOT_FOUND, "backup_not_found", &self.0.to_string())
+            }
+            TaskError::BackupBusy => error(Status::CONFLICT, "backup_busy", &self.0.to_string()),
+            TaskError::BackupLocked => {
+                error(Status::CONFLICT, "backup_locked", &self.0.to_string())
+            }
+            TaskError::BackupConflict => {
+                error(Status::CONFLICT, "backup_conflict", &self.0.to_string())
+            }
+            TaskError::BackupInvalid | TaskError::BackupUnavailable | TaskError::BackupIo => {
+                error(Status::CONFLICT, "backup_unavailable", &self.0.to_string())
+            }
             TaskError::ConfirmationRequired(detail) => failure(
                 Status::PRECONDITION_REQUIRED,
                 json!({"code":"confirmation_required","message":self.0.to_string(),"detail":detail}),

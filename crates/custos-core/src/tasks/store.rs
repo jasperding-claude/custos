@@ -5,6 +5,7 @@ use sqlx::{
 };
 
 pub(super) struct Store {
+    pub downloads: HashMap<i64, std::sync::Weak<()>>,
     pub db: SqliteConnection,
     pub clock: Clock,
     pub signal: watch::Sender<Status>,
@@ -19,6 +20,7 @@ impl Store {
                 SqliteConnectOptions::new()
                     .filename(path)
                     .journal_mode(SqliteJournalMode::Wal)
+                    .synchronous(sqlx::sqlite::SqliteSynchronous::Full)
                     .foreign_keys(true)
                     .busy_timeout(Duration::from_secs(5))
                     .disable_statement_logging(),
@@ -39,6 +41,7 @@ impl Store {
             include_str!("003.sql"),
             include_str!("004.sql"),
             include_str!("005.sql"),
+            include_str!("006.sql"),
         ];
         // 数据库由更新的版本创建时拒绝打开，避免破坏数据。
         let pending = usize::try_from(applied)
@@ -63,6 +66,7 @@ impl Store {
             .await?;
         Ok((
             Self {
+                downloads: HashMap::new(),
                 db,
                 clock: system_clock(),
                 signal: watch::channel(Status::Active).0,
@@ -110,6 +114,9 @@ impl Store {
 
     pub async fn insert(&mut self, s: &Submission) -> Result<Task> {
         let mut tx = self.db.begin().await?;
+        if let Some(id) = s.backup_id {
+            backups::check_reference(&mut tx, id, &s.plugin).await?;
+        }
         let (name, version) = connections::reference(&mut tx, &s.plugin, s.connection_id)
             .await?
             .unzip();
@@ -122,11 +129,11 @@ impl Store {
             Risk::Dangerous => "dangerous",
         };
         let row = sqlx::query(
-            "INSERT INTO tasks(plugin,plugin_version,action,input,connection_id,connection_name,transient,state,created_at,risk,connection_version,connection_test)
-             VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?) RETURNING *")
+            "INSERT INTO tasks(plugin,plugin_version,action,input,connection_id,connection_name,transient,state,created_at,risk,connection_version,connection_test,backup_id)
+             VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?,?) RETURNING *")
             .bind(&s.plugin).bind(&s.version).bind(&s.action).bind(s.input.to_string())
             .bind(s.connection_id).bind(name.as_deref().or_else(||s.transient.as_ref().map(|c|c.name.as_str())))
-            .bind(s.transient.is_some()).bind((self.clock)().0).bind(risk).bind(version).bind(s.test)
+            .bind(s.transient.is_some()).bind((self.clock)().0).bind(risk).bind(version).bind(s.test).bind(s.backup_id)
             .fetch_one(&mut *tx).await?;
         let task = detail(row)?;
         if let Some(id) = preview {
@@ -185,6 +192,9 @@ impl Store {
         .rows_affected()
             == 1;
         if changed {
+            if let Some(commit) = &end.backup {
+                commit.apply(&mut tx, id, now).await?;
+            }
             if end.state == "succeeded" {
                 sqlx::query("DELETE FROM preview_times WHERE tick<?")
                     .bind(tick - confirm::TTL)
@@ -262,6 +272,7 @@ fn summary(r: &SqliteRow) -> Result<TaskSummary> {
 
 fn detail(r: SqliteRow) -> Result<Task> {
     Ok(Task {
+        backup_id: r.try_get("backup_id")?,
         risk: r.try_get("risk")?,
         connection_version: r.try_get("connection_version")?,
         summary: summary(&r)?,

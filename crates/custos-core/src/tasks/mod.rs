@@ -1,4 +1,6 @@
 //! 持久化任务队列。时间戳为 Unix 毫秒，游标不包含当前位置。
+mod backups;
+pub use backups::{Backup, BackupPatch, Download};
 mod audit;
 pub use audit::{AuditEntry, AuditFilter, DEFAULT_AUDIT_DAYS};
 mod confirm;
@@ -32,6 +34,30 @@ pub use views::ViewResult;
 
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum TaskError {
+    #[error("备份目录必须为空或具有本服务的标识")]
+    BackupRoot,
+    #[error("备份目录不可用或备份状态不允许此操作")]
+    BackupUnavailable,
+    #[error("找不到备份或文件编号")]
+    BackupNotFound,
+    #[error("备份文件缺失")]
+    BackupMissing,
+    #[error("备份文件路径、类型、大小或 SHA-256 校验失败")]
+    BackupInvalid,
+    #[error("备份已锁定")]
+    BackupLocked,
+    #[error("备份正在使用或删除中")]
+    BackupBusy,
+    #[error("备份已被修改，请刷新后重试")]
+    BackupConflict,
+    #[error("备份空间不足，需要 {required} 字节，实际可用 {available} 字节")]
+    Space { required: u64, available: u64 },
+    #[error("备份磁盘空间已耗尽")]
+    DiskFull,
+    #[error("无法安全读写备份，请检查文件和权限")]
+    BackupIo,
+    #[error("备份操作已中止")]
+    BackupStopped,
     #[error("危险动作需要有效确认")]
     ConfirmationRequired(&'static str),
     #[error("实时查询超时")]
@@ -125,6 +151,8 @@ pub struct TaskSummary {
 #[derive(Serialize)]
 pub struct Task {
     #[serde(skip)]
+    backup_id: Option<i64>,
+    #[serde(skip)]
     risk: Option<String>,
     #[serde(skip)]
     connection_version: Option<i64>,
@@ -217,6 +245,7 @@ fn system_clock() -> Clock {
 }
 
 struct Submission {
+    backup_id: Option<i64>,
     plugin: String,
     version: String,
     action: String,
@@ -231,6 +260,7 @@ struct Submission {
 }
 
 enum Request {
+    Backup(i64, backups::Edit, oneshot::Sender<Result<Backup>>),
     Connection(connections::Edit, oneshot::Sender<Result<SavedConnection>>),
     Create(Box<Submission>, oneshot::Sender<Result<Task>>),
     Cancel(i64, oneshot::Sender<Result<()>>),
@@ -261,7 +291,7 @@ impl TaskEngine {
             retry_limit,
             Arc::new(KeyStore::default_for(dir)),
             DEFAULT_AUDIT_DAYS,
-            system_clock(),
+            (system_clock(), None),
         )
         .await
     }
@@ -282,6 +312,17 @@ impl TaskEngine {
         provider: Arc<dyn KeyProvider>,
         days: u32,
     ) -> Result<Self> {
+        Self::open_with_backups(path, host, concurrency, provider, days, None).await
+    }
+
+    pub async fn open_with_backups(
+        path: &Path,
+        host: Arc<PluginHost>,
+        concurrency: Option<usize>,
+        provider: Arc<dyn KeyProvider>,
+        days: u32,
+        backup_dir: Option<std::path::PathBuf>,
+    ) -> Result<Self> {
         Self::initialize(
             path,
             host,
@@ -289,7 +330,7 @@ impl TaskEngine {
             Duration::from_secs(30),
             provider,
             days,
-            system_clock(),
+            (system_clock(), backup_dir),
         )
         .await
     }
@@ -301,7 +342,7 @@ impl TaskEngine {
         retry_limit: Duration,
         provider: Arc<dyn KeyProvider>,
         days: u32,
-        clock: Clock,
+        (clock, backup_dir): (Clock, Option<std::path::PathBuf>),
     ) -> Result<Self> {
         let limit = concurrency.unwrap_or(4);
         if limit == 0 {
@@ -311,6 +352,10 @@ impl TaskEngine {
         store.clock = clock;
         store.cleanup(days).await?;
         store.recover().await?;
+        let internal = backup_dir.is_none();
+        let backup_dir =
+            backup_dir.unwrap_or_else(|| path.parent().unwrap_or(Path::new(".")).join("backups"));
+        let root = store.init_backups(backup_dir, internal).await?;
         let keys = Arc::new(crypto::Keys::new(&mut store.db, provider).await?);
         let (requests, inbox) = mpsc::channel(32);
         let (stop, closing) = watch::channel(false);
@@ -326,6 +371,7 @@ impl TaskEngine {
         };
         tokio::spawn(async move {
             let mut runner = Runner {
+                root,
                 keys,
                 transient: HashMap::new(),
                 host,
@@ -402,7 +448,9 @@ impl TaskEngine {
             .iter()
             .find(|a| a.id == action)
             .ok_or(TaskError::Unknown)?;
+        let backup_id = backups::reference(&self.host, plugin, action, &params.input)?;
         let submission = Submission {
+            backup_id,
             plugin: plugin.into(),
             version,
             action: params.action,
@@ -432,6 +480,8 @@ impl TaskEngine {
     ) -> Result<(String, InvokeParams)> {
         // 按最大编号预检编码长度，避免入队后才发现超限。
         let mut params = InvokeParams {
+            workspace: None,
+            artifacts: vec![],
             task_id: i64::MAX.to_string(),
             action: action.into(),
             input,
@@ -503,18 +553,21 @@ impl TaskEngine {
 
 type Outcome = std::result::Result<InvokeResult, Error>;
 enum Update {
+    Backup(i64, Box<End>),
     Ready(Box<Task>, Result<Box<connections::Snapshot>>),
     Batch(i64, Vec<Event>),
     Done(i64, Outcome),
 }
 
 struct Running {
+    cancel: watch::Sender<bool>,
     preparing: Option<tokio::task::AbortHandle>,
     plugin: String,
     cancelled: bool,
 }
 
 struct Runner {
+    root: backups::Root,
     keys: Arc<crypto::Keys>,
     transient: HashMap<i64, Box<Credentials>>,
     host: Arc<PluginHost>,
@@ -610,6 +663,7 @@ impl Runner {
                 _ = stop.changed(), if !closing => (),
                 _ = daily.tick(), if !closing => self.persist(async move |db|db.cleanup(days).await).await?,
                 Some(request) = inbox.recv(), if !closing => match request {
+                    Request::Backup(id,change,tx)=>{let _=tx.send(self.store.backup_edit(id,change).await);}
                     Request::Connection(change, tx) => {
                         let _ = tx.send(self.store.edit(change).await);
                     }
@@ -635,6 +689,10 @@ impl Runner {
                     }
                 },
                 Some(update) = stream.recv() => match update {
+                    Update::Backup(id,mut end)=>{
+                        if end.state=="cancelled" && closing && !self.active.get(&id).is_some_and(|t|t.cancelled){end.state="interrupted";}
+                        self.finish(id,*end).await?;
+                    }
                     Update::Ready(task, result) => {
                         let id = task.summary.id;
                         // 取消或关闭可能先于已经发出的准备结果到达。
@@ -660,11 +718,13 @@ impl Runner {
             }
             if !task.cancelled {
                 self.store.cancel_requested(id).await?;
-                if self
-                    .host
-                    .cancel(&task.plugin, &id.to_string())
-                    .await
-                    .is_err()
+                task.cancel.send_replace(true);
+                if task.plugin != backups::CORE
+                    && self
+                        .host
+                        .cancel(&task.plugin, &id.to_string())
+                        .await
+                        .is_err()
                 {
                     return Err(TaskError::Closed);
                 }
@@ -699,11 +759,15 @@ impl Runner {
         self.active.insert(
             id,
             Running {
+                cancel: watch::channel(false).0,
                 plugin: plugin.clone(),
                 cancelled: false,
                 preparing: None,
             },
         );
+        if plugin == backups::CORE {
+            return self.invoke(task, None, updates).await;
+        }
         if self
             .host
             .clients
@@ -799,10 +863,15 @@ impl Runner {
         data: Option<Box<Credentials>>,
         updates: mpsc::Sender<Update>,
     ) -> Result<()> {
+        if self.file_task(&task) {
+            return self.start_files(task, data, updates).await;
+        }
         let TaskSummary {
             id, plugin, action, ..
         } = task.summary;
         let params = InvokeParams {
+            workspace: None,
+            artifacts: vec![],
             task_id: id.to_string(),
             action,
             input: task.input,
@@ -818,7 +887,10 @@ impl Runner {
             }
             Err(e) => return self.complete(id, Err(e), false).await,
         };
-        tokio::spawn(relay(id, rx, reply, updates));
+        tokio::spawn(async move {
+            let outcome = relay(id, rx, reply, &updates).await;
+            let _ = updates.send(Update::Done(id, outcome)).await;
+        });
         Ok(())
     }
 
@@ -847,12 +919,12 @@ async fn relay(
     id: i64,
     mut rx: mpsc::Receiver<Event>,
     reply: oneshot::Receiver<Outcome>,
-    updates: mpsc::Sender<Update>,
-) {
+    updates: &mpsc::Sender<Update>,
+) -> Outcome {
     loop {
         let first = tokio::select! {
             e = rx.recv() => e,
-            _ = updates.closed() => return,
+            _ = updates.closed() => return Err(Error::Closed),
         };
         let Some(first) = first else { break };
         let mut batch = vec![first];
@@ -865,14 +937,14 @@ async fn relay(
             }
         }
         if updates.send(Update::Batch(id, batch)).await.is_err() {
-            return;
+            return Err(Error::Closed);
         }
     }
-    let outcome = reply.await.unwrap_or(Err(Error::Closed));
-    let _ = updates.send(Update::Done(id, outcome)).await;
+    reply.await.unwrap_or(Err(Error::Closed))
 }
 
 struct End {
+    backup: Option<backups::Commit>,
     state: &'static str,
     output: Option<Value>,
     error: Option<(String, String)>,
@@ -881,6 +953,7 @@ impl End {
     fn plain(state: &'static str) -> Self {
         Self {
             state,
+            backup: None,
             output: None,
             error: None,
         }

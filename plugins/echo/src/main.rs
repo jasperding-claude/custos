@@ -59,7 +59,7 @@ async fn test_connection(ctx: Context, input: Value) -> Result<Value, RpcError> 
     }
 }
 
-const ACTIONS: [&str; 7] = [
+const ACTIONS: [&str; 10] = [
     "crash_preview",
     "hang_preview",
     "echo",
@@ -67,6 +67,9 @@ const ACTIONS: [&str; 7] = [
     "crash",
     "hang",
     "test_connection",
+    "backup",
+    "restore_preview",
+    "restore",
 ];
 
 fn main() -> Result<(), custos_protocol::Error> {
@@ -78,6 +81,9 @@ fn main() -> Result<(), custos_protocol::Error> {
         crash,
         hang,
         test,
+        create,
+        preview_restore,
+        apply_restore,
     ] = ACTIONS;
     Plugin::new(ID, VERSION)
         .action(echo, |_, input| async move {
@@ -86,6 +92,9 @@ fn main() -> Result<(), custos_protocol::Error> {
         })
         .action(counter, count)
         .action(test, test_connection)
+        .action(create, backup)
+        .action(preview_restore, restore)
+        .action(apply_restore, restore)
         .action(preview_crash, |_, _| async {
             Ok(json!({"text":"回显插件将立即退出，同一进程中的其他任务也会失败。"}))
         })
@@ -121,4 +130,73 @@ fn manifest_matches_registration() -> Result<(), Box<dyn std::error::Error>> {
     registered.sort();
     assert_eq!(names, registered);
     Ok(())
+}
+
+mod platform {
+    #[cfg(unix)]
+    pub use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    pub use std::os::windows::fs::symlink_file as symlink;
+}
+const DATA: &[u8] = b"Custos echo backup";
+const SUM: &str = "0be0555378b109608395c1d3f6af7e5f064ccb6f323234dde78013209a207d14";
+
+fn io_error(e: std::io::Error) -> RpcError {
+    RpcError {
+        code: code::EXECUTION_FAILED,
+        message: if e.kind() == std::io::ErrorKind::StorageFull {
+            "备份磁盘空间已耗尽"
+        } else {
+            "Backup I/O failed"
+        }
+        .into(),
+        data: None,
+    }
+}
+async fn backup(ctx: Context, input: Value) -> Result<Value, RpcError> {
+    let dir = ctx.workspace().ok_or_else(invalid)?.to_owned();
+    let mode = input["mode"].as_str().unwrap_or("success").to_owned();
+    let wait = mode == "wait";
+    let output=tokio::task::spawn_blocking(move||{
+        use std::fs;
+        let mut name="echo.txt";
+        let path=dir.join(name);
+        fs::write(&path,DATA).map_err(io_error)?;
+        match mode.as_str(){
+            "fail"=>return Err(invalid()),
+            "disk_full"=>return Err(io_error(std::io::ErrorKind::StorageFull.into())),
+            "escape"=>name="../echo.txt",
+            "extra"=>fs::write(dir.join("extra"),DATA).map_err(io_error)?,
+            "hardlink"=>fs::hard_link(&path,dir.join("copy")).map_err(io_error)?,
+            "symlink"=>{fs::remove_file(&path).map_err(io_error)?; platform::symlink("../.owner",&path).map_err(io_error)?;}
+            _=>()
+        }
+        let sum=if mode=="mismatch"{"0".repeat(64)}else{SUM.into()};
+        Ok(json!({"text":"echo","summary":{"kind":"echo"},"artifacts":[{"path":name,"size":DATA.len(),"sha256":sum}]}))
+    }).await.map_err(|_|invalid())??;
+    if wait {
+        ctx.progress(None, "Waiting").await;
+        ctx.cancelled().await;
+        return Err(ctx.cancelled_error());
+    }
+    Ok(output)
+}
+
+async fn restore(ctx: Context, _: Value) -> Result<Value, RpcError> {
+    tokio::task::spawn_blocking(move || {
+        let [a] = ctx.artifacts() else {
+            return Err(invalid());
+        };
+        if a.summary["kind"] != "echo"
+            || a.sha256 != SUM
+            || a.size != DATA.len() as u64
+            || !std::path::Path::new(&a.path).is_absolute()
+            || std::fs::read(&a.path).map_err(io_error)? != DATA
+        {
+            return Err(invalid());
+        }
+        Ok(json!({"text":"echo"}))
+    })
+    .await
+    .map_err(|_| invalid())?
 }
