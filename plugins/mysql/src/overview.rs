@@ -91,18 +91,11 @@ fn size(bytes: u64) -> String {
     format!("{n:.1} TiB")
 }
 
-pub async fn overview(db: &mut Db) -> Result {
+pub async fn overview(db: &mut Db, live: bool) -> Result {
+    let mut metrics = Vec::new();
     let mut items = vec![item("版本", db.version.clone())];
-    for (label, need, part) in [
-        ("运行状态", "", 0),
-        ("复制状态", "REPLICATION CLIENT", 1),
-        ("数据库", "", 2),
-    ] {
-        let result = match part {
-            0 => status(db).await,
-            1 => replication(db).await,
-            _ => databases(db).await,
-        };
+    let parts = collect(live, db, &mut metrics).await;
+    for (label, need, result) in parts {
         match result {
             Ok(list) => items.extend(list),
             Err(e) => {
@@ -115,10 +108,87 @@ pub async fn overview(db: &mut Db) -> Result {
             }
         }
     }
-    Ok(json!({"items":items}))
+    Ok(json!({"items":items,"metrics":metrics}))
 }
 
-async fn status(db: &mut Db) -> Result<Vec<Value>> {
+trait Sections {
+    async fn query(
+        &mut self,
+        part: usize,
+        reopen: bool,
+        metrics: &mut Vec<Value>,
+    ) -> Result<Vec<Value>>;
+}
+impl Sections for Db {
+    async fn query(
+        &mut self,
+        part: usize,
+        reopen: bool,
+        metrics: &mut Vec<Value>,
+    ) -> Result<Vec<Value>> {
+        if reopen {
+            self.reopen().await?;
+        }
+        match part {
+            0 => status(self, metrics).await,
+            1 => replication(self).await,
+            _ => databases(self).await,
+        }
+    }
+}
+
+// 任务逐项收集，单项超时后换连接继续。实时视图由缓存层负责统计和断线重连。
+async fn collect(
+    live: bool,
+    db: &mut impl Sections,
+    metrics: &mut Vec<Value>,
+) -> Vec<(&'static str, &'static str, Result<Vec<Value>>)> {
+    let mut parts = Vec::new();
+    let mut reopen = false;
+    for (part, (label, need)) in [
+        ("运行状态", ""),
+        ("复制状态", "REPLICATION CLIENT"),
+        ("数据库", ""),
+    ]
+    .into_iter()
+    .enumerate()
+    .take(if live { 2 } else { 3 })
+    {
+        let result = db.query(part, reopen, metrics).await;
+        reopen = !live
+            && result
+                .as_ref()
+                .is_err_and(|e| matches!(e.reason, "timeout" | "connect_timeout" | "disconnected"));
+        parts.push((label, need, result));
+    }
+    parts
+}
+
+#[tokio::test]
+async fn timeout_does_not_skip_remaining_parts() {
+    struct Slow;
+    impl Sections for Slow {
+        async fn query(
+            &mut self,
+            part: usize,
+            reopen: bool,
+            _: &mut Vec<Value>,
+        ) -> Result<Vec<Value>> {
+            assert_eq!(reopen, part == 1);
+            if part == 0 {
+                Err(Fault::timeout())
+            } else {
+                Ok(vec![json!(part)])
+            }
+        }
+    }
+    let parts = collect(false, &mut Slow, &mut Vec::new()).await;
+    assert!(parts[0].2.is_err());
+    assert_eq!(parts[1].2.as_ref().ok(), Some(&vec![json!(1)]));
+    assert_eq!(parts[2].2.as_ref().ok(), Some(&vec![json!(2)]));
+}
+
+async fn status(db: &mut Db, metrics: &mut Vec<Value>) -> Result<Vec<Value>> {
     let mut map = HashMap::new();
     for sql in [
         "SHOW GLOBAL STATUS WHERE Variable_name IN ('Uptime','Threads_connected','Threads_running',\
@@ -135,6 +205,12 @@ async fn status(db: &mut Db) -> Result<Vec<Value>> {
     let number = |k: &str| map.get(k).and_then(|v| v.parse::<u64>().ok());
     let shown = |k: &str| map.get(k).map_or("未知", String::as_str);
     let connected = number("threads_connected").zip(number("max_connections"));
+    if let Some((n, max)) = connected {
+        metrics.push(json!({"title":"连接数","value":n,"unit":format!("/ {max}"),"tone":if n*5>max*4{"warn"}else{"ok"}}));
+    }
+    if let Some(n) = number("threads_running") {
+        metrics.push(json!({"title":"正在执行","value":n,"unit":"个"}));
+    }
     Ok(vec![
         item("运行时长", number("uptime").map_or("未知".into(), duration)),
         item(
@@ -220,7 +296,7 @@ async fn replication(db: &mut Db) -> Result<Vec<Value>> {
         .collect())
 }
 
-async fn databases(db: &mut Db) -> Result<Vec<Value>> {
+pub async fn databases(db: &mut Db) -> Result<Vec<Value>> {
     let sql = format!(
         "SELECT s.schema_name, COALESCE(SUM(t.data_length+t.index_length),0) bytes, COUNT(t.table_name)
          FROM information_schema.schemata s

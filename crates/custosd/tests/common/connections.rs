@@ -73,6 +73,19 @@ async fn credentials_through_http() -> Result {
     let tmp = tempfile::tempdir()?;
     let data = tmp.path();
     common::install(&data.join("plugins"), &build_echo()?)?;
+    let manifest = data.join("plugins/custos.echo/0.1.0/plugin.toml");
+    let source = tokio::fs::read_to_string(&manifest).await?;
+    tokio::fs::write(
+        manifest,
+        source
+            + r#"
+[[views]]
+id="live"
+title="实时"
+action="test_connection"
+"#,
+    )
+    .await?;
     timeout(Duration::from_secs(60), exercise(data)).await?
 }
 
@@ -117,6 +130,28 @@ async fn exercise(data: &Path) -> Result {
     assert_eq!(s.wait_task(1, "succeeded").await?["input"], json!({}));
     assert!(!data.join("master.key").exists());
     let saved = s.checked("POST", "connections", new.clone(), 201).await?;
+    assert_eq!(plugin["plugins"][0]["views"][0]["refresh"], 5);
+    for (view, input, status) in [
+        ("live", json!({}), 200),
+        ("live", json!({"mode":"fail"}), 502),
+        ("live", json!({"mode":"invalid"}), 422),
+        ("test_connection", json!({}), 404),
+        ("hang", json!({}), 404),
+    ] {
+        let reply = s
+            .checked(
+                "POST",
+                &format!("views/custos.echo/{view}"),
+                json!({"connection_id":1,"input":input}),
+                status,
+            )
+            .await?;
+        if status == 200 {
+            assert_eq!(reply["output"]["text"], "first");
+            assert_eq!(reply["events"][0]["kind"], "log");
+            assert_eq!(reply["events"][1]["payload"]["message"], "Connected");
+        }
+    }
     let mut another = new.clone();
     another["name"] = json!("  local  ");
     let conflict = s

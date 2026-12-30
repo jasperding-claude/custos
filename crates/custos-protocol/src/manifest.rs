@@ -11,6 +11,7 @@ pub struct Manifest {
     pub protocol: u32,
     pub entry: BTreeMap<String, String>,
     pub connection: Option<ConnectionSpec>,
+    pub views: Vec<View>,
     pub actions: Vec<Action>,
 }
 
@@ -22,7 +23,22 @@ struct RawManifest {
     protocol: u32,
     entry: BTreeMap<String, String>,
     connection: Option<ConnectionSpec>,
+    #[serde(default)]
+    views: Vec<View>,
     actions: Vec<Action>,
+}
+
+#[derive(Debug, Deserialize, serde::Serialize)]
+pub struct View {
+    pub id: String,
+    pub title: String,
+    pub action: String,
+    #[serde(default = "default_refresh")]
+    pub refresh: u32,
+}
+
+fn default_refresh() -> u32 {
+    5
 }
 
 #[derive(Debug, Deserialize)]
@@ -178,7 +194,31 @@ impl TryFrom<RawManifest> for Manifest {
                 )));
             }
         }
+        let mut ids = HashSet::new();
+        for (i, view) in raw.views.iter().enumerate() {
+            check_id(&format!("views[{i}].id"), &view.id)?;
+            if !ids.insert(&view.id) {
+                return Err(Error::InvalidManifest(format!(
+                    "views[{i}].id: duplicate view id"
+                )));
+            }
+            if !matches!(view.refresh, 0 | 2 | 5 | 15 | 30) {
+                return Err(Error::InvalidManifest(format!(
+                    "views[{i}].refresh: expected 0, 2, 5, 15 or 30"
+                )));
+            }
+            if !raw
+                .actions
+                .iter()
+                .any(|a| a.id == view.action && a.risk == Risk::Safe && a.connection)
+            {
+                return Err(Error::InvalidManifest(format!(
+                    "views[{i}].action: expected a safe connection action"
+                )));
+            }
+        }
         Ok(Self {
+            views: raw.views,
             connection: raw.connection,
             id: raw.id,
             name: raw.name,
@@ -188,4 +228,35 @@ impl TryFrom<RawManifest> for Manifest {
             actions: raw.actions,
         })
     }
+}
+
+#[test]
+fn view_constraints() -> Result<(), Error> {
+    let base = include_str!("../../../plugins/echo/plugin.toml");
+    let view = r#"
+[[views]]
+id="live"
+title="实时"
+action="test_connection"
+"#;
+    let parse = |suffix: &str| Manifest::parse(&format!("{base}{view}{suffix}"));
+    assert_eq!(parse("")?.views[0].refresh, 5);
+    assert!(parse(view).is_err());
+    for n in [-1, 1, 3, 31, 3600] {
+        assert!(parse(&format!("refresh={n}")).is_err());
+    }
+    for n in [0, 2, 5, 15, 30] {
+        assert!(parse(&format!("refresh={n}")).is_ok());
+    }
+    for action in ["unknown", "echo", "hang"] {
+        assert!(
+            Manifest::parse(&format!(
+                "{base}{}",
+                view.replace("test_connection", action)
+            ))
+            .is_err()
+        );
+    }
+    assert!(Manifest::parse(&format!("{base}{}", view.replace("live", "../bad"))).is_err());
+    Ok(())
 }

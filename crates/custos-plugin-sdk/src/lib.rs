@@ -96,6 +96,11 @@ pub struct Context {
 }
 
 impl Context {
+    /// 核心为实时查询分配独立编号，普通任务编号为十进制整数。
+    pub fn is_view(&self) -> bool {
+        self.task_id.starts_with(custos_protocol::VIEW_PREFIX)
+    }
+
     pub fn connection(&self) -> Option<&Connection> {
         self.connection.as_deref()
     }

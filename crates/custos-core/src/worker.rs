@@ -82,6 +82,7 @@ pub(super) async fn run(
 }
 
 struct Pending {
+    view: Option<tokio::sync::OwnedSemaphorePermit>,
     redactor: super::redact::Redactor,
     task_id: String,
     events: mpsc::Sender<Event>,
@@ -324,6 +325,16 @@ impl Session {
     }
 
     fn invoke(&mut self, call: Call, tx: &Writer) {
+        // 已有视图在等取消确认时，不继续往可能卡死的进程堆积查询。
+        if call.view.is_some()
+            && self
+                .pending
+                .values()
+                .any(|p| p.view.is_some() && p.deadline.is_some())
+        {
+            let _ = call.reply.send(Err(Error::Backoff));
+            return;
+        }
         if call.reply.is_closed() {
             return;
         }
@@ -336,6 +347,7 @@ impl Session {
         self.pending.insert(
             id,
             Pending {
+                view: call.view,
                 redactor: call.redactor,
                 task_id: call.task_id,
                 events: call.events,

@@ -7,6 +7,7 @@
 //   --no-app 跳过桌面 App：先用测试版自动点击 App 窗口内的界面，
 //            再在 macOS 上构建正式版，检查连接、退出与重开
 //   --scan   额外探测本机所在网段（会向网段内所有地址发起连接，请先确认允许）
+//   --soak   连续刷新实时视图 10 分钟，确认记录与连接不累积（开发时使用）
 //   --keep   保留编译产物和测试浏览器，下次运行更快
 // 只读取本机信息并发起普通网络探测，不修改系统设置，不上传任何内容。
 import { randomUUID } from 'node:crypto'
@@ -32,8 +33,8 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 process.chdir(root)
 const flags = new Set(process.argv.slice(2))
 for (const flag of flags)
-  if (!['--quick', '--no-ui', '--no-app', '--scan', '--keep'].includes(flag)) {
-    console.error('未知参数：' + flag + '。可用：--quick --no-ui --no-app --scan --keep')
+  if (!['--quick', '--no-ui', '--no-app', '--scan', '--keep', '--soak'].includes(flag)) {
+    console.error('未知参数：' + flag + '。可用：--quick --no-ui --no-app --scan --keep --soak')
     process.exit(2)
   }
 
@@ -652,7 +653,69 @@ async function ui() {
       await page.getByText('缓冲池命中率').waitFor()
       await shot('9-实例概况')
       await page.goto(home)
-      await page.getByRole('treeitem', { name: '当前会话' }).click()
+      await page.getByRole('treeitem', { name: '概况', exact: true }).click()
+      await page.locator('.instance').getByText('缓冲池命中率').waitFor()
+      await page.locator('.instance').getByText('统计中', { exact: true }).waitFor()
+      await page.locator('.instance').getByText('大小统计时间').waitFor({ timeout: 45000 })
+      await shot('9-实时概况')
+      const { DatabaseSync } = await import('node:sqlite')
+      const store = new DatabaseSync(path.join(data, 'tasks.db'), { readOnly: true })
+      try {
+        const counts = () => JSON.stringify(store.prepare(
+          'SELECT (SELECT count(*) FROM tasks) t,(SELECT count(*) FROM events) e,(SELECT count(*) FROM audit) a',
+        ).get())
+        const before = counts()
+        const connections = page.locator('.metrics strong').first()
+        const baseline = await connections.innerText()
+        if (flags.has('--soak')) {
+          const minutes = (stamp) => (stamp === '刚刚' ? 0 : Number.parseInt(stamp))
+          let previous = 0
+          const start = Date.now()
+          let renewed = false
+          do {
+            const response = await page.waitForResponse(/\/api\/views\/[^/]+\/overview$/, { timeout: 45000 })
+            if (!response.ok() || before !== counts()) throw new Error('连续刷新时请求失败或持久化记录变化')
+            const { output } = await response.json()
+            if (output.metrics[0].value !== Number(baseline)) throw new Error('连续刷新时连接数变化')
+            const stamp = output.items.find((i) => i.label === '大小统计时间')?.value
+            // 首次显示统计时间已过去一个刷新周期，留出界面调度时间。
+            if (!stamp) continue
+            const reset = minutes(stamp) < previous
+            if (reset && Date.now() - start < 580000) throw new Error('大小统计缓存提前失效')
+            renewed ||= reset
+            previous = minutes(stamp)
+          } while (Date.now() - start < 600000 || (!renewed && Date.now() - start < 650000))
+          if (!renewed) throw new Error('大小统计缓存到期后没有更新')
+        }
+        await page.getByRole('treeitem', { name: '会话', exact: true }).click()
+        const live = page.locator('.live-grid')
+        await live.getByText('阻塞中', { exact: true }).waitFor()
+        const holder = live.locator('tbody tr', { hasText: 'batch' })
+        await live.locator('tbody tr', {hasText:'UPDATE orders'}).click()
+        await page.locator('.row-details').getByText(/UPDATE orders/).waitFor()
+        if (!/^(?:\d+:)?\d{2}:\d{2}$/.test(await live.locator('tbody tr[aria-selected="true"] td[data-label="时长"]').innerText()))
+          throw new Error('会话时长格式不符')
+        await shot('9-实时会话')
+        await page.getByLabel('刷新间隔').selectOption('2')
+        await holder.click({button:'right'})
+        await page.waitForResponse(/\/api\/views\/[^/]+\/sessions$/)
+        await page.getByRole('menuitem', { name: '终止会话' }).waitFor()
+        await shot('9-会话菜单')
+        await page.keyboard.press('Escape')
+        await page.getByLabel('刷新间隔').selectOption('0')
+        await page.getByLabel('筛选', {exact:true}).fill('batch')
+        if (await live.locator('tbody tr').count() !== 1 ||
+            await holder.getAttribute('aria-selected') !== 'true' || before !== counts())
+          throw new Error('刷新后筛选、选中行或持久化记录异常')
+        await page.getByRole('treeitem', {name:'锁等待',exact:true}).click()
+        await page.locator('.live-grid').getByText('shop.orders').waitFor()
+        await shot('9-实时锁等待')
+      } finally {
+        store.close()
+      }
+      await page.goto(home)
+      await page.locator('.action-link', { hasText: '当前会话' }).click()
+      await run()
       await state('成功')
       const row = page.locator('tbody tr', { hasText: 'batch' })
       if (!(await row.innerText()).includes(String(info.session))) throw new Error('会话编号不符')
@@ -681,6 +744,7 @@ async function ui() {
       await page.getByRole('button', { name: '预览影响' }).click()
       const confirm = page.getByLabel('确认名称')
       await confirm.waitFor()
+      await page.locator('dialog[open] .command').getByText('KILL CONNECTION ' + info.session + ';').waitFor()
       const execute = page.locator('dialog[open] form .danger')
       await confirm.fill('验证用')
       if (await execute.isEnabled()) throw new Error('名称不一致时仍可执行')

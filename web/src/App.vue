@@ -68,7 +68,7 @@ watch(
 const actions = computed(() =>
   tabs.value.filter(
     (t) =>
-      t.path.startsWith('/action/') &&
+      (t.path.startsWith('/action/') || t.path.startsWith('/views/')) &&
       (t === active.value || !t.cachedResult || recent.value.includes(cacheKey(t))),
   ),
 )

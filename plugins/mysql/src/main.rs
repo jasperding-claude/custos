@@ -1,8 +1,10 @@
-//! MySQL 插件。所有动作在自己的连接上执行，用后即关，不保留空闲连接。
+//! MySQL 插件。只为只读视图保留连接。
+mod cache;
 use client::{Db, Fault};
 use custos_plugin_sdk::{Context, Plugin};
 use custos_protocol::code;
 use serde_json::{Value, json};
+use std::sync::Arc;
 use tokio::time::Duration;
 mod client;
 mod overview;
@@ -20,7 +22,13 @@ fn item(label: &str, value: impl Into<Value>) -> Value {
 fn table(columns: &[(&str, &str)], rows: Vec<Value>, notes: Vec<String>) -> Value {
     let columns: Vec<_> = columns
         .iter()
-        .map(|(key, title)| json!({"key":key,"title":title}))
+        .map(|(key, title)| {
+            let mut column = json!({"key":key,"title":title});
+            if matches!(*key, "seconds" | "blocking_seconds") {
+                column["format"] = json!("duration");
+            }
+            column
+        })
         .collect();
     json!({"columns":columns,"rows":rows,"notes":notes})
 }
@@ -51,16 +59,34 @@ const ACTIONS: [&str; 6] = [
 ];
 
 async fn run(
+    cache: Arc<cache::Cache>,
     ctx: Context,
     name: &str,
     input: Value,
 ) -> std::result::Result<Value, custos_protocol::RpcError> {
+    if ctx.is_view()
+        && matches!(name, "overview" | "sessions" | "locks")
+        && let Some(id) = ctx.connection().and_then(|c| c.id)
+    {
+        return tokio::select! {
+            biased;
+            _=ctx.cancelled()=>Err(ctx.cancelled_error()),
+            result=tokio::time::timeout(Duration::from_secs(28),cache.query(&ctx,name,&input,id))=>Ok(result.map_err(|_|Fault::timeout())??),
+        };
+    }
     let work = async {
-        let mut db = Db::open(&ctx).await?;
+        let mut db = if name == "sessions" {
+            cache.open(&ctx).await?
+        } else {
+            Db::open(&ctx).await?
+        };
         let output = match name {
             "test_connection" => overview::test(&mut db).await,
-            "overview" => overview::overview(&mut db).await,
-            "sessions" => sessions::list(&mut db, &input).await,
+            "overview" => overview::overview(&mut db, false).await,
+            "sessions" => {
+                let own = cache.own(&db);
+                sessions::list(&mut db, &input, &own).await
+            }
             "locks" => sessions::locks(&mut db).await,
             "kill_session_preview" => sessions::preview(&mut db, &input).await,
             "kill_session" => return sessions::check(&mut db, &input).await.map(|s| (db, s)),
@@ -91,10 +117,12 @@ fn main() -> std::result::Result<(), custos_protocol::Error> {
         .enable_all()
         .build()?;
     let mut plugin = Plugin::new("custos.mysql", env!("CARGO_PKG_VERSION"));
+    let cache = Arc::new(cache::Cache::default());
     for name in ACTIONS {
+        let cache = cache.clone();
         let handle = rt.handle().clone();
         plugin = plugin.action(name, move |ctx, input| {
-            let job = handle.spawn(run(ctx, name, input));
+            let job = handle.spawn(run(cache.clone(), ctx, name, input));
             async move {
                 job.await.map_err(|_| custos_protocol::RpcError {
                     code: code::EXECUTION_FAILED,

@@ -36,7 +36,19 @@ export interface Action {
   result_view: string
   input_schema: Schema
 }
+export interface View {
+  id: string
+  title: string
+  action: string
+  refresh: number
+}
+export interface ViewResult {
+  output: unknown
+  events: Omit<Entry, 'id' | 'task_id'>[]
+  truncated: boolean
+}
 export interface Plugin {
+  views?: View[]
   id: string
   name: string
   version: string
@@ -160,8 +172,18 @@ export interface Observer {
   reset: () => void
 }
 export interface Transport {
+  view(
+    plugin: string,
+    view: string,
+    connection: number,
+    input: unknown,
+    signal: AbortSignal,
+  ): Promise<ViewResult>
   plugins(): Promise<Catalog>
-  tasks(before?: number, connection?: number): Promise<Page<Summary> & {running?: number; queued?: number}>
+  tasks(
+    before?: number,
+    connection?: number,
+  ): Promise<Page<Summary> & { running?: number; queued?: number }>
   task(id: number): Promise<Task>
   create(
     plugin: string,
@@ -191,7 +213,7 @@ export interface Transport {
   /** 测试已保存的连接。 */
   testConnection(id: number): Promise<Task>
   /** 测试尚未保存的内容。带 id 时，未填写的敏感字段取自该连接。 */
-  testDraft(draft: Omit<Draft, "environment">, id?: number): Promise<Task>
+  testDraft(draft: Omit<Draft, 'environment'>, id?: number): Promise<Task>
   audit(filter: AuditFilter): Promise<Page<AuditEntry>>
   subscribe(observer: Observer): () => void
 }

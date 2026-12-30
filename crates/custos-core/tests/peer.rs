@@ -338,6 +338,21 @@ fn main() -> Result {
     ] {
         install(root.path(), &exe, name, "0.1.0")?;
     }
+    let views = tempfile::tempdir()?;
+    for id in ["leaky", "partial", "burst_view"] {
+        let path = install(views.path(), &exe, id, "0.1.0")?.join("plugin.toml");
+        let source = std::fs::read_to_string(&path)?;
+        std::fs::write(
+            path,
+            source
+                + r#"
+[[views]]
+id="live"
+title="实时"
+action="test_connection"
+"#,
+        )?;
+    }
     let isolated = tempfile::tempdir()?;
     let timeout_dir = install(isolated.path(), &exe, "timeout", "0.1.0")?;
     let timeout_exe = timeout_dir.join(format!("plugin{}", env::consts::EXE_SUFFIX));
@@ -371,6 +386,7 @@ fn main() -> Result {
                     Err(Error::Startup)
                 ));
                 check_redaction(&host).await?;
+                check_views(views.path()).await?;
                 check(host).await
             })
             .await?
@@ -405,5 +421,67 @@ async fn check_redaction(host: &PluginHost) -> Result {
         }
     }
     assert_eq!(host.stderr("leaky"), Some(Vec::new()));
+    Ok(())
+}
+
+async fn check_views(root: &Path) -> Result {
+    use custos_core::tasks::{ConnectionInput, TaskEngine, TaskError};
+    let host = Arc::new(load(root).await?);
+    let engine = TaskEngine::open_with_keys(
+        &root.join("db"),
+        host.clone(),
+        None,
+        Arc::new(custos_platform::KeyStore::File(root.into())),
+    )
+    .await?;
+    let secret = "live-credential\\\"\n";
+    for name in ["leaky", "burst_view", "partial"] {
+        let saved = engine
+            .create_connection(
+                name,
+                ConnectionInput {
+                    name: name.into(),
+                    environment: Some("test".into()),
+                    config: json!({"host":"local"}),
+                    secrets: [(
+                        "password".into(),
+                        Some(custos_protocol::Secret::new(secret.into())),
+                    )]
+                    .into(),
+                },
+            )
+            .await?;
+        if name != "leaky" {
+            assert!(matches!(
+                engine
+                    .query_view("leaky", "live", saved.id, json!({}))
+                    .await,
+                Err(TaskError::ConnectionInvalid)
+            ));
+        }
+        let result = engine.query_view(name, "live", saved.id, json!({})).await;
+        match name {
+            "leaky" => {
+                let reply = result?;
+                assert!(!serde_json::to_string(&reply)?.contains("live-credential"));
+                assert_eq!(reply.events[0]["payload"]["message"], "log ***");
+                assert_eq!(reply.events[1]["payload"]["percent"], 42);
+                let failure = engine
+                    .query_view(name, "live", saved.id, json!({"mode":"fail"}))
+                    .await;
+                assert!(matches!(failure,Err(TaskError::ViewFailed(m)) if m=="***"));
+                assert_eq!(host.stderr(name), Some(Vec::new()));
+            }
+            "burst_view" => {
+                let reply = result?;
+                assert!(reply.truncated);
+                assert_eq!(reply.events.len(), 128);
+            }
+            _ => assert!(matches!(result, Err(TaskError::ViewFailed(_)))),
+        }
+    }
+    assert!(engine.list(None, 10).await?.is_empty());
+    assert_eq!(engine.max_event_id().await?, 0);
+    engine.shutdown().await?;
     Ok(())
 }

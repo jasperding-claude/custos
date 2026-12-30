@@ -3,6 +3,7 @@ import { computed, inject } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { tabKey, useWorkspace } from './workspace'
 import { useSession } from './session'
+import LiveView from './LiveView.vue'
 import ActionPage from './ActionPage.vue'
 import Connections from './Connections.vue'
 import StateLabel from './StateLabel.vue'
@@ -13,22 +14,34 @@ const session = useSession(),
 const tab = inject(tabKey, undefined)
 const position = useRouter().resolve(tab?.path ?? route.fullPath)
 const plugin = String(position.params.plugin ?? '')
+const view = computed(() =>
+  workspace.plugin(plugin)?.views?.find((v) => v.id === position.params.view),
+)
 const id = String(position.params.action ?? '')
-const action = computed(() => workspace.plugin(plugin)?.actions.find((a) => a.id === id))
+const action = computed(() =>
+  workspace.plugin(plugin)?.actions.find((a) => a.id === (view.value?.action ?? id)),
+)
 const failed = computed(() =>
   workspace.tasks.filter((t) => ['failed', 'interrupted'].includes(t.state)).slice(0, 8),
 )
 </script>
 <template>
+  <LiveView
+    v-if="view && action"
+    :plugin="plugin"
+    :view="view"
+    :action="action"
+    :connection="Number(position.params.id)"
+  />
   <ActionPage
-    v-if="action"
+    v-else-if="action"
     :plugin="plugin"
     :action="action"
     :connection="tab?.connection ?? (Number(position.query.connection) || undefined)"
     :preset="Number(position.query.preset) || undefined"
   />
   <p class="loading" v-else-if="!session.catalog">正在加载插件…</p>
-  <p v-else-if="id">未找到该动作，请检查插件是否已安装。</p>
+  <p v-else-if="id || position.params.view">未找到该动作，请检查插件是否已安装。</p>
   <template v-else>
     <p class="error" v-for="e in session.catalog.errors" :key="e.path">
       {{ e.path }} · {{ e.message }}

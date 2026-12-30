@@ -8,7 +8,7 @@ mod methods;
 mod rpc;
 
 pub use codec::{MessageReader, write_message};
-pub use manifest::{Action, ConnectionSpec, Manifest, ResultView, Risk};
+pub use manifest::{Action, ConnectionSpec, Manifest, ResultView, Risk, View};
 pub use methods::*;
 pub use rpc::{Id, Message, RpcError, code};
 
@@ -45,3 +45,6 @@ macro_rules! redacted_debug {
     )+};
 }
 use redacted_debug;
+
+/// 实时调用与持久化任务共用调用协议，编号使用独立前缀。
+pub const VIEW_PREFIX: &str = "view-";

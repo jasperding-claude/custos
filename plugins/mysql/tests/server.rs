@@ -18,6 +18,7 @@ struct Plugin {
     stdin: ChildStdin,
     lines: mpsc::Receiver<String>,
     next: u64,
+    live: bool,
 }
 
 impl Drop for Plugin {
@@ -56,6 +57,7 @@ impl Plugin {
             stdin,
             lines,
             next: 1,
+            live: false,
         };
         p.send(json!({"id":1,"method":"initialize","params":{"protocol_versions":[0],"core_version":"0","data_dir":".","locale":"zh-CN"}}))?;
         assert_eq!(p.read()?["result"]["plugin"]["id"], "custos.mysql");
@@ -75,10 +77,17 @@ impl Plugin {
         assert!(value["stderr"].is_null(), "{line}");
         Ok(value)
     }
+    fn task_id(&self) -> String {
+        if self.live {
+            format!("view-{}", self.next)
+        } else {
+            self.next.to_string()
+        }
+    }
     fn begin(&mut self, action: &str, input: Value, connection: &Value) -> Result {
         self.next += 1;
         let id = self.next;
-        self.send(json!({"id":id,"method":"action.invoke","params":{"action":action,"input":input,"task_id":id.to_string(),"connection":connection}}))
+        self.send(json!({"id":id,"method":"action.invoke","params":{"action":action,"input":input,"task_id":self.task_id(),"connection":connection}}))
     }
     fn end(&mut self) -> Result<(Outcome, String)> {
         let mut logs = String::new();
@@ -222,7 +231,9 @@ async fn real_server() -> Result {
     sessions(&mut env).await?;
     locks(&mut env).await?;
     kill(&mut env).await?;
-    cancel(&mut env).await
+    cancel(&mut env).await?;
+    unavailable_sizes(&mut env).await?;
+    retained(&mut env).await
 }
 
 fn login(env: &mut Env) -> Result {
@@ -390,7 +401,16 @@ async fn sessions(env: &mut Env) -> Result {
     assert_eq!(text.chars().count(), 202);
     assert!(text.starts_with("SELECT /*数") && text.ends_with("数 …"));
     assert_eq!(found[0]["truncated"], true);
-    assert!(!logs.contains("SELECT"), "语句写入了日志");
+    // 允许输出查询模板，禁止会话语句、绑定值和返回数据。
+    assert!(
+        logs.contains("SELECT id,user,host")
+            && logs.contains("user=?")
+            && logs.contains(" 行，")
+            && logs.contains(" ms")
+    );
+    for private in ["SELECT /*", "数数", "SLEEP(60)", "ops"] {
+        assert!(!logs.contains(private), "会话内容或参数写入了日志");
+    }
     for (input, hit) in [
         (json!({"min_seconds":100000}), false),
         (json!({"database":"shop"}), false),
@@ -417,6 +437,10 @@ async fn locks(env: &mut Env) -> Result {
     let c = connection(env.secure.port, "ops", PASSWORD, "preferred");
     let out = env.plugin.ok("locks", json!({}), &c)?;
     assert!(rows(&out).is_empty());
+    let mut idle = Vec::new();
+    for _ in 0..4 {
+        idle.push(connect(env.secure.port, "ops", PASSWORD).await?);
+    }
     let mut holder = connect(env.secure.port, "ops", PASSWORD).await?;
     holder.query_drop("BEGIN").await?;
     holder
@@ -442,9 +466,43 @@ async fn locks(env: &mut Env) -> Result {
     assert_eq!(found[0]["blocking_id"], blocking);
     assert_eq!(found[0]["blocking_user"], "ops");
     assert_eq!(found[0]["object"], "shop.orders");
+    let sessions = env.plugin.ok("sessions", json!({}), &c)?;
+    let list = rows(&sessions);
+    let parent = list
+        .iter()
+        .position(|r| r["id"] == blocking)
+        .ok_or("missing blocker")?;
+    let child = list
+        .iter()
+        .position(|r| r["id"] == waiting)
+        .ok_or("missing waiter")?;
+    assert!(parent < child);
+    assert_eq!(list[parent]["command"], "Sleep");
+    for input in [
+        json!({"limit":2}),
+        json!({"limit":1,"include_idle":false,"user":"missing","database":"absent","min_seconds":99999}),
+    ] {
+        let filtered = env.plugin.ok("sessions", input, &c)?;
+        let shown = rows(&filtered);
+        assert_eq!(shown[0]["id"], blocking);
+        assert_eq!(shown[1]["id"], waiting);
+        assert_eq!(shown[1]["level"], 1);
+        assert_eq!(filtered["metrics"][0], sessions["metrics"][0]);
+        assert!(
+            filtered["metrics"][0]["value"]
+                .as_u64()
+                .is_some_and(|v| v >= 8)
+        );
+        assert_eq!(filtered["metrics"][2]["value"], 1);
+        assert_eq!(filtered["columns"][5]["format"], "duration");
+    }
+    assert_eq!(list[parent]["level"], 0);
+    assert_eq!(list[child]["level"], 1);
+    assert_eq!(list[child]["tones"]["state"], "warn");
     assert!(found[0]["statement"].to_string().contains("UPDATE"));
     let limited = connection(env.secure.port, "limited", PASSWORD, "preferred");
     let denied = env.plugin.ok("locks", json!({}), &limited)?;
+    assert_eq!(denied["metrics"][0]["value"], "未知");
     assert!(denied["notes"].to_string().contains("PROCESS"), "{denied}");
     holder.query_drop("ROLLBACK").await?;
     task.await??;
@@ -518,6 +576,7 @@ async fn kill(env: &mut Env) -> Result {
     }
     let out = env.plugin.ok("kill_session_preview", good.clone(), &c)?;
     assert_eq!(field(&out, "会话编号"), id.to_string());
+    assert_eq!(out["command"], format!("KILL CONNECTION {id};"));
     assert!(
         field(&out, "未提交的事务").contains("已修改约 1 行"),
         "{out}"
@@ -546,13 +605,16 @@ async fn kill(env: &mut Env) -> Result {
 }
 
 async fn cancel(env: &mut Env) -> Result {
+    env.plugin.live = true;
+    let saved = connection(env.secure.port, "ops", PASSWORD, "preferred");
+    env.plugin.ok("sessions", json!({}), &saved)?;
     // 取消正在等待的登录，须立即结束；插件仍可继续使用。
     let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
     let c = connection(silent.local_addr()?.port(), "ops", PASSWORD, "preferred");
     env.plugin.begin("overview", json!({}), &c)?;
     let (_socket, _) = silent.accept()?;
     let start = Instant::now();
-    let id = env.plugin.next.to_string();
+    let id = env.plugin.task_id();
     env.plugin
         .send(json!({"method":"action.cancel","params":{"task_id":id}}))?;
     let error = env.plugin.end()?.0.err().ok_or("not cancelled")?;
@@ -560,10 +622,119 @@ async fn cancel(env: &mut Env) -> Result {
     assert!(start.elapsed() < Duration::from_secs(5));
     let c = connection(env.secure.port, "ops", PASSWORD, "preferred");
     env.plugin.ok("test_connection", json!({}), &c)?;
-    // 用后不留连接，只剩测试自己的一个。
+    // 同一编号换了配置并取消，旧连接和登录中的连接都不能保留。
     until(
         &mut env.admin,
         "SELECT COUNT(*)=1 FROM information_schema.processlist WHERE user IN ('ops','limited','sha2')",
     )
     .await
+}
+
+// 限制并发登录，让单独的统计连接失败。解除限制后仍应复用失败记录。
+async fn unavailable_sizes(env: &mut Env) -> Result {
+    let c = connection(env.plain.port, "limited", PASSWORD, "disabled");
+    let mut admin = connect(env.plain.port, "root", "").await?;
+    admin
+        .query_drop("ALTER USER limited@'%' WITH MAX_USER_CONNECTIONS 1")
+        .await?;
+    let p = &mut env.plugin;
+    p.live = true;
+    let out = p.ok("overview", json!({}), &c)?;
+    assert_eq!(field(&out, "数据库大小"), "统计中");
+    let deadline = Instant::now() + LIMIT;
+    let mut poll = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        poll.tick().await;
+        let out = p.ok("overview", json!({}), &c)?;
+        assert!(field(&out, "连接数").contains(" / "));
+        if field(&out, "数据库大小").contains("统计失败") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{out}");
+    }
+    admin
+        .query_drop("ALTER USER limited@'%' WITH MAX_USER_CONNECTIONS 0")
+        .await?;
+    let cached = p.ok("overview", json!({}), &c)?;
+    assert!(field(&cached, "数据库大小").contains("统计失败"));
+    Ok(())
+}
+
+async fn retained(env: &mut Env) -> Result {
+    let c = connection(env.secure.port, "ops", PASSWORD, "preferred");
+    let p = &mut env.plugin;
+    let sql = format!(
+        "SELECT id FROM information_schema.processlist WHERE user='ops' AND id<>{}",
+        env.admin.id()
+    );
+    p.live = true;
+    let pending = p.ok("overview", json!({}), &c)?;
+    assert_eq!(field(&pending, "数据库大小"), "统计中");
+    assert!(!field(&pending, "连接数").is_empty());
+    let mut poll = tokio::time::interval(Duration::from_millis(100));
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        poll.tick().await;
+        let out = p.ok("overview", json!({}), &c)?;
+        if !field(&out, "大小统计时间").is_empty() {
+            assert!(field(&out, "数据库 shop").contains("1 张表"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "{out}");
+    }
+    env.admin
+        .query_drop("CREATE TABLE shop.extra(n int)")
+        .await?;
+    p.live = false;
+    let fresh = p.ok("overview", json!({}), &c)?;
+    assert!(field(&fresh, "数据库 shop").contains("2 张表"));
+    p.live = true;
+    let cached = p.ok("overview", json!({}), &c)?;
+    assert!(field(&cached, "数据库 shop").contains("1 张表"));
+    for first in [true, false] {
+        p.begin("sessions", json!({}), &c)?;
+        let (out, logs) = p.end()?;
+        assert!(out.is_ok());
+        assert_eq!(logs.contains("user_privileges"), first);
+        assert_eq!(logs.contains("setup_instruments"), first);
+        assert!(!logs.contains("JOIN information_schema.innodb_trx"));
+        assert!(!logs.contains("JOIN performance_schema.metadata_locks"));
+    }
+    let first: u32 = env.admin.query_first(&sql).await?.ok_or("not retained")?;
+    let mut another = c.clone();
+    another["id"] = json!(2);
+    p.ok("locks", json!({}), &another)?;
+    let out = p.ok("sessions", json!({"user":"ops"}), &c)?;
+    assert_eq!(rows(&out).len(), 1);
+    assert_eq!(rows(&out)[0]["id"], env.admin.id());
+    p.live = false;
+    let out = p.ok("sessions", json!({"user":"ops"}), &c)?;
+    assert_eq!(rows(&out).len(), 1);
+    assert_eq!(rows(&out)[0]["id"], env.admin.id());
+    p.live = true;
+    let ids: Vec<u32> = env.admin.query(&sql).await?;
+    assert!(ids.len() == 2 && ids.contains(&first));
+    env.admin
+        .query_drop(format!("KILL CONNECTION {first}"))
+        .await?;
+    p.ok("sessions", json!({}), &c)?;
+    let new: Vec<u32> = env.admin.query(&sql).await?;
+    assert!(new.len() == 2 && !new.contains(&first));
+    let mut wrong = c.clone();
+    wrong["secrets"]["password"] = json!(WRONG);
+    p.fail("overview", json!({}), &wrong, "auth_failed")?;
+    p.ok("overview", json!({}), &c)?;
+    let start = Instant::now();
+    let mut poll = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        poll.tick().await;
+        if env.admin.query_first::<u32, _>(&sql).await?.is_none() {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(45) {
+            return Err("idle connections leaked".into());
+        }
+    }
+    assert!(start.elapsed() >= Duration::from_secs(29));
+    Ok(())
 }

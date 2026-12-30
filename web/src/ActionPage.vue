@@ -14,7 +14,7 @@ import Detail from './Detail.vue'
 import { ApiError, decode, pretty, type Action, type Confirm, type Saved, type Task } from './api'
 import { address, environments, brief, explain } from './connections'
 import { isGraph } from './topology'
-import { prepare, validate } from './schema'
+import { object, prepare, validate } from './schema'
 import { useSession } from './session'
 import Field from './Field.vue'
 import Presets from './Presets.vue'
@@ -199,11 +199,26 @@ const previewAction = computed(() =>
     .find((p) => p.id === props.plugin)
     ?.actions.find((a) => a.id === props.action.preview),
 )
+const command = computed(() => {
+  const task = preview.value?.task
+  const result = task?.state === 'succeeded' ? task.result : null
+  return object(result) && typeof result.command === 'string' ? result.command : ''
+})
+const copied = ref('')
+async function copyCommand() {
+  try {
+    await navigator.clipboard.writeText(command.value)
+    copied.value = '已复制'
+  } catch {
+    copied.value = '无法访问剪贴板，请手动复制'
+  }
+}
 const ready = computed(
   () => preview.value?.task?.state === 'succeeded' && typed.value === preview.value.name,
 )
 function discard() {
   confirmDialog.value?.close()
+  copied.value = ''
   round++
   preview.value = undefined
   typed.value = ''
@@ -446,6 +461,14 @@ async function fail(e: unknown) {
     </h2>
     <h3>{{ action.title }}</h3>
 
+    <template v-if="command">
+      <small>将执行</small>
+      <div class="command spread">
+        <code class="error">{{ command }}</code>
+        <button type="button" @click="copyCommand">⧉ 复制</button>
+        <small role="status">{{ copied }}</small>
+      </div>
+    </template>
     <Outcome :task="preview.task" :view="previewAction?.result_view" />
     <form v-if="preview.task.state === 'succeeded'" class="field" @submit.prevent="confirmed">
       <strong>请输入「{{ preview.name }}」以确认执行</strong>

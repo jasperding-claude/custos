@@ -33,8 +33,32 @@ async fn main() -> Result {
     }
     admin.query_drop("GRANT ALL ON *.* TO ops@'%'").await?;
     let version: Option<String> = admin.query_first("SELECT VERSION()").await?;
+    // 真实行锁等待，用于验证层级、详情和终止阻塞方后的清理。
+    admin.query_drop("CREATE DATABASE shop").await?;
+    admin
+        .query_drop("CREATE TABLE shop.orders(id INT PRIMARY KEY,n INT) ENGINE=InnoDB")
+        .await?;
+    admin
+        .query_drop("INSERT INTO shop.orders VALUES (1,0)")
+        .await?;
+    admin
+        .query_drop("GRANT SELECT,UPDATE ON shop.* TO batch@'%'")
+        .await?;
     admin.disconnect().await?;
-    let victim = Conn::new(opts("batch", &password)).await?;
+    let mut victim = Conn::new(opts("batch", &password)).await?;
+    victim.query_drop("USE shop").await?;
+    victim.query_drop("BEGIN").await?;
+    victim
+        .query_drop("UPDATE orders SET n=1 WHERE id=1")
+        .await?;
+    let mut waiter = Conn::new(opts("ops", &password)).await?;
+    waiter.query_drop("USE shop").await?;
+    waiter
+        .query_drop("SET SESSION innodb_lock_wait_timeout=900")
+        .await?;
+    tokio::spawn(async move {
+        let _ = waiter.query_drop("UPDATE orders SET n=2 WHERE id=1").await;
+    });
     println!(
         "{}",
         serde_json::json!({"port":server.port,"version":version,"session":victim.id()})

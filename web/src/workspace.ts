@@ -160,7 +160,7 @@ export function useTab() {
 }
 const key = 'custos.tabs'
 const allowed =
-  /^\/(?:connections(?:\/\d+)?|tasks(?:\/\d+)?|audit|action\/[a-z][a-z0-9._-]*\/[a-z][a-z0-9._-]*(?:\?(?:connection|preset)=\d+)?)?$/
+  /^\/(?:connections(?:\/\d+)?|tasks(?:\/\d+)?|audit|views\/[a-z][a-z0-9._-]*\/[a-z][a-z0-9._-]*\/\d+|action\/[a-z][a-z0-9._-]*\/[a-z][a-z0-9._-]*(?:\?(?:connection|preset)=\d+)?)?$/
 function restore(): Tab[] {
   try {
     const tabs: Tab[] = JSON.parse(read(key) ?? '[]')
@@ -275,7 +275,7 @@ export function useTabs() {
   onBeforeUnmount(persist)
   function owner(t: Tab) {
     const r = router.resolve(t.path)
-    if (r.path.startsWith('/connections/')) return Number(r.params.id)
+    if (r.params.view || r.path.startsWith('/connections/')) return Number(r.params.id)
     if (r.path.startsWith('/tasks/'))
       return (
         t.connection ??
@@ -287,6 +287,12 @@ export function useTabs() {
   function label(t: Tab) {
     const r = router.resolve(t.path),
       c = workspace.connection(owner(t))
+    if (r.params.view) {
+      const spec = workspace
+        .plugin(String(r.params.plugin))
+        ?.views?.find((v) => v.id === r.params.view)
+      return (c?.name ?? '#' + r.params.id) + ' · ' + (spec?.title ?? r.params.view)
+    }
     if (r.params.plugin) {
       const preset = Number(r.query.preset)
       if (preset)

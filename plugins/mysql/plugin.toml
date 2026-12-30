@@ -66,3 +66,21 @@ preview = "kill_session_preview"
 input_schema = "schemas/kill_session.json"
 result_view = "keyvalue"
 connection = true
+
+[[views]]
+id = "overview"
+title = "概况"
+action = "overview"
+refresh = 5
+
+[[views]]
+id = "sessions"
+title = "会话"
+action = "sessions"
+refresh = 5
+
+[[views]]
+id = "locks"
+title = "锁等待"
+action = "locks"
+refresh = 5
