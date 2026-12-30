@@ -9,7 +9,7 @@ mod jobs;
 use files::Location;
 pub(super) use files::Root;
 use jobs::Job;
-pub(super) use jobs::{CORE, Commit, check_reference, reference};
+pub(super) use jobs::{CORE, Commit, check_reference, completed, reference};
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(f)
@@ -31,6 +31,8 @@ pub struct Backup {
     pub summary: Value,
     pub verified_at: i64,
     pub verified: bool,
+    /// 最近一次实际恢复验证成功的时间。
+    pub tested_at: Option<i64>,
     pub status: &'static str,
     pub locked: bool,
     pub note: String,
@@ -45,7 +47,7 @@ pub struct Backup {
     #[serde(skip)]
     lease: Option<Arc<()>>,
 }
-const SELECT: &str = "SELECT b.*,r.marker,c.name AS current_name FROM backups b JOIN backup_roots r ON r.path=b.root LEFT JOIN connections c ON b.connection_id=c.id";
+const SELECT: &str = "SELECT b.*,r.marker,c.name AS current_name,EXISTS(SELECT 1 FROM tasks WHERE backup_before=b.id) AS automatic FROM backups b JOIN backup_roots r ON r.path=b.root LEFT JOIN connections c ON b.connection_id=c.id";
 fn location(r: &SqliteRow) -> Result<Location> {
     Ok(Location {
         root: Root {
@@ -71,6 +73,7 @@ impl Backup {
             summary: serde_json::from_str(r.try_get("summary")?)?,
             verified_at: r.try_get("verified_at")?,
             verified,
+            tested_at: r.try_get("tested_at")?,
             status: if r.try_get("deleting")? {
                 "deleting"
             } else if verified {
@@ -81,7 +84,11 @@ impl Backup {
             locked: r.try_get("locked")?,
             note: r.try_get("note")?,
             version: r.try_get("version")?,
-            source: "manual",
+            source: if r.try_get("automatic")? {
+                "before_change"
+            } else {
+                "manual"
+            },
             retain_until: None,
             encrypted: false,
             directory: None,
@@ -267,7 +274,7 @@ impl Store {
                     return Err(TaskError::ConfirmationRequired("name"));
                 }
                 if self.downloads.get(&id).and_then(Weak::upgrade).is_some() ||
-                  sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM tasks WHERE backup_id=? AND state IN ('queued','running'))").bind(id).fetch_one(&mut *tx).await?{
+                  sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM tasks WHERE (backup_id=?1 OR backup_before=?1) AND state IN ('queued','running'))").bind(id).fetch_one(&mut *tx).await?{
                     return Err(TaskError::BackupBusy)
                 }
                 sqlx::query("UPDATE backups SET deleting=1 WHERE id=?")

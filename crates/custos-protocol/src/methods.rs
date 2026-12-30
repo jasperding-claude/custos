@@ -40,6 +40,15 @@ pub struct InvokeParams {
     pub workspace: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<Artifact>,
+    /// 执行前自动备份的编号与摘要。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_before: Option<BackupBefore>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackupBefore {
+    pub id: i64,
+    pub summary: Value,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -109,6 +118,7 @@ pub enum LogLevel {
 
 crate::redacted_debug!(
     Artifact,
+    BackupBefore,
     InitializeParams,
     InvokeParams,
     InvokeResult,

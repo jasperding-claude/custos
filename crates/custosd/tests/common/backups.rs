@@ -116,6 +116,54 @@ async fn exercise_backups(data: &Path) -> Result {
     let task = s.checked("POST", "tasks", apply, 201).await?;
     s.wait_task(task["id"].as_i64().ok_or("restore")?, "succeeded")
         .await?;
+    let start = async |before: &str, status: u16| -> Result<Value> {
+        let mut request = restore("restore_preview");
+        request["input"]["before"] = json!(before);
+        let preview = s.checked("POST", "tasks", request.clone(), 201).await?;
+        let id = preview["id"].as_i64().ok_or("preview")?;
+        s.wait_task(id, "succeeded").await?;
+        request["action"] = json!("restore");
+        request["confirm"] = json!({"name":"local","preview_task":id});
+        s.checked("POST", "tasks", request, status).await
+    };
+    // 自动备份先完成，编号与摘要交给插件；失败时绝不执行。
+    let t = start("success", 201).await?;
+    let before = t["backup_before"].as_i64().ok_or("backup_before")?;
+    let t = s
+        .wait_task(t["id"].as_i64().ok_or("id")?, "succeeded")
+        .await?;
+    assert_eq!(t["result"]["before"], json!([before, true]));
+    let saved = s
+        .checked("GET", &format!("backups/{before}"), Value::Null, 200)
+        .await?;
+    assert_eq!(saved["source"], "before_change");
+    let t = start("fail", 201).await?;
+    s.wait_task(t["backup_before"].as_i64().ok_or("before")?, "failed")
+        .await?;
+    let t = s.wait_task(t["id"].as_i64().ok_or("id")?, "failed").await?;
+    assert_eq!(t["error_code"], "backup_before_failed");
+    let t = start("skip", 201).await?;
+    assert!(t.get("backup_before").is_none());
+    let t = s
+        .wait_task(t["id"].as_i64().ok_or("id")?, "succeeded")
+        .await?;
+    assert!(t["result"]["before"].is_null());
+    start("invalid", 409).await?;
+    for (event, count) in [("backup.before", 2), ("backup.skipped", 1)] {
+        let audit = s
+            .checked("GET", &format!("audit?event={event}"), Value::Null, 200)
+            .await?;
+        assert_eq!(audit["items"].as_array().map(Vec::len), Some(count));
+    }
+    // 只有实际恢复验证才更新该时间。
+    let tested = async || s.checked("GET", "backups/1", Value::Null, 200).await;
+    assert!(tested().await?["tested_at"].is_null());
+    let t = s
+        .checked("POST", "tasks", restore("test_backup"), 201)
+        .await?;
+    s.wait_task(t["id"].as_i64().ok_or("id")?, "succeeded")
+        .await?;
+    assert!(tested().await?["tested_at"].is_i64());
     for mode in [
         "fail",
         "escape",

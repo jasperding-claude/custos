@@ -8,8 +8,11 @@ use std::sync::Arc;
 use tokio::time::Duration;
 mod client;
 mod dump;
+mod feed;
+mod filter;
 mod grants;
 mod overview;
+mod restore;
 mod scan;
 mod sessions;
 mod tools;
@@ -53,7 +56,7 @@ fn duration(seconds: u64) -> String {
     }
 }
 
-const ACTIONS: [&str; 9] = [
+const ACTIONS: [&str; 14] = [
     "test_connection",
     "overview",
     "sessions",
@@ -63,6 +66,11 @@ const ACTIONS: [&str; 9] = [
     "check_tools",
     "backup",
     "export",
+    "restore_preview",
+    "restore",
+    "verify_backup",
+    "import_preview",
+    "import",
 ];
 
 async fn run(
@@ -87,6 +95,12 @@ async fn run(
         // 用时随数据量增长，不设总时限，由其自行处理取消。
         return Ok(dump::run(&ctx, name, &input).await?);
     }
+    match name {
+        "restore" => return Ok(restore::restore(&ctx, &input).await?),
+        "verify_backup" => return Ok(restore::verify(&ctx).await?),
+        "import" => return Ok(restore::import(&ctx, &input).await?),
+        _ => (),
+    }
     let work = async {
         let mut db = if name == "sessions" {
             cache.open(&ctx).await?
@@ -101,6 +115,8 @@ async fn run(
                 sessions::list(&mut db, &input, &own).await
             }
             "locks" => sessions::locks(&mut db).await,
+            "restore_preview" => restore::preview(&ctx, &mut db, &input).await,
+            "import_preview" => restore::import_preview(&ctx, &mut db, &input).await,
             "check_tools" => tools::check(&ctx, &db).await,
             "kill_session_preview" => sessions::preview(&mut db, &input).await,
             "kill_session" => return sessions::check(&mut db, &input).await.map(|s| (db, s)),

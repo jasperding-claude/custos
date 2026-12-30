@@ -414,15 +414,16 @@ await step('MySQL 插件', async () => {
     return ['跳过', '本机没有 mysqld，可设置 CUSTOS_TEST_MYSQLD 指定其路径']
   return '服务端版本 ' + (text.match(/testing against (\S+)/)?.[1] ?? '未知')
 })
-await step('MySQL 备份与导出', async () => {
+for (const [title, test] of [['MySQL 备份与导出', 'backup'], ['MySQL 恢复与导入', 'restore']])
+await step(title, async () => {
   const text = await command(
     'cargo',
-    ['test', '--locked', '-p', 'custos-mysql', '--test', 'backup', '--', '--nocapture'],
+    ['test', '--locked', '-p', 'custos-mysql', '--test', test, '--', '--nocapture'],
     { limit: 1800, show: /panicked|^Error/ },
   )
   const skipped = text.match(/^SKIPPED.*/m)?.[0]
   if (skipped)
-    return ['跳过', skipped.includes('mysqld not found') ? '本机没有 mysqld' : '本机没有可用的 mysqldump']
+    return ['跳过', skipped.includes('mysqld not found') ? '本机没有 mysqld' : '本机没有可用的客户端工具']
   return (
     '服务端 ' + (text.match(/testing against (\S+)/)?.[1] ?? '未知') +
     '，' + (text.match(/using (mysqldump \S+)/)?.[1] ?? '未知工具')
@@ -762,6 +763,7 @@ async function ui() {
         store.close()
       }
       await page.goto(home)
+      let backup
       await page.locator('.action-link', { hasText: '检查备份工具' }).click()
       await run()
       if (await until(async () => (await page.getByText('将使用', { exact: true }).count()) ? 'yes'
@@ -773,6 +775,14 @@ async function ui() {
         await page.getByText('备份大小', { exact: true }).waitFor()
         await page.getByText('1 张表，1 行', { exact: true }).waitFor()
         await shot('9-备份结果')
+        backup = await taskId()
+        await page.goto(home)
+        await page.locator('.action-link', { hasText: '恢复验证' }).click()
+        await fill('/backup_id', backup)
+        await run()
+        await state('成功', 60)
+        await page.getByText('可以恢复', { exact: true }).waitFor()
+        await shot('9-恢复验证')
       } else say('本机没有 mysqldump，未验证备份')
       await page.goto(home)
       await page.locator('.action-link', { hasText: '当前会话' }).click()
@@ -830,6 +840,22 @@ async function ui() {
       await until(async () => (await page.locator('tbody tr').count()) === 2, 10, '筛选审计')
       await page.locator('tbody tr', { hasText: '创建任务' }).waitFor()
       await shot('9-审计')
+      // 占用表的会话已终止，此时才能覆盖。
+      if (backup) {
+        // 覆盖原库：预览指出先备份，确认后先完成备份再恢复。
+        await page.goto(home)
+        await page.locator('.action-link', { hasText: /^恢复(?!验证)/ }).click()
+        await fill('/backup_id', backup)
+        await page.getByRole('button', { name: '预览影响' }).click()
+        await page.getByLabel('确认名称').waitFor()
+        await page.locator('dialog[open]').getByText(/执行前先备份 shop/).waitFor()
+        await page.getByLabel('确认名称').fill(name)
+        await shot('9-确认恢复')
+        await page.locator('dialog[open] form .danger').click()
+        await state('成功', 60)
+        await page.getByText('目标', { exact: true }).waitFor()
+        await shot('9-恢复结果')
+      }
       await page.goto(home)
       for (const label of ['删除', '确认删除'])
         await page.getByRole('button', { name: label, exact: true }).click()

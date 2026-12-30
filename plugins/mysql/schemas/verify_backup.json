@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "backup_id": {
+      "title": "备份",
+      "description": "备份编号。将恢复到当前服务端的临时库，核对后删除，期间占用与原数据相近的磁盘空间",
+      "type": "integer",
+      "minimum": 1,
+      "format": "custos-backup"
+    }
+  },
+  "required": ["backup_id"],
+  "additionalProperties": false
+}

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "path": {
+      "title": "文件",
+      "description": "运行 Custos 服务的机器上的绝对路径，扩展名为 .sql 或 .sql.gz",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "database": {
+      "title": "目标数据库",
+      "description": "执行时先切换到此库，不存在时自动新建。文件自行指明数据库时可留空",
+      "type": "string",
+      "maxLength": 64
+    },
+    "skip_backup": {
+      "title": "跳过自动备份",
+      "description": "默认在写入已有内容的数据库前先备份，备份失败则不继续。跳过后，被修改的内容无法找回",
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "required": ["path"],
+  "additionalProperties": false
+}

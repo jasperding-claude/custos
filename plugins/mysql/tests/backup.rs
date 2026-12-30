@@ -79,7 +79,7 @@ impl Env {
         let mut c = Command::new(program);
         c.args(["--no-defaults", "-h127.0.0.1", "-uroot", "--protocol=TCP"])
             .arg(format!("-P{}", self.target.port))
-            .arg("--default-character-set=utf8mb4");
+            .args(["--default-character-set=utf8mb4", "--comments"]);
         if let Some(d) = database {
             c.args(["--", d]);
         }
@@ -135,58 +135,6 @@ fn table<'a>(out: &'a Value, database: &str, name: &str) -> &'a Value {
         &find(&out["summary"]["databases"], database)["tables"],
         name,
     )
-}
-
-/// 库中全部内容的文本形式，用于比较。
-async fn snapshot(conn: &mut Conn, database: &str) -> Result<Vec<String>> {
-    let quoted = format!("`{}`", database.replace('`', "``"));
-    conn.query_drop(format!("USE {quoted}")).await?;
-    let mut all = vec![];
-    let mut show = vec![];
-    let names: Vec<(String, String)> = conn.query("SHOW FULL TABLES").await?;
-    for (name, _) in names {
-        let t = format!("`{}`", name.replace('`', "``"));
-        show.push(format!("SHOW CREATE TABLE {t}"));
-        show.push(format!("SELECT * FROM {t} ORDER BY 1"));
-    }
-    for (kind, column) in [
-        (
-            "TRIGGER",
-            "TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA",
-        ),
-        (
-            "EVENT",
-            "EVENT_NAME FROM information_schema.EVENTS WHERE EVENT_SCHEMA",
-        ),
-        (
-            "PROCEDURE",
-            "ROUTINE_NAME FROM information_schema.ROUTINES WHERE ROUTINE_TYPE='PROCEDURE' AND ROUTINE_SCHEMA",
-        ),
-        (
-            "FUNCTION",
-            "ROUTINE_NAME FROM information_schema.ROUTINES WHERE ROUTINE_TYPE='FUNCTION' AND ROUTINE_SCHEMA",
-        ),
-    ] {
-        let names: Vec<String> = conn
-            .query(format!("SELECT {column}=DATABASE() ORDER BY 1"))
-            .await?;
-        assert!(database != "shop" || !names.is_empty(), "{kind}");
-        show.extend(names.iter().map(|n| format!("SHOW CREATE {kind} `{n}`")));
-    }
-    for sql in show {
-        let rows: Vec<Row> = conn.query(&sql).await?;
-        for row in rows {
-            // 触发器的创建时间不随备份保留。
-            let trigger = sql.contains("TRIGGER");
-            let values: Vec<_> = row
-                .unwrap()
-                .into_iter()
-                .take(if trigger { 6 } else { 99 })
-                .collect();
-            all.push(format!("{sql} => {values:?}"));
-        }
-    }
-    Ok(all)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -361,7 +309,14 @@ async fn round_trip(env: &mut Env) -> Result {
     let mut target = connect(env.target.port, "root", "").await?;
     for name in ["shop", ODD] {
         let before = snapshot(&mut env.admin, name).await?;
-        assert_eq!(before, snapshot(&mut target, name).await?);
+        for kind in ["TRIGGER", "EVENT", "PROCEDURE", "FUNCTION"] {
+            let found = before
+                .iter()
+                .any(|s| s.starts_with(&format!("SHOW CREATE {kind}")));
+            assert_eq!(found, name == "shop", "{kind}");
+        }
+        let after = snapshot(&mut target, name).await?;
+        same(&before, &after)?;
     }
     // 名称须存在；系统自动生成的库不能备份。
     for bad in ["SHOP2", "sys", "Information_Schema", "--all-databases"] {

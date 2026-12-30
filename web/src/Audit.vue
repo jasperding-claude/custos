@@ -17,6 +17,8 @@ const events: Record<string, string> = {
   'connection.test': '测试连接',
   'secret.changed': '修改敏感字段',
   'preset.deleted': '删除已存配置',
+  'backup.before': '执行前自动备份',
+  'backup.skipped': '跳过自动备份',
   'backup.updated': '修改备份',
   'backup.delete_requested': '请求删除备份',
   'backup.deleted': '删除备份',

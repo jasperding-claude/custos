@@ -182,6 +182,11 @@ fn server(number: u16, state: &str) -> Fault {
             "permission_denied",
             "没有终止其他账号会话的权限，需要 CONNECTION_ADMIN 或 SUPER",
         ),
+        1007 => ("database_exists", "数据库已存在"),
+        1273 | 1115 => (
+            "charset_unsupported",
+            "服务端不支持备份所用的字符集或排序规则，可能来自更高版本",
+        ),
         3024 | 1969 | 1317 => return Fault::timeout(),
         1053 | 1927 => return disconnected(),
         _ => {
@@ -506,7 +511,7 @@ async fn ca(path: &str) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-fn numbers(version: &str) -> (u16, u16, u16) {
+pub fn numbers(version: &str) -> (u16, u16, u16) {
     let mut parts = version
         .split(|c: char| !c.is_ascii_digit())
         .map(|p| p.parse().unwrap_or(0));

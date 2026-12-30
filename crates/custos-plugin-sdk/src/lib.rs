@@ -91,6 +91,7 @@ pub struct Context {
     data_dir: Arc<str>,
     workspace: Option<Arc<str>>,
     artifacts: Arc<[custos_protocol::Artifact]>,
+    backup_before: Option<Arc<custos_protocol::BackupBefore>>,
     connection: Option<Arc<Connection>>,
     task_id: Arc<str>,
     cancel: watch::Receiver<bool>,
@@ -109,6 +110,10 @@ impl Context {
     /// 由核心校验的只读输入。
     pub fn artifacts(&self) -> &[custos_protocol::Artifact] {
         &self.artifacts
+    }
+    /// 核心在执行本动作之前完成的自动备份。
+    pub fn backup_before(&self) -> Option<&custos_protocol::BackupBefore> {
+        self.backup_before.as_deref()
     }
 
     /// 核心为实时查询分配独立编号，普通任务编号为十进制整数。

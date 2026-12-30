@@ -20,7 +20,7 @@ struct Grant {
 pub struct Grants(Vec<Grant>);
 
 /// 读取一个标识符，返回内容与剩余部分。
-fn identifier(s: &str) -> Option<(String, &str)> {
+pub fn identifier(s: &str) -> Option<(String, &str)> {
     let quote = s.chars().next()?;
     if quote == '*' {
         return Some(("*".into(), &s[1..]));

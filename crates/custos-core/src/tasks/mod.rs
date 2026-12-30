@@ -44,6 +44,8 @@ pub enum TaskError {
     BackupMissing,
     #[error("备份文件路径、类型、大小或 SHA-256 校验失败")]
     BackupInvalid,
+    #[error("预览结果中的自动备份无效")]
+    BackupBefore,
     #[error("备份已锁定")]
     BackupLocked,
     #[error("备份正在使用或删除中")]
@@ -150,6 +152,9 @@ pub struct TaskSummary {
 
 #[derive(Serialize)]
 pub struct Task {
+    /// 执行前自动备份的编号。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup_before: Option<i64>,
     #[serde(skip)]
     backup_id: Option<i64>,
     #[serde(skip)]
@@ -245,6 +250,10 @@ fn system_clock() -> Clock {
 }
 
 struct Submission {
+    /// 先行执行的备份。
+    before: Option<Box<Submission>>,
+    /// 预览指明了需要备份的内容，但用户选择跳过。
+    skipped: bool,
     backup_id: Option<i64>,
     plugin: String,
     version: String,
@@ -449,7 +458,16 @@ impl TaskEngine {
             .find(|a| a.id == action)
             .ok_or(TaskError::Unknown)?;
         let backup_id = backups::reference(&self.host, plugin, action, &params.input)?;
+        let preview = confirm.as_ref().and_then(|c| c.preview_task);
+        let (before, skipped) = match preview {
+            Some(preview) if spec.risk == Risk::Dangerous => {
+                self.backup_before(plugin, preview, id).await?
+            }
+            _ => (None, false),
+        };
         let submission = Submission {
+            before,
+            skipped,
             backup_id,
             plugin: plugin.into(),
             version,
@@ -482,6 +500,7 @@ impl TaskEngine {
         let mut params = InvokeParams {
             workspace: None,
             artifacts: vec![],
+            backup_before: None,
             task_id: i64::MAX.to_string(),
             action: action.into(),
             input,
@@ -560,6 +579,7 @@ enum Update {
 }
 
 struct Running {
+    before: Option<Box<custos_protocol::BackupBefore>>,
     cancel: watch::Sender<bool>,
     preparing: Option<tokio::task::AbortHandle>,
     plugin: String,
@@ -690,6 +710,8 @@ impl Runner {
                 },
                 Some(update) = stream.recv() => match update {
                     Update::Backup(id,mut end)=>{
+                        // 可能有任务在等待这次备份。
+                        queued = true;
                         if end.state=="cancelled" && closing && !self.active.get(&id).is_some_and(|t|t.cancelled){end.state="interrupted";}
                         self.finish(id,*end).await?;
                     }
@@ -756,10 +778,28 @@ impl Runner {
         let plugin = task.summary.plugin.clone();
         let saved = task.summary.connection_id;
         let data = self.transient.remove(&id);
+        let before = match task.backup_before {
+            Some(b) => match backups::completed(&mut self.store.db, b).await {
+                Ok(v) => Some(v),
+                Err(TaskError::Storage) => return Err(TaskError::Storage),
+                Err(_) => {
+                    let message = format!("执行前的自动备份（任务 #{b}）没有成功，因此没有执行");
+                    let end = End {
+                        error: Some(("backup_before_failed".into(), message)),
+                        ..End::plain("failed")
+                    };
+                    self.persist(async move |db| db.finish(id, "running", &end).await)
+                        .await?;
+                    return Ok(());
+                }
+            },
+            None => None,
+        };
         self.active.insert(
             id,
             Running {
                 cancel: watch::channel(false).0,
+                before: before.map(Box::new),
                 plugin: plugin.clone(),
                 cancelled: false,
                 preparing: None,
@@ -872,6 +912,7 @@ impl Runner {
         let params = InvokeParams {
             workspace: None,
             artifacts: vec![],
+            backup_before: self.before(id),
             task_id: id.to_string(),
             action,
             input: task.input,
@@ -899,7 +940,15 @@ impl Runner {
         self.finish(id, End::resolve(outcome, task.cancelled, closing))
             .await
     }
-    async fn finish(&mut self, id: i64, end: End) -> Result<()> {
+    fn before(&self, id: i64) -> Option<custos_protocol::BackupBefore> {
+        self.active.get(&id)?.before.as_deref().cloned()
+    }
+    async fn finish(&mut self, id: i64, mut end: End) -> Result<()> {
+        if let Some(b) = self.active.get(&id).and_then(|t| t.before.as_ref())
+            && let Some((_, message)) = &mut end.error
+        {
+            message.push_str(&format!("。执行前的自动备份编号为 {}", b.id));
+        }
         if !self
             .persist(async move |db| db.finish(id, "running", &end).await)
             .await?
