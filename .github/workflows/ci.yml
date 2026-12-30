@@ -1,0 +1,143 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# 只读权限，不使用任何密钥。来自外部分支的 PR 同样适用。
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # 仅改动文档时跳过其余检查。
+      - id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if git diff --name-only "$BASE...HEAD" | grep -qvE '^docs/|\.md$'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  rust:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-${{ matrix.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: rust-${{ matrix.os }}-
+      - name: Install system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --workspace --locked --no-fail-fast
+
+  mysql:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: mysql-${{ matrix.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: mysql-${{ matrix.os }}-
+      - name: Install MySQL (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install mysql@8.4
+          prefix=$(brew --prefix mysql@8.4)
+          echo "CUSTOS_TEST_MYSQLD=$prefix/bin/mysqld" >> "$GITHUB_ENV"
+          echo "CUSTOS_TEST_MYSQL_TOOLS=$prefix/bin" >> "$GITHUB_ENV"
+      - name: Install MySQL (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mysql-server-8.0 mysql-client-8.0
+          sudo systemctl stop mysql || true
+          # 系统的 AppArmor 规则只允许固定的数据目录，因此使用副本。
+          mkdir -p "$RUNNER_TEMP/mysql"
+          cp /usr/sbin/mysqld "$RUNNER_TEMP/mysql/"
+          echo "CUSTOS_TEST_MYSQLD=$RUNNER_TEMP/mysql/mysqld" >> "$GITHUB_ENV"
+          echo "CUSTOS_TEST_MYSQL_SHARE=/usr/share/mysql" >> "$GITHUB_ENV"
+          echo "CUSTOS_TEST_MYSQL_TOOLS=/usr/bin" >> "$GITHUB_ENV"
+      - name: Test against MySQL
+        run: |
+          set -o pipefail
+          cargo test --locked --no-fail-fast -p custos-mysql -- --nocapture 2>&1 | tee mysql.log
+          # 没有找到服务端或工具时测试会跳过，在这里视为失败。
+          ! grep -q SKIPPED mysql.log
+
+  web:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      # 版本以 mise.toml 为准。
+      - id: versions
+        working-directory: .
+        run: |
+          echo "node=$(sed -n 's/^node = "\(.*\)"/\1/p' mise.toml)" >> "$GITHUB_OUTPUT"
+          echo "pnpm=$(sed -n 's/^pnpm = "\(.*\)"/\1/p' mise.toml)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ steps.versions.outputs.node }}
+      - run: npm install -g pnpm@${{ steps.versions.outputs.pnpm }}
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
