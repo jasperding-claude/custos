@@ -95,3 +95,24 @@ export const send: Fetcher = async (path, init) => {
   return new Response(reply.body || null, { status: reply.status })
 }
 export const transport = createTransport(send)
+transport.download = async (id, index, signal) => {
+  signal.throwIfAborted()
+  const cancellation = new Channel<number>()
+  let key: number | undefined
+  function cancel() {
+    if (key !== undefined) void invoke('close_events', { id: key })
+  }
+  cancellation.onmessage = (value) => {
+    key = value
+    if (signal.aborted) cancel()
+  }
+  signal.addEventListener('abort', cancel, { once: true })
+  try {
+    await invoke('download_backup', { id, index, offset: -new Date().getTimezoneOffset(), cancellation })
+    return '文件已保存，SHA-256 校验通过'
+  } catch (e) {
+    throw new Error(failure(e).message)
+  } finally {
+    signal.removeEventListener('abort', cancel)
+  }
+}

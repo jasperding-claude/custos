@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
 
+import { capable } from './backups'
 import { environments, marker } from './connections'
 import { useWorkspace } from './workspace'
 const props = defineProps<{ path: string; owner?: number }>()
@@ -61,6 +62,10 @@ const items = computed(() => {
       for (const v of views) {
         const url = '/views/' + c.plugin + '/' + v.id + '/' + c.id
         out.push({ key: url, path: url, name: v.title, level: 3, parent: path })
+      }
+      if (capable(workspace.plugin(c.plugin))) {
+        const url = '/backups/' + c.id
+        out.push({ key: url, path: url, name: '备份与计划', level: 3, parent: path })
       }
       const more = workspace.actions.filter(
         ({ p, a }) => p.id === c.plugin && a.connection && !views.some((v) => v.action === a.id),

@@ -27,6 +27,7 @@ export interface Schema {
   maxItems?: number
 }
 export interface Action {
+  implements?: string | null
   id: string
   title: string
   risk: 'safe' | 'caution' | 'dangerous'
@@ -72,6 +73,7 @@ export interface Summary {
   ended_at: number | null
 }
 export interface Task extends Summary {
+  backup_before?: number
   input: unknown
   result: unknown
   error_code: string | null
@@ -172,6 +174,35 @@ export interface Observer {
   reset: () => void
 }
 export interface Transport {
+  backups(
+    before?: number,
+    connection?: number,
+    status?: string,
+  ): Promise<Page<Backup>>
+  backup(id: number): Promise<Backup>
+  patchBackup(
+    id: number,
+    version: number,
+    changes: { note?: string; locked?: boolean },
+  ): Promise<Backup>
+  deleteBackup(id: number, name: string): Promise<void>
+  verifyBackup(id: number): Promise<Task>
+  download(id: number, index: number, signal: AbortSignal): Promise<string>
+  schedules(): Promise<{ items: Schedule[] }>
+  previewSchedule(cron: string, zone: string): Promise<RulePreview>
+  createSchedule(
+    plugin: string,
+    action: string,
+    values: ScheduleInput,
+  ): Promise<Schedule>
+  updateSchedule(
+    id: number,
+    version: number,
+    values: ScheduleInput,
+  ): Promise<Schedule>
+  deleteSchedule(id: number, version: number): Promise<void>
+  runSchedule(id: number): Promise<Task>
+  runs(id: number, before?: number): Promise<Page<ScheduleRun>>
   view(
     plugin: string,
     view: string,
@@ -229,4 +260,70 @@ export class ApiError extends Error {
   ) {
     super(status === 401 ? '令牌无效，请重启服务并刷新' : message)
   }
+}
+
+export interface Backup {
+  id: number
+  plugin: string
+  action: string
+  connection_id: number | null
+  connection_name: string
+  current_connection_name: string | null
+  created_at: number
+  size: number
+  files: { path: string; size: number; sha256: string }[]
+  summary: unknown
+  verified: boolean
+  verified_at: number
+  tested_at: number | null
+  status: string
+  source: string
+  schedule_name: string | null
+  schedule_id: number | null
+  retain_until: number | null
+  locked: boolean
+  version: number
+  note: string
+  directory?: string
+  encrypted: boolean
+}
+export interface ScheduleRun {
+  id: number
+  kind: string
+  outcome: string
+  scheduled_at: number
+  until_at: number | null
+  created_at: number
+  task_id: number | null
+  state: string | null
+  detail: string | null
+}
+export interface ScheduleInput {
+  name: string
+  connection_id: number | null
+  input: unknown
+  cron: string
+  zone: string
+  enabled: boolean
+  catch_up: boolean
+  keep_count: number | null
+  keep_days: number | null
+}
+export interface Schedule extends ScheduleInput {
+  id: number
+  plugin: string
+  action: string
+  version: number
+  description: string
+  next_at: number | null
+  problem: { code: string; message: string } | null
+  failures: number
+  connection_name: string | null
+  last_run: ScheduleRun | null
+  updated_at: number
+}
+export interface RulePreview {
+  description: string
+  zone: string
+  next: number[]
 }

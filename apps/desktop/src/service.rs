@@ -1,4 +1,5 @@
 //! 发现、启动和停止 custosd，并转发对其接口的访问。令牌只存在于本模块。
+mod download;
 use crate::install;
 use futures_util::{Stream, StreamExt};
 use reqwest::{Client, Method, header::AUTHORIZATION};

@@ -68,12 +68,15 @@ watch(
 const actions = computed(() =>
   tabs.value.filter(
     (t) =>
-      (t.path.startsWith('/action/') || t.path.startsWith('/views/')) &&
+      (t.path.startsWith('/action/') ||
+        t.path.startsWith('/views/') ||
+        t.path.startsWith('/backups')) &&
       (t === active.value || !t.cachedResult || recent.value.includes(cacheKey(t))),
   ),
 )
 function refresh() {
-  if (actions.value.includes(active.value)) active.value.refresh = (active.value.refresh ?? 0) + 1
+  if (actions.value.includes(active.value) || active.value.path === '/')
+    active.value.refresh = (active.value.refresh ?? 0) + 1
   else revision.value++
   void session.refresh()
   void workspace.loadTasks()
@@ -139,6 +142,7 @@ onUnmounted(() => window.removeEventListener('keydown', shortcut))
     </button>
     <div class="buttons">
       <RouterLink class="button" to="/connections/new" aria-label="新连接">＋ 新连接</RouterLink>
+      <RouterLink class="button" to="/backups" aria-label="备份">备份</RouterLink>
       <button aria-label="刷新当前视图" title="刷新当前视图" @click="refresh">↻</button>
       <slot name="actions" />
     </div>

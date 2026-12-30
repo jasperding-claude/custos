@@ -60,7 +60,7 @@ function event(e: MouseEvent | KeyboardEvent) {
   select(row)
   if (e.type === 'click') return
   e.preventDefault()
-  const link = row.querySelector('a')
+  const link = row.querySelector<HTMLElement>('[data-detail],a')
   if (link && (e.type === 'dblclick' || (e instanceof KeyboardEvent && e.key === 'Enter')))
     return link.click()
   actions.value = Array.from(row.querySelectorAll<HTMLElement>('button,a'))
@@ -97,6 +97,7 @@ function invoke(action: HTMLElement) {
       <button
         v-for="(a, i) in actions"
         :key="i"
+        :disabled="a.matches(':disabled')"
         :class="{ danger: a.classList.contains('danger') }"
         @click="invoke(a)"
       >

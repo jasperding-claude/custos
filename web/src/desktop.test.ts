@@ -58,9 +58,7 @@ it('经命令转发请求，并保留服务端的错误', async () => {
 it('事件流断开后续传，取消订阅时释放连接', async () => {
   vi.useFakeTimers()
   core.invoke.mockImplementation(async (name: string) =>
-    name === 'open_events'
-      ? { status: 200, body: '', id: core.channels.length }
-      : undefined,
+    name === 'open_events' ? { status: 200, body: '', id: core.channels.length } : undefined,
   )
   const observer = { event: vi.fn(), reset: vi.fn(), status: vi.fn() }
   const stop = transport.subscribe(observer)
@@ -161,13 +159,7 @@ it('实时视图经转发器请求，断开时释放正在等待的 HTTP 请求'
     status: 200,
     body: '{"output":{},"events":[],"truncated":false}',
   })
-  const reply = transport.view(
-    'db.test',
-    'live',
-    1,
-    { n: 2 },
-    controller.signal,
-  )
+  const reply = transport.view('db.test', 'live', 1, { n: 2 }, controller.signal)
   expect(core.invoke).toHaveBeenCalledWith(
     'cancellable_api',
     expect.objectContaining({
@@ -183,4 +175,21 @@ it('实时视图经转发器请求，断开时释放正在等待的 HTTP 请求'
   channel.onmessage(3)
   expect(core.invoke).toHaveBeenCalledWith('close_events', { id: 3 })
   await reply
+})
+
+it('下载只传编号与取消通道，取消请求在通道建立后仍有效', async () => {
+  const controller = new AbortController()
+  core.invoke.mockImplementationOnce(async (_, args) => {
+    controller.abort()
+    args.cancellation.onmessage(42)
+    throw { message: '下载已取消' }
+  })
+  await expect(transport.download(7, 2, controller.signal)).rejects.toThrow('下载已取消')
+  expect(core.invoke).toHaveBeenNthCalledWith(1, 'download_backup', {
+    id: 7,
+    index: 2,
+    offset: -new Date().getTimezoneOffset(),
+    cancellation: core.channels[0],
+  })
+  expect(core.invoke).toHaveBeenNthCalledWith(2, 'close_events', { id: 42 })
 })

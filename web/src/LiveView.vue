@@ -198,7 +198,16 @@ watch(() => tab.refresh, refresh)
           :value="String(draft)"
           @input="draft = ($event.target as HTMLTextAreaElement).value"
         />
-        <Field v-else :schema="schema" path="" name="" required :errors="errors" v-model="draft" />
+        <Field
+          :plugin="plugin"
+          v-else
+          :schema="schema"
+          path=""
+          name=""
+          required
+          :errors="errors"
+          v-model="draft"
+        />
         <small class="error">{{ errors[''] }}</small><button>应用条件</button>
       </form>
       <p v-if="problem" role="alert" class="error">

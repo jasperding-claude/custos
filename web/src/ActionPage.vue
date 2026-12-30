@@ -103,6 +103,8 @@ async function list() {
     if (chosen.value && !target.value) {
       chosen.value = undefined
       problem.value = '原来的连接已删除，请重新选择'
+    } else if (!chosen.value && repeat?.connection_id === null) {
+      problem.value = '原来的连接已删除，请明确选择目标连接'
     } else if (!chosen.value && connections.value.length === 1)
       chosen.value = connections.value[0].id
   } catch (e) {
@@ -204,6 +206,14 @@ const command = computed(() => {
   const result = task?.state === 'succeeded' ? task.result : null
   return object(result) && typeof result.command === 'string' ? result.command : ''
 })
+const protection = computed(() => {
+  const output = preview.value?.task?.result
+  if (object(output) && Object.hasOwn(output, 'backup_before'))
+    return output.backup_before === null
+      ? '已选择跳过自动备份，被覆盖的内容可能无法找回'
+      : '执行前先自动备份，备份失败将停止执行'
+  return ''
+})
 const copied = ref('')
 async function copyCommand() {
   try {
@@ -286,6 +296,10 @@ onActivated(async () => {
     session.repeat = undefined
     discard()
     missing()
+    if (next.connection_id === null && props.action.connection) {
+      chosen.value = undefined
+      problem.value = '原来的连接已删除，请明确选择目标连接'
+    }
     load(next.input, next.connection_id ?? undefined)
     return
   }
@@ -404,6 +418,9 @@ async function fail(e: unknown) {
     已存配置不存在或已删除，请从左侧选择其他网络图或关闭此标签。
   </p>
   <form v-if="editing && !missingPreset" class="panel" @submit.prevent="submit">
+    <p class="warn" v-if="action.implements === 'backup.create/v1'">
+      备份文件未加密，可能包含敏感数据。
+    </p>
     <p v-if="schema?.title">{{ schema.title }}</p>
     <p v-if="raw && schema?.description">{{ schema.description }}</p>
     <p v-if="dangerous">此操作有风险，需先预览影响，再输入名称确认。</p>
@@ -435,7 +452,16 @@ async function fail(e: unknown) {
         @input="value = ($event.target as HTMLTextAreaElement).value"
       />
     </template>
-    <Field v-else v-model="value" :schema="schema" path="" name="" required :errors="errors" />
+    <Field
+      :plugin="plugin"
+      v-else
+      v-model="value"
+      :schema="schema"
+      path=""
+      name=""
+      required
+      :errors="errors"
+    />
     <p class="error" role="alert">{{ message }}</p>
     <button
       class="primary"
@@ -470,6 +496,10 @@ async function fail(e: unknown) {
       </div>
     </template>
     <Outcome :task="preview.task" :view="previewAction?.result_view" />
+    <p v-if="protection && preview.task.state === 'succeeded'" class="warn">{{ protection }}</p>
+    <p v-else-if="action.implements === 'backup.restore/v1' && preview.task.state === 'succeeded'">
+      没有已有内容会被覆盖，不需要自动备份
+    </p>
     <form v-if="preview.task.state === 'succeeded'" class="field" @submit.prevent="confirmed">
       <strong>请输入「{{ preview.name }}」以确认执行</strong>
       <small>预览 10 分钟内有效，修改参数或连接后须重新预览</small>

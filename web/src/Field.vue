@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BackupPicker from './BackupPicker.vue'
 import { type Schema, pretty } from './api'
 import { initial, pointer, type Fields } from './schema'
 import { computed, ref, watchEffect } from 'vue'
@@ -6,6 +7,7 @@ import { isTopology } from './schema'
 import type { Graph } from './topology'
 import TopologyView from './TopologyView.vue'
 const p = defineProps<{
+  plugin?: string
   schema: Schema
   path: string
   errors: Record<string, string>
@@ -47,8 +49,15 @@ watchEffect(() => {
     <small v-if="schema.description && !path.startsWith('/config/')">{{
       schema.description
     }}</small>
+    <BackupPicker
+      v-if="plugin && schema.format === 'custos-backup'"
+      :key="plugin"
+      :label="schema.title || name"
+      :plugin="plugin"
+      v-model="model"
+    />
     <TopologyView
-      v-if="isTopology(schema)"
+      v-else-if="isTopology(schema)"
       editable
       :graph="model as Graph"
       @update:graph="model = $event"
@@ -56,6 +65,7 @@ watchEffect(() => {
     <template v-else-if="schema.type === 'object'">
       <div v-if="groups[0].length" class="fields">
         <Field
+          :plugin="plugin"
           v-for="[key, child] in groups[0]"
           :key="key"
           v-model="fields[key]"
@@ -70,6 +80,7 @@ watchEffect(() => {
         <summary>高级选项</summary>
         <div class="fields">
           <Field
+            :plugin="plugin"
             v-for="[key, child] in groups[1]"
             :key="key"
             v-model="fields[key]"
@@ -85,6 +96,7 @@ watchEffect(() => {
     <template v-else-if="schema.type === 'array' && schema.items">
       <div class="row" v-for="(_, i) in rows" :key="i">
         <Field
+          :plugin="plugin"
           v-model="rows[i]"
           :name="'第 ' + (i + 1) + ' 行'"
           :schema="schema.items"
