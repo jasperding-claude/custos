@@ -63,6 +63,8 @@ impl From<Fault> for RpcError {
             | "cert_expired"
             | "ca_invalid" => code::CONNECTION_FAILED,
             "invalid_input" => code::INVALID_PARAMS,
+            "tool_missing" | "tool_incompatible" => code::TOOL_MISSING,
+            "cancelled" => code::CANCELLED,
             _ => code::EXECUTION_FAILED,
         };
         RpcError {
@@ -260,16 +262,7 @@ impl Db {
             .connection()
             .ok_or_else(|| Fault::new("invalid_input", "缺少连接"))?;
         let text = |k: &str| c.config[k].as_str().filter(|s| !s.is_empty());
-        let host = text("host")
-            .map(|h| h.trim().trim_start_matches('[').trim_end_matches(']'))
-            .ok_or_else(|| Fault::new("invalid_input", "缺少主机"))?;
-        let port = match c.config.get("port") {
-            None => 3306,
-            Some(p) => p
-                .as_u64()
-                .and_then(|p| u16::try_from(p).ok())
-                .ok_or_else(|| Fault::new("invalid_input", "端口不正确"))?,
-        };
+        let (host, port) = address(c)?;
         let mode = match text("tls").unwrap_or("preferred") {
             "preferred" => Tls::Preferred,
             "required" => Tls::Required,
@@ -460,6 +453,22 @@ impl Db {
             let _ = timeout(Duration::from_secs(1), conn.disconnect()).await;
         }
     }
+}
+
+pub fn address(c: &custos_plugin_sdk::Connection) -> Result<(&str, u16)> {
+    let host = c.config["host"]
+        .as_str()
+        .map(|h| h.trim().trim_start_matches('[').trim_end_matches(']'))
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| Fault::new("invalid_input", "缺少主机"))?;
+    let port = match c.config.get("port") {
+        None => 3306,
+        Some(p) => p
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .ok_or_else(|| Fault::new("invalid_input", "端口不正确"))?,
+    };
+    Ok((host, port))
 }
 
 async fn resolve(host: &str, port: u16) -> Result<Vec<IpAddr>> {

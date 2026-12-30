@@ -132,7 +132,7 @@ impl Job {
         let event = Event::Progress(custos_protocol::ProgressParams {
             task_id: self.id.to_string(),
             percent: Some(percent),
-            message: "SHA-256".into(),
+            message: "正在校验备份文件".into(),
         });
         self.updates
             .blocking_send(Update::Batch(self.id, vec![event]))

@@ -789,9 +789,12 @@ dependencies = [
  "custos-plugin-sdk",
  "custos-protocol",
  "custos-test-mysql",
+ "flate2",
  "mysql_async",
+ "ring",
  "rustls",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

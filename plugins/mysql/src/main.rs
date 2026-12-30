@@ -7,8 +7,12 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::time::Duration;
 mod client;
+mod dump;
+mod grants;
 mod overview;
+mod scan;
 mod sessions;
+mod tools;
 
 type Result<T = Value> = std::result::Result<T, Fault>;
 
@@ -49,13 +53,16 @@ fn duration(seconds: u64) -> String {
     }
 }
 
-const ACTIONS: [&str; 6] = [
+const ACTIONS: [&str; 9] = [
     "test_connection",
     "overview",
     "sessions",
     "locks",
     "kill_session_preview",
     "kill_session",
+    "check_tools",
+    "backup",
+    "export",
 ];
 
 async fn run(
@@ -64,6 +71,8 @@ async fn run(
     name: &str,
     input: Value,
 ) -> std::result::Result<Value, custos_protocol::RpcError> {
+    static CLEAN: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    CLEAN.get_or_init(|| tools::clean(&ctx)).await;
     if ctx.is_view()
         && matches!(name, "overview" | "sessions" | "locks")
         && let Some(id) = ctx.connection().and_then(|c| c.id)
@@ -73,6 +82,10 @@ async fn run(
             _=ctx.cancelled()=>Err(ctx.cancelled_error()),
             result=tokio::time::timeout(Duration::from_secs(28),cache.query(&ctx,name,&input,id))=>Ok(result.map_err(|_|Fault::timeout())??),
         };
+    }
+    if matches!(name, "backup" | "export") {
+        // 用时随数据量增长，不设总时限，由其自行处理取消。
+        return Ok(dump::run(&ctx, name, &input).await?);
     }
     let work = async {
         let mut db = if name == "sessions" {
@@ -88,6 +101,7 @@ async fn run(
                 sessions::list(&mut db, &input, &own).await
             }
             "locks" => sessions::locks(&mut db).await,
+            "check_tools" => tools::check(&ctx, &db).await,
             "kill_session_preview" => sessions::preview(&mut db, &input).await,
             "kill_session" => return sessions::check(&mut db, &input).await.map(|s| (db, s)),
             _ => Err(Fault::new("invalid_input", "未知动作")),
