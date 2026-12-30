@@ -64,7 +64,7 @@ pub async fn connect(
     addr: SocketAddr,
     limit: Duration,
 ) -> std::result::Result<TcpStream, &'static str> {
-    timeout(limit, TcpStream::connect(addr))
+    timeout(platform::patience(limit), TcpStream::connect(addr))
         .await
         .map_err(|_| "连接超时")?
         .map_err(|e| platform::reason(&e))

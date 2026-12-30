@@ -55,7 +55,7 @@ impl Server {
                 .checked("GET", &format!("tasks/{id}"), Value::Null, 200)
                 .await?;
             if !matches!(t["state"].as_str(), Some("queued" | "running")) {
-                assert_eq!(t["state"], state);
+                assert_eq!(t["state"], state, "{t}");
                 self.checked("GET", &format!("tasks/{id}/events"), Value::Null, 200)
                     .await?;
                 return Ok(t);

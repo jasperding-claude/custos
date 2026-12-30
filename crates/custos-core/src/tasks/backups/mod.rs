@@ -366,7 +366,7 @@ impl Store {
             if absolute.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
                 return Err(TaskError::BackupRoot);
             }
-            let path = absolute.canonicalize().unwrap_or(absolute);
+            let path = files::normalize(absolute);
             path.into_os_string()
                 .into_string()
                 .map_err(|_| TaskError::BackupRoot)

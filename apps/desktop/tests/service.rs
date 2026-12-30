@@ -6,7 +6,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 type Test<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -242,7 +242,7 @@ async fn start_failures() -> Test {
             Ok(())
         };
         write("#!/bin/sh\necho broken >&2\nexit 3\n")?;
-        let start = Instant::now();
+        let start = std::time::Instant::now();
         let result = service(60)?.start().await;
         assert!(matches!(result, Err(e) if e.message.contains("立即退出")));
         assert!(start.elapsed() < Duration::from_secs(30));
