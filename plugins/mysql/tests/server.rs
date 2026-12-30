@@ -1,152 +1,10 @@
 //! 对真实服务端运行每个动作。设置 CUSTOS_TEST_MYSQLD 可指定版本。
 use custos_test_mysql::{Certs, Result, Server, Template, find};
-use mysql_async::{Conn, OptsBuilder, prelude::Queryable};
+mod common;
+use common::*;
+use mysql_async::{Conn, prelude::Queryable};
 use serde_json::{Value, json};
-use std::{
-    io::{BufRead, BufReader, Write},
-    process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc,
-    time::{Duration, Instant},
-};
-
-const PASSWORD: &str = "T016-私密'\"\\pass";
-const WRONG: &str = "T016-wrong-secret";
-const LIMIT: Duration = Duration::from_secs(30);
-
-struct Plugin {
-    child: Child,
-    stdin: ChildStdin,
-    lines: mpsc::Receiver<String>,
-    next: u64,
-    live: bool,
-}
-
-impl Drop for Plugin {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-type Outcome = std::result::Result<Value, Value>;
-
-impl Plugin {
-    fn start() -> Result<Self> {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_custos-mysql"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let (tx, lines) = mpsc::channel();
-        let stdout = child.stdout.take().ok_or("stdout")?;
-        let stderr = child.stderr.take().ok_or("stderr")?;
-        let copy = tx.clone();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
-                let _ = tx.send(line);
-            }
-        });
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(|l| l.ok()) {
-                let _ = copy.send(json!({"stderr":line}).to_string());
-            }
-        });
-        let stdin = child.stdin.take().ok_or("stdin")?;
-        let mut p = Self {
-            child,
-            stdin,
-            lines,
-            next: 1,
-            live: false,
-        };
-        p.send(json!({"id":1,"method":"initialize","params":{"protocol_versions":[0],"core_version":"0","data_dir":".","locale":"zh-CN"}}))?;
-        assert_eq!(p.read()?["result"]["plugin"]["id"], "custos.mysql");
-        Ok(p)
-    }
-    fn send(&mut self, mut m: Value) -> Result {
-        m["jsonrpc"] = json!("2.0");
-        Ok(writeln!(self.stdin, "{m}")?)
-    }
-    fn read(&self) -> Result<Value> {
-        let line = self.lines.recv_timeout(LIMIT)?;
-        for secret in [PASSWORD, WRONG] {
-            let encoded = serde_json::to_string(secret)?;
-            assert!(!line.contains(encoded.trim_matches('"')), "密码泄漏");
-        }
-        let value: Value = serde_json::from_str(&line)?;
-        assert!(value["stderr"].is_null(), "{line}");
-        Ok(value)
-    }
-    fn task_id(&self) -> String {
-        if self.live {
-            format!("view-{}", self.next)
-        } else {
-            self.next.to_string()
-        }
-    }
-    fn begin(&mut self, action: &str, input: Value, connection: &Value) -> Result {
-        self.next += 1;
-        let id = self.next;
-        self.send(json!({"id":id,"method":"action.invoke","params":{"action":action,"input":input,"task_id":self.task_id(),"connection":connection}}))
-    }
-    fn end(&mut self) -> Result<(Outcome, String)> {
-        let mut logs = String::new();
-        loop {
-            let m = self.read()?;
-            if m["id"] == self.next {
-                let outcome = match m.get("result") {
-                    Some(r) => Ok(r["output"].clone()),
-                    None => Err(m["error"].clone()),
-                };
-                return Ok((outcome, logs));
-            }
-            logs += m["params"]["message"].as_str().unwrap_or_default();
-            logs.push('\n');
-        }
-    }
-    fn call(&mut self, action: &str, input: Value, connection: &Value) -> Result<Outcome> {
-        self.begin(action, input, connection)?;
-        Ok(self.end()?.0)
-    }
-    fn ok(&mut self, action: &str, input: Value, connection: &Value) -> Result<Value> {
-        self.call(action, input, connection)?
-            .map_err(|e| format!("{action}: {e}").into())
-    }
-    fn fail(&mut self, action: &str, input: Value, connection: &Value, reason: &str) -> Result {
-        match self.call(action, input, connection)? {
-            Err(e) if e["data"]["reason"] == reason => Ok(()),
-            other => Err(format!("{action}: expected {reason}, got {other:?}").into()),
-        }
-    }
-}
-
-fn connection(port: u16, user: &str, password: &str, tls: &str) -> Value {
-    json!({"id":1,"name":"t","config":{"host":"127.0.0.1","port":port,"user":user,"tls":tls},
-        "secrets":{"password":password},"staged":null})
-}
-
-/// 键值结果中某一项的内容。
-fn field(output: &Value, label: &str) -> String {
-    let items = output["items"].as_array().into_iter().flatten();
-    items
-        .filter(|i| i["label"] == label)
-        .map(|i| {
-            i["value"]
-                .as_str()
-                .map_or(i["value"].to_string(), str::to_owned)
-        })
-        .collect()
-}
-
-async fn connect(port: u16, user: &str, password: &str) -> Result<Conn> {
-    let opts = OptsBuilder::default()
-        .ip_or_hostname("127.0.0.1")
-        .tcp_port(port)
-        .prefer_socket(false)
-        .user(Some(user))
-        .pass(Some(password));
-    Ok(Conn::new(opts).await?)
-}
+use std::time::{Duration, Instant};
 
 /// 反复查询直到满足条件。
 async fn until(conn: &mut Conn, sql: &str) -> Result {
@@ -196,6 +54,11 @@ async fn real_server() -> Result {
             if plugin.starts_with("caching") && version.starts_with("5.7") {
                 continue;
             }
+            let plugin = if native(&version) {
+                plugin
+            } else {
+                "caching_sha2_password"
+            };
             // 每次使用独立语句，密码经参数绑定不可用，因此转义。
             let escaped = PASSWORD.replace('\\', "\\\\").replace('\'', "\\'");
             admin

@@ -189,11 +189,14 @@ impl Drop for Server {
 
 impl Certs {
     pub fn new() -> Result<Self> {
-        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
         let dir = tempfile::tempdir()?;
         let ca_key = KeyPair::generate()?;
         let mut ca = CertificateParams::new(Vec::new())?;
         ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        // 名称须与服务端证书不同，否则 OpenSSL 视其为自签证书。
+        ca.distinguished_name
+            .push(DnType::CommonName, "Custos test CA");
         fs::write(dir.path().join("ca.pem"), ca.self_signed(&ca_key)?.pem())?;
         let key = KeyPair::generate()?;
         let names = vec!["127.0.0.1".into(), "localhost".into()];

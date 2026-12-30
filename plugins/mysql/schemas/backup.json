@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "databases": {
+      "title": "数据库",
+      "description": "要备份的库名。留空时备份全部业务库",
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 64 },
+      "maxItems": 1000
+    },
+    "include_mysql": {
+      "title": "包含 mysql 系统库",
+      "description": "其中有账号与授权。恢复到其他服务端前须仔细确认",
+      "type": "boolean",
+      "default": false
+    },
+    "non_transactional": {
+      "title": "遇到非事务表时",
+      "description": "MyISAM 等表无法在不加锁时保证一致。stop：停止并列出这些表。continue：继续，这些表可能与其他表不一致。lock：备份期间锁住整个实例，所有写入都会等待",
+      "type": "string",
+      "enum": ["stop", "continue", "lock"],
+      "default": "stop"
+    }
+  },
+  "additionalProperties": false
+}

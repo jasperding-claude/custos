@@ -414,6 +414,20 @@ await step('MySQL 插件', async () => {
     return ['跳过', '本机没有 mysqld，可设置 CUSTOS_TEST_MYSQLD 指定其路径']
   return '服务端版本 ' + (text.match(/testing against (\S+)/)?.[1] ?? '未知')
 })
+await step('MySQL 备份与导出', async () => {
+  const text = await command(
+    'cargo',
+    ['test', '--locked', '-p', 'custos-mysql', '--test', 'backup', '--', '--nocapture'],
+    { limit: 1800, show: /panicked|^Error/ },
+  )
+  const skipped = text.match(/^SKIPPED.*/m)?.[0]
+  if (skipped)
+    return ['跳过', skipped.includes('mysqld not found') ? '本机没有 mysqld' : '本机没有可用的 mysqldump']
+  return (
+    '服务端 ' + (text.match(/testing against (\S+)/)?.[1] ?? '未知') +
+    '，' + (text.match(/using (mysqldump \S+)/)?.[1] ?? '未知工具')
+  )
+})
 
 let gateway
 await step('本机网络', async () => {
@@ -747,6 +761,19 @@ async function ui() {
       } finally {
         store.close()
       }
+      await page.goto(home)
+      await page.locator('.action-link', { hasText: '检查备份工具' }).click()
+      await run()
+      if (await until(async () => (await page.getByText('将使用', { exact: true }).count()) ? 'yes'
+        : (await page.getByText('没有找到 mysqldump').count()) && 'no', 30, '检查备份工具') === 'yes') {
+        await page.goto(home)
+        await page.locator('.action-link', { hasText: /^备份/ }).click()
+        await run()
+        await state('成功')
+        await page.getByText('备份大小', { exact: true }).waitFor()
+        await page.getByText('1 张表，1 行', { exact: true }).waitFor()
+        await shot('9-备份结果')
+      } else say('本机没有 mysqldump，未验证备份')
       await page.goto(home)
       await page.locator('.action-link', { hasText: '当前会话' }).click()
       await run()

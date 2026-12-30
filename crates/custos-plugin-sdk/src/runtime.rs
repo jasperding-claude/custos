@@ -98,7 +98,7 @@ impl Plugin {
         events: mpsc::Sender<Message>,
         running: &Arc<Running>,
     ) -> Result<Option<Id>, Error> {
-        let mut initialized = false;
+        let mut data_dir: Option<Arc<str>> = None;
 
         loop {
             let (id, name, params) = match reader.read().await {
@@ -108,7 +108,7 @@ impl Plugin {
                 Ok(None) => return Ok(None),
                 Ok(Some(Message::Request { id, method, params })) => (id, method, params),
                 Ok(Some(Message::Notification { method, params }))
-                    if initialized && method == method::ACTION_CANCEL =>
+                    if data_dir.is_some() && method == method::ACTION_CANCEL =>
                 {
                     if matches!(params, Some(Value::Object(_)))
                         && let Ok(cancel) =
@@ -127,7 +127,7 @@ impl Plugin {
             };
 
             let outcome = match name.as_str() {
-                method::INITIALIZE if initialized => {
+                method::INITIALIZE if data_dir.is_some() => {
                     failure(code::INVALID_REQUEST, "Already initialized")
                 }
                 method::INITIALIZE if !matches!(params, Some(Value::Object(_))) => {
@@ -139,8 +139,8 @@ impl Plugin {
                         Ok(p) if !p.protocol_versions.contains(&PROTOCOL_VERSION) => {
                             failure(code::INVALID_PARAMS, "Unsupported protocol version")
                         }
-                        Ok(_) => {
-                            initialized = true;
+                        Ok(p) => {
+                            data_dir = Some(p.data_dir.into());
                             Ok(json!(InitializeResult {
                                 protocol_version: PROTOCOL_VERSION,
                                 plugin: self.info.clone()
@@ -148,7 +148,7 @@ impl Plugin {
                         }
                     }
                 }
-                _ if !initialized => failure(code::INVALID_REQUEST, "Not initialized"),
+                _ if data_dir.is_none() => failure(code::INVALID_REQUEST, "Not initialized"),
                 method::SHUTDOWN
                     if params.is_none()
                         || params == Some(json!({}))
@@ -172,6 +172,7 @@ impl Plugin {
                                 id.clone(),
                                 p,
                                 connection,
+                                data_dir.clone().unwrap_or_default(),
                             ) {
                                 continue;
                             }
@@ -213,6 +214,7 @@ fn start(
     id: Id,
     p: InvokeParams,
     connection: Option<Connection>,
+    data_dir: Arc<str>,
 ) -> bool {
     let (cancel, rx) = watch::channel(false);
     {
@@ -224,6 +226,7 @@ fn start(
         entry.insert(cancel);
     }
     let ctx = Context {
+        data_dir,
         workspace: p.workspace.map(Arc::from),
         artifacts: p.artifacts.into(),
         connection: connection.map(Arc::new),

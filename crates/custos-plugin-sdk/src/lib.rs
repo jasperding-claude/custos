@@ -88,6 +88,7 @@ impl Plugin {
 /// 每次调用独立的上下文。通知队列满时等待，处理函数结束后丢弃新通知。
 #[derive(Clone)]
 pub struct Context {
+    data_dir: Arc<str>,
     workspace: Option<Arc<str>>,
     artifacts: Arc<[custos_protocol::Artifact]>,
     connection: Option<Arc<Connection>>,
@@ -98,6 +99,10 @@ pub struct Context {
 }
 
 impl Context {
+    /// 插件专用的数据目录，由核心创建，仅当前用户可访问。
+    pub fn data_dir(&self) -> &std::path::Path {
+        std::path::Path::new(&*self.data_dir)
+    }
     pub fn workspace(&self) -> Option<&std::path::Path> {
         self.workspace.as_deref().map(std::path::Path::new)
     }

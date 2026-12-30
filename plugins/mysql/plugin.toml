@@ -67,6 +67,33 @@ input_schema = "schemas/kill_session.json"
 result_view = "keyvalue"
 connection = true
 
+[[actions]]
+id = "check_tools"
+title = "检查备份工具"
+risk = "safe"
+input_schema = "schemas/none.json"
+result_view = "keyvalue"
+connection = true
+
+[[actions]]
+id = "backup"
+title = "备份"
+risk = "caution"
+implements = "backup.create/v1"
+input_schema = "schemas/backup.json"
+result_view = "keyvalue"
+mobile = true
+connection = true
+
+[[actions]]
+id = "export"
+title = "导出表"
+risk = "caution"
+implements = "backup.create/v1"
+input_schema = "schemas/export.json"
+result_view = "keyvalue"
+connection = true
+
 [[views]]
 id = "overview"
 title = "概况"
