@@ -49,6 +49,7 @@ export interface ViewResult {
   truncated: boolean
 }
 export interface Plugin {
+  metrics?: string | null
   views?: View[]
   id: string
   name: string
@@ -98,6 +99,7 @@ export type PresetContent = Pick<Preset, 'name' | 'plugin' | 'action' | 'input'>
 export type Environment = 'production' | 'test'
 export type CredentialSide = 'current' | 'staged'
 export interface Saved {
+  metrics_enabled?: boolean
   rotation_task?: number | null
   rotation_active?: boolean
   environment: Environment
@@ -116,6 +118,7 @@ export interface Saved {
   } | null
 }
 export interface Draft {
+  metrics_enabled?: boolean
   environment: Environment
   name: string
   plugin: string
@@ -176,7 +179,22 @@ export interface Observer {
   status: (s: Connection) => void
   reset: () => void
 }
+export interface Series {
+  id: string
+  title: string
+  unit: string
+  max: number | null
+  points: [number, number | null, boolean][]
+}
+export interface History {
+  now: number
+  waiting_unlock: boolean
+  auth_failed: boolean
+  failed: boolean
+  series: Series[]
+}
 export interface Transport {
+  metrics(id: number, hours: number, signal: AbortSignal): Promise<History>
   backups(
     before?: number,
     connection?: number,

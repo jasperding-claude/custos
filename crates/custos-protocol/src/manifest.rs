@@ -11,6 +11,7 @@ pub struct Manifest {
     pub protocol: u32,
     pub entry: BTreeMap<String, String>,
     pub connection: Option<ConnectionSpec>,
+    pub metrics: Option<String>,
     pub views: Vec<View>,
     pub actions: Vec<Action>,
 }
@@ -23,6 +24,7 @@ struct RawManifest {
     protocol: u32,
     entry: BTreeMap<String, String>,
     connection: Option<ConnectionSpec>,
+    metrics: Option<String>,
     #[serde(default)]
     views: Vec<View>,
     actions: Vec<Action>,
@@ -194,6 +196,16 @@ impl TryFrom<RawManifest> for Manifest {
                 )));
             }
         }
+        if let Some(id) = &raw.metrics
+            && !raw
+                .actions
+                .iter()
+                .any(|a| &a.id == id && a.connection && a.risk == Risk::Safe)
+        {
+            return Err(Error::InvalidManifest(
+                "metrics: expected a safe connection action".into(),
+            ));
+        }
         let mut ids = HashSet::new();
         for (i, view) in raw.views.iter().enumerate() {
             check_id(&format!("views[{i}].id"), &view.id)?;
@@ -218,6 +230,7 @@ impl TryFrom<RawManifest> for Manifest {
             }
         }
         Ok(Self {
+            metrics: raw.metrics,
             views: raw.views,
             connection: raw.connection,
             id: raw.id,
@@ -233,6 +246,17 @@ impl TryFrom<RawManifest> for Manifest {
 #[test]
 fn view_constraints() -> Result<(), Error> {
     let base = include_str!("../../../plugins/echo/plugin.toml");
+    for (id, valid) in [
+        ("test_connection", true),
+        ("echo", false),
+        ("crash", false),
+        ("missing", false),
+    ] {
+        assert_eq!(
+            Manifest::parse(&format!("metrics=\"{id}\"\n{base}")).is_ok(),
+            valid
+        );
+    }
     let view = r#"
 [[views]]
 id="live"

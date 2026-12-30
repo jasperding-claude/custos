@@ -440,6 +440,7 @@ async fn check_views(root: &Path) -> Result {
             .create_connection(
                 name,
                 ConnectionInput {
+                    metrics_enabled: None,
                     name: name.into(),
                     environment: Some("test".into()),
                     config: json!({"host":"local"}),

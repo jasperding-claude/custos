@@ -6,6 +6,7 @@ import { useTab, useWorkspace } from './workspace'
 import { useSession } from './session'
 import { explain } from './connections'
 import { capacity } from './history'
+import MetricCharts from './MetricCharts.vue'
 import Result from './Result.vue'
 import OutputPanel from './OutputPanel.vue'
 import Field from './Field.vue'
@@ -163,13 +164,22 @@ watch(() => tab.refresh, refresh)
       连接已删除或不适用于该插件，请从左侧选择其他连接。
     </p>
     <template v-else>
-      <div v-if="metrics.length" class="metrics">
+      <MetricCharts
+        v-if="saved?.metrics_enabled && workspace.plugin(plugin)?.metrics && action.result_view === 'keyvalue'"
+        :connection="saved"
+        :live="metrics"
+        :paused="!seconds"
+      />
+      <div v-else-if="metrics.length" class="metrics">
         <div v-for="m of metrics" :key="String(m.title)">
           <small>{{ m.title }}</small>
           <strong :data-tone="m.tone">{{ m.value }}</strong>
           <small class="mono">{{ m.unit }}</small>
         </div>
       </div>
+      <p v-if="saved && !saved.metrics_enabled && workspace.plugin(plugin)?.metrics && action.result_view === 'keyvalue'" class="muted">
+        指标采集已关闭，可在<RouterLink :to="'/connections/' + connection + '/edit'">编辑连接</RouterLink>时开启。
+      </p>
       <div class="tools live-tools">
         <template v-if="action.result_view === 'table'">
           <label

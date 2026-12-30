@@ -2,6 +2,7 @@ id = "custos.mysql"
 name = "MySQL"
 version = "0.1.0"
 protocol = 0
+metrics = "metrics"
 
 [entry]
 linux-x86_64 = "bin/custos-mysql"
@@ -13,6 +14,14 @@ windows-x86_64 = "bin/custos-mysql.exe"
 [connection]
 schema = "schemas/connection.json"
 test = "test_connection"
+
+[[actions]]
+id = "metrics"
+title = "采集指标"
+risk = "safe"
+input_schema = "schemas/none.json"
+result_view = "keyvalue"
+connection = true
 
 [[actions]]
 id = "test_connection"

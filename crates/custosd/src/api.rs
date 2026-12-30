@@ -97,6 +97,7 @@ pub fn router(
                 .put(update_connection)
                 .delete(delete_connection),
         )
+        .route("/api/connections/{id}/metrics", get(metrics))
         .route("/api/connections/{id}/test", post(test_saved))
         .route("/api/connections/{id}/rotate", post(rotate))
         .route("/api/connections/{id}/resolve", post(resolve))
@@ -209,6 +210,7 @@ impl IntoResponse for ApiError {
             TaskError::ViewFailed(_) => {
                 error(Status::BAD_GATEWAY, "view_failed", &self.0.to_string())
             }
+            TaskError::MetricsUnavailable => error(Status::SERVICE_UNAVAILABLE, code, "指标不可用"),
             TaskError::Unknown => error(Status::NOT_FOUND, "unknown_action", "插件或动作不存在"),
             TaskError::NotFound => error(Status::NOT_FOUND, "task_not_found", "任务不存在"),
             TaskError::Finished => error(Status::CONFLICT, "task_finished", "任务已结束"),
@@ -351,7 +353,7 @@ async fn plugins(State(app): State<Shared>) -> Json<Value> {
                     })
                 })
                 .collect();
-            json!({"views":p.views,"connection":p.connection.as_ref().map(|c|json!({"schema":app.host.connection_schema(&p.id),"test":c.test})),"id":p.id,"name":p.name,"version":p.version.to_string(),"actions":actions})
+            json!({"metrics":p.metrics,"views":p.views,"connection":p.connection.as_ref().map(|c|json!({"schema":app.host.connection_schema(&p.id),"test":c.test})),"id":p.id,"name":p.name,"version":p.version.to_string(),"actions":actions})
         })
         .collect();
     Json(json!({"plugins":plugins,"errors":app.errors}))
@@ -664,6 +666,7 @@ async fn events(State(app): State<Shared>, headers: HeaderMap) -> Reply<Response
 
 #[derive(Deserialize)]
 struct NewConnection {
+    metrics_enabled: Option<bool>,
     environment: Option<String>,
     id: Option<i64>,
     name: String,
@@ -677,6 +680,7 @@ impl NewConnection {
         (
             self.plugin,
             ConnectionInput {
+                metrics_enabled: self.metrics_enabled,
                 environment: self.environment,
                 name: self.name,
                 config: self.config,
@@ -689,6 +693,7 @@ impl NewConnection {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EditConnection {
+    metrics_enabled: Option<bool>,
     environment: Option<String>,
     version: i64,
     name: String,
@@ -697,6 +702,28 @@ struct EditConnection {
     secrets: SecretPatch,
 }
 
+#[derive(Deserialize)]
+struct RangeQuery {
+    hours: u16,
+}
+async fn metrics(
+    State(app): State<Shared>,
+    Path(id): Path<i64>,
+    Query(q): Query<RangeQuery>,
+) -> Reply<Response> {
+    if !matches!(q.hours, 1 | 24 | 168) {
+        return Ok(error(
+            Status::BAD_REQUEST,
+            "invalid_range",
+            "请选择 1 小时、24 小时或 7 天",
+        ));
+    }
+    Ok((
+        [("cache-control", "no-store")],
+        Json(app.engine.metrics(id, q.hours).await?),
+    )
+        .into_response())
+}
 async fn connections(State(app): State<Shared>) -> Reply<Json<Value>> {
     Ok(Json(json!({"items":app.engine.connections().await?})))
 }
@@ -719,6 +746,7 @@ async fn update_connection(
     Json(c): Json<EditConnection>,
 ) -> Reply<impl IntoResponse> {
     let input = ConnectionInput {
+        metrics_enabled: c.metrics_enabled,
         environment: c.environment,
         name: c.name,
         config: c.config,

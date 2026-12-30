@@ -645,7 +645,7 @@ mod tests {
             sqlx::query_scalar::<_, i64>("PRAGMA user_version")
                 .fetch_one(&pool)
                 .await?,
-            9
+            10
         );
         let unknown = root_path.join(".partial-unknown");
         tokio::task::spawn_blocking(move || fs::create_dir(unknown)).await??;

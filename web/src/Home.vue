@@ -81,6 +81,6 @@ const failed = computed(() =>
     <p class="muted" v-else>
       最近的任务中没有失败记录。<RouterLink to="/tasks">查看任务记录</RouterLink>
     </p>
-    <Connections />
+    <Connections overview />
   </template>
 </template>

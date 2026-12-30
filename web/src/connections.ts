@@ -24,7 +24,7 @@ export function split(schema: Schema) {
 /** 不含仅用于预览的动作，它们随对应的危险动作执行。 */
 export function visible(plugin: Plugin) {
   const previews = new Set(plugin.actions.map((a) => a.preview))
-  return plugin.actions.filter((a) => !previews.has(a.id))
+  return plugin.actions.filter((a) => !previews.has(a.id) && a.id !== plugin.metrics)
 }
 
 /** 按 schema 的顺序摘要必填字段，便于辨认连接。 */

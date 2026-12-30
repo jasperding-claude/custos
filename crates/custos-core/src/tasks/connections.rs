@@ -9,6 +9,7 @@ pub type SecretPatch = BTreeMap<String, Option<Secret>>;
 
 #[derive(Serialize)]
 pub struct SavedConnection {
+    pub metrics_enabled: bool,
     pub environment: String,
     pub id: i64,
     pub name: String,
@@ -32,6 +33,7 @@ pub struct LastTest {
 }
 
 pub struct ConnectionInput {
+    pub metrics_enabled: Option<bool>,
     /// 仅测试未保存的连接时可省略。
     pub environment: Option<String>,
     pub name: String,
@@ -51,6 +53,7 @@ impl ConnectionInput {
 
 pub(super) enum Edit {
     Save {
+        metrics_enabled: Option<bool>,
         environment: &'static str,
         plugin: String,
         version: Option<i64>,
@@ -195,6 +198,7 @@ pub(super) async fn reference(
 
 fn summary(row: SqliteRow) -> Result<SavedConnection> {
     Ok(SavedConnection {
+        metrics_enabled: row.try_get("metrics_enabled")?,
         environment: row.try_get("environment")?,
         id: row.try_get("id")?,
         plugin: row.try_get("plugin")?,
@@ -365,9 +369,10 @@ impl TaskEngine {
         input: ConnectionInput,
     ) -> Result<SavedConnection> {
         let environment = input.environment()?;
+        let metrics = input.metrics_enabled;
         let data = schema(&self.host, plugin)?.apply(None, input, Secrets::new())?;
         let fields = data.secrets.keys().cloned().collect();
-        self.save(plugin.into(), None, data, fields, environment)
+        self.save(plugin.into(), None, data, fields, environment, metrics)
             .await
     }
     pub async fn update_connection(
@@ -377,6 +382,7 @@ impl TaskEngine {
         input: ConnectionInput,
     ) -> Result<SavedConnection> {
         let environment = input.environment()?;
+        let metrics = input.metrics_enabled;
         let old = Snapshot::read(&mut *self.readers.acquire().await?, id).await?;
         if old.data.rotation_task.is_some() {
             return Err(TaskError::Pending);
@@ -388,8 +394,15 @@ impl TaskEngine {
         let secrets = old.decrypt(&self.keys).await?;
         let fields = input.secrets.keys().cloned().collect();
         let data = spec.apply(Some(id), input, secrets)?;
-        self.save(old.data.plugin, Some(version), data, fields, environment)
-            .await
+        self.save(
+            old.data.plugin,
+            Some(version),
+            data,
+            fields,
+            environment,
+            metrics,
+        )
+        .await
     }
     async fn save(
         &self,
@@ -398,6 +411,7 @@ impl TaskEngine {
         data: Credentials,
         fields: Vec<String>,
         environment: &'static str,
+        metrics_enabled: Option<bool>,
     ) -> Result<SavedConnection> {
         let key = if data.secrets.is_empty() {
             None
@@ -405,6 +419,7 @@ impl TaskEngine {
             Some(self.keys.get().await?)
         };
         self.edit(Edit::Save {
+            metrics_enabled,
             environment,
             plugin,
             version,
@@ -418,6 +433,16 @@ impl TaskEngine {
         self.edit(Edit::Delete { i: id, version }).await.map(drop)
     }
     async fn edit(&self, change: Edit) -> Result<SavedConnection> {
+        let target = match &change {
+            Edit::Save { data, .. } => data.id,
+            Edit::Delete { i, .. } => Some(*i),
+            Edit::Resolve { id, .. } => Some(*id),
+        };
+        let _lease = if let Some(id) = target {
+            Some(self.pause_collection(id).await?)
+        } else {
+            None
+        };
         let (tx, rx) = oneshot::channel();
         self.submit(Request::Connection(change, tx), rx).await?
     }
@@ -575,6 +600,7 @@ impl Store {
                 (existing.ok_or(TaskError::Storage)?, Vec::new())
             }
             Edit::Save {
+                metrics_enabled,
                 environment,
                 plugin,
                 data,
@@ -594,11 +620,12 @@ impl Store {
                 }
                 let id = if let Some(c) = existing {
                     sqlx::query(
-                        "UPDATE connections SET name=?,config=?,environment=?,version=version+1 WHERE id=?",
+                        "UPDATE connections SET name=?,config=?,environment=?,metrics_enabled=COALESCE(?,metrics_enabled),version=version+1 WHERE id=?",
                     )
                     .bind(data.name)
                     .bind(data.config.to_string())
                     .bind(environment)
+                    .bind(metrics_enabled)
                     .bind(c.id)
                     .execute(&mut *tx)
                     .await?;
@@ -609,12 +636,13 @@ impl Store {
                     c.id
                 } else {
                     sqlx::query(
-                        "INSERT INTO connections(name,plugin,config,environment,version) VALUES(?,?,?,?,1)",
+                        "INSERT INTO connections(name,plugin,config,environment,version,metrics_enabled) VALUES(?,?,?,?,1,?)",
                     )
                     .bind(data.name)
                     .bind(plugin)
                     .bind(data.config.to_string())
                     .bind(environment)
+                    .bind(metrics_enabled.unwrap_or(true))
                     .execute(&mut *tx)
                     .await?
                     .last_insert_rowid()
@@ -788,6 +816,7 @@ impl TaskEngine {
             .iter()
             .find(|a| a.implements.as_deref() == Some("credential.rotate/v1"))
             .ok_or(TaskError::Unknown)?;
+        let _pause = self.pause_collection(id).await?;
         self.queue(
             plugin,
             &action.id,
@@ -799,6 +828,7 @@ impl TaskEngine {
                 key: self.keys.get().await?,
                 _lease: self
                     .views
+                    .gates
                     .gate(id)?
                     .try_write_owned()
                     .map_err(|_| TaskError::ConnectionBusy)?,

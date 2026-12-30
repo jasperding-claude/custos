@@ -675,6 +675,7 @@ fn connected() -> Test<(Arc<PluginHost>, Inbox)> {
 
 fn input(name: &str) -> ConnectionInput {
     ConnectionInput {
+        metrics_enabled: None,
         environment: Some("test".into()),
         name: name.into(),
         config: json!({"host":name}),
@@ -1158,3 +1159,438 @@ async fn exercise_views() -> Test {
 mod schedules;
 
 mod rotation;
+
+fn collecting() -> Test<(Arc<PluginHost>, Inbox)> {
+    let (mut host, inbox) = connected()?;
+    let client = Arc::get_mut(&mut host)
+        .ok_or("shared")?
+        .clients
+        .get_mut("test")
+        .ok_or("missing")?;
+    Arc::get_mut(&mut client.plugin)
+        .ok_or("shared")?
+        .manifest
+        .metrics = Some("test_connection".into());
+    Ok((host, inbox))
+}
+
+#[tokio::test]
+async fn metrics_outside_queue_and_auth_pause() -> Test {
+    timeout(Duration::from_secs(45), async {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let (host, mut rx) = collecting()?;
+        let e = with_file(&path, host, Some(1)).await?;
+        let task = call(&mut rx, create(&e).await?).await?;
+        let mut off = input("off");
+        off.metrics_enabled = Some(false);
+        let disabled = e.create_connection("test", off).await?;
+        assert!(!disabled.metrics_enabled);
+        let c = e.create_connection("test", input("on")).await?;
+        let before = e.audit(&AuditFilter::default()).await?.len();
+        let Some(Command::Invoke(sample)) = rx.recv().await else {
+            return Err("missing sample".into());
+        };
+        assert!(sample.task_id.starts_with("metric-"));
+        assert!(sample.view.is_some());
+        sample.events.send(log(0, 1)).await?;
+        sample
+            .reply
+            .send(Err(Error::Action(RpcError {
+                code: code::AUTH_FAILED,
+                message: "denied".into(),
+                data: None,
+            })))
+            .map_err(|_| "reply")?;
+        drop(sample.events);
+        loop {
+            if serde_json::to_value(e.metrics(c.id, 1).await?)?["auth_failed"] == true {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(e.list(None, 10).await?.len(), 1);
+        assert_eq!(e.audit(&AuditFilter::default()).await?.len(), before);
+        assert_eq!(e.max_event_id().await?, 2);
+        task.reply.send(success()).map_err(|_| "reply")?;
+        drop(task.events);
+        drop(rx);
+        e.shutdown().await?;
+
+        let (host, mut rx) = collecting()?;
+        let e = with_file(&path, host, None).await?;
+        assert_eq!(
+            serde_json::to_value(e.metrics(c.id, 1).await?)?["auth_failed"],
+            true
+        );
+        // 关闭采集的连接重新启用后可采集，已删除连接的断点也应被清理。
+        e.delete_connection(c.id, c.version).await?;
+        assert!(matches!(
+            e.metrics(c.id, 1).await,
+            Err(TaskError::ConnectionMissing)
+        ));
+        let mut changed = input("now-on");
+        changed.metrics_enabled = Some(true);
+        e.update_connection(disabled.id, disabled.version, changed)
+            .await?;
+        let Some(Command::Invoke(sample)) = rx.recv().await else {
+            return Err("missing sample".into());
+        };
+        sample
+            .reply
+            .send(Ok(InvokeResult {
+                output: json!({"metrics":[{"id":"a","title":"数量","unit":"个","value":42}]}),
+            }))
+            .map_err(|_| "reply")?;
+        drop(sample.events);
+        loop {
+            let result = serde_json::to_value(e.metrics(disabled.id, 1).await?)?;
+            if result["series"][0]["points"][0][1] == 42.0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM samples WHERE cid=?")
+                .bind(c.id)
+                .fetch_one(e.history.as_ref().ok_or("history")?)
+                .await?,
+            0
+        );
+        drop(rx);
+        e.shutdown().await?;
+        Ok(())
+    })
+    .await?
+}
+
+// 用同一数据目录重启。前三个连接分别被冻结、缺少插件和认证失败。
+// 即使距失败已远超五分钟，也只允许余下连接发起登录。
+#[tokio::test]
+async fn metrics_startup_filters_and_staggers() -> Test {
+    timeout(Duration::from_secs(45), async {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let (host, rx) = connected()?;
+        let engine = with_file(&path, host, None).await?;
+        for id in 1..=8 {
+            engine
+                .create_connection("test", input(&format!("target-{id}")))
+                .await?;
+        }
+        drop(rx);
+        engine.shutdown().await?;
+        let (mut store, pool) = Store::open(&path).await?;
+        sqlx::raw_sql(
+            "INSERT INTO tasks(plugin,plugin_version,action,input,state,created_at)
+                VALUES('test','1','rotate','{}','failed',1);
+            UPDATE connections SET rotation_task=last_insert_rowid() WHERE id=1;
+            UPDATE connections SET plugin='absent' WHERE id=2;",
+        )
+        .execute(&mut store.db)
+        .await?;
+        store.db.close().await?;
+        pool.close().await;
+        let (mut db, pool) = metrics::open(&path).await?;
+        sqlx::query("INSERT INTO state VALUES(3,1,1,1,1)")
+            .execute(&mut db)
+            .await?;
+        db.close().await?;
+        pool.close().await;
+
+        let (host, mut rx) = collecting()?;
+        let engine = with_file(&path, host, Some(1)).await?;
+        engine.keys.get().await?;
+        let mut held = Vec::new();
+        let mut ids = std::collections::BTreeSet::new();
+        for _ in 0..5 {
+            let Some(Command::Invoke(call)) = rx.recv().await else {
+                return Err("missing metrics call".into());
+            };
+            let wire: Value = serde_json::from_slice(call.message.expose())?;
+            ids.insert(
+                wire["params"]["connection"]["id"]
+                    .as_i64()
+                    .ok_or("connection")?,
+            );
+            held.push(call);
+            if held.len() == 4 {
+                assert_eq!(
+                    held[0]
+                        .view
+                        .as_ref()
+                        .ok_or("permit")?
+                        .semaphore()
+                        .available_permits(),
+                    0
+                );
+                let done = held.pop().ok_or("call")?;
+                done.reply.send(Err(Error::Exited)).map_err(|_| "reply")?;
+            }
+        }
+        assert_eq!(ids, (4..=8).collect());
+        for call in held {
+            call.reply.send(Err(Error::Exited)).map_err(|_| "reply")?;
+        }
+        loop {
+            let (count, span): (i64, Option<i64>) =
+                sqlx::query_as("SELECT count(*),max(at)-min(at) FROM samples")
+                    .fetch_one(engine.history.as_ref().ok_or("history")?)
+                    .await?;
+            if count >= 5 {
+                assert_eq!(count, 5);
+                assert!(span.is_some_and(|ms| ms >= 750));
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(engine.max_event_id().await?, 0);
+        drop(rx);
+        engine.shutdown().await?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn metrics_preserves_corrupt_or_newer_database() -> Test {
+    for newer in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let file = dir.path().join("db.metrics");
+        if newer {
+            let (mut db, pool) = metrics::open(&path).await?;
+            pool.close().await;
+            sqlx::query("PRAGMA user_version=99")
+                .execute(&mut db)
+                .await?;
+            db.close().await?;
+        } else {
+            std::fs::write(&file, b"broken metrics")?;
+        }
+        let original = std::fs::read(&file)?;
+        let (host, rx) = collecting()?;
+        let e = with_file(&path, host, None).await?;
+        let backup = std::fs::read_dir(dir.path())?
+            .filter_map(|v| v.ok())
+            .find(|v| {
+                v.file_name()
+                    .to_string_lossy()
+                    .starts_with("db.metrics.backup-")
+            })
+            .ok_or("missing backup")?;
+        assert_eq!(std::fs::read(backup.path().join("metrics"))?, original);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("PRAGMA user_version")
+                .fetch_one(e.history.as_ref().ok_or("missing history")?)
+                .await?,
+            1
+        );
+        drop(rx);
+        e.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn metrics_unwritable_path_keeps_service_running() -> Test {
+    let dir = tempfile::tempdir()?;
+    // 用目录占住文件路径，管理员运行时也不能当作数据库写入。
+    std::fs::create_dir(dir.path().join("db.metrics"))?;
+    let (host, mut rx) = collecting()?;
+    let e = with_file(&dir.path().join("db"), host, None).await?;
+    let c = e.create_connection("test", input("db")).await?;
+    assert!(matches!(
+        e.metrics(c.id, 1).await,
+        Err(TaskError::MetricsUnavailable)
+    ));
+    let id = create(&e).await?;
+    call(&mut rx, id)
+        .await?
+        .reply
+        .send(success())
+        .map_err(|_| "reply")?;
+    assert_eq!(finished(&e, id).await?.summary.state, "succeeded");
+    drop(rx);
+    e.shutdown().await?;
+    Ok(())
+}
+
+async fn pending_sample(rx: &mut Inbox) -> Test<Call> {
+    let Some(Command::Invoke(sample)) = timeout(Duration::from_secs(15), rx.recv()).await? else {
+        return Err("sample".into());
+    };
+    assert!(sample.task_id.starts_with("metric-"));
+    Ok(sample)
+}
+
+#[tokio::test]
+async fn metrics_cancel_on_edit_delete_and_rotate() -> Test {
+    for operation in ["save", "delete", "rotate"] {
+        let dir = tempfile::tempdir()?;
+        let (mut host, mut rx) = collecting()?;
+        let client = Arc::get_mut(&mut host)
+            .ok_or("shared")?
+            .clients
+            .get_mut("test")
+            .ok_or("client")?;
+        let plugin = Arc::get_mut(&mut client.plugin).ok_or("shared")?;
+        for action in ["rotate_preview", "rotate"] {
+            plugin.schemas.insert(
+                action.into(),
+                jsonschema::validator_for(&json!({"type":"object"}))?,
+            );
+        }
+        let e = with_file(&dir.path().join("db"), host, None).await?;
+        let c = e.create_connection("test", input("db")).await?;
+        let sample = pending_sample(&mut rx).await?;
+        let preview = if operation == "rotate" {
+            let id = e
+                .create_with_connection("test", "rotate_preview", json!({}), Some(c.id))
+                .await?
+                .summary
+                .id;
+            call(&mut rx, id)
+                .await?
+                .reply
+                .send(success())
+                .map_err(|_| "reply")?;
+            finished(&e, id).await?;
+            Some(id)
+        } else {
+            None
+        };
+        let rotation = timeout(Duration::from_secs(3), async {
+            match operation {
+                "save" => {
+                    e.update_connection(c.id, c.version, input("fixed")).await?;
+                }
+                "delete" => e.delete_connection(c.id, c.version).await?,
+                _ => {
+                    return Ok::<_, TaskError>(Some(
+                        e.rotate(
+                            c.id,
+                            [(
+                                "password".into(),
+                                custos_protocol::Secret::new("replacement".into()),
+                            )]
+                            .into(),
+                            json!({}),
+                            Some(Confirmation {
+                                name: Some("db".into()),
+                                preview_task: preview,
+                            }),
+                        )
+                        .await?
+                        .summary
+                        .id,
+                    ));
+                }
+            }
+            Ok(None)
+        })
+        .await??;
+        assert!(matches!(rx.recv().await,Some(Command::Abandon(id)) if id==sample.id));
+        assert!(sample.reply.is_closed());
+        if let Some(id) = rotation {
+            call(&mut rx, id)
+                .await?
+                .reply
+                .send(success())
+                .map_err(|_| "reply")?;
+            finished(&e, id).await?;
+        }
+        drop(rx);
+        e.shutdown().await?;
+    }
+    Ok(())
+}
+
+struct CountingKeys(KeyStore, std::sync::atomic::AtomicUsize);
+impl KeyProvider for CountingKeys {
+    fn read(
+        &self,
+        account: &str,
+    ) -> std::result::Result<Option<custos_platform::MasterKey>, KeyError> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.read(account)
+    }
+    fn create(
+        &self,
+        account: &str,
+        key: &custos_platform::MasterKey,
+    ) -> std::result::Result<(), KeyError> {
+        self.0.create(account, key)
+    }
+}
+
+#[tokio::test]
+async fn metrics_waits_for_unlock_and_test_resumes_auth() -> Test {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("db");
+    let (host, rx) = connected()?;
+    let e = with_file(&path, host, None).await?;
+    let c = e.create_connection("test", input("db")).await?;
+    let protected = e.create_connection("test", input("protected")).await?;
+    drop(rx);
+    e.shutdown().await?;
+    let (mut db, pool) = metrics::open(&path).await?;
+    sqlx::query("INSERT INTO state VALUES(1,1,1,1,1)")
+        .execute(&mut db)
+        .await?;
+    pool.close().await;
+    db.close().await?;
+    let (mut host, mut rx) = collecting()?;
+    let client = Arc::get_mut(&mut host)
+        .ok_or("shared")?
+        .clients
+        .get_mut("test")
+        .ok_or("client")?;
+    let plugin = Arc::get_mut(&mut client.plugin).ok_or("shared")?;
+    let mut schema: Value = serde_json::from_str(include_str!(
+        "../../../../plugins/echo/schemas/connection.json"
+    ))?;
+    schema["required"] = json!(["host"]);
+    plugin.connection = Some(crate::load::ConnectionSchema::compile(schema)?);
+    let keys = Arc::new(CountingKeys(
+        KeyStore::File(dir.path().into()),
+        Default::default(),
+    ));
+    let e = TaskEngine::open_with_keys(&path, host, None, keys.clone()).await?;
+    let mut plain = input("plain");
+    plain.secrets.clear();
+    let plain = e.create_connection("test", plain).await?;
+    let sample = pending_sample(&mut rx).await?;
+    let wire: Value = serde_json::from_slice(sample.message.expose())?;
+    assert_eq!(wire["params"]["connection"]["id"], plain.id);
+    sample.reply.send(success()).map_err(|_| "reply")?;
+    drop(sample.events);
+    assert_eq!(
+        serde_json::to_value(e.metrics(protected.id, 1).await?)?["waiting_unlock"],
+        true
+    );
+    assert_eq!(keys.1.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let id = e.test_saved(c.id).await?.summary.id;
+    call(&mut rx, id)
+        .await?
+        .reply
+        .send(success())
+        .map_err(|_| "reply")?;
+    finished(&e, id).await?;
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let sample = pending_sample(&mut rx).await?;
+        let wire: Value = serde_json::from_slice(sample.message.expose())?;
+        ids.push(wire["params"]["connection"]["id"].as_i64().ok_or("id")?);
+        sample.reply.send(success()).map_err(|_| "reply")?;
+    }
+    ids.sort();
+    assert_eq!(ids, [c.id, protected.id]);
+    let h = serde_json::to_value(e.metrics(c.id, 1).await?)?;
+    assert_eq!(h["auth_failed"], false);
+    assert_eq!(h["waiting_unlock"], false);
+    assert_eq!(keys.1.load(std::sync::atomic::Ordering::SeqCst), 1);
+    drop(rx);
+    e.shutdown().await?;
+    Ok(())
+}

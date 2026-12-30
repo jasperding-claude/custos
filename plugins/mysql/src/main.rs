@@ -11,6 +11,7 @@ mod dump;
 mod feed;
 mod filter;
 mod grants;
+mod metrics;
 mod overview;
 mod password;
 mod restore;
@@ -57,7 +58,8 @@ fn duration(seconds: u64) -> String {
     }
 }
 
-const ACTIONS: [&str; 18] = [
+const ACTIONS: [&str; 19] = [
+    "metrics",
     "test_connection",
     "overview",
     "sessions",
@@ -134,6 +136,7 @@ async fn run(
                         e
                     })
             }
+            "metrics" => metrics::sample(&ctx, &mut db).await,
             "test_connection" => overview::test(&mut db).await,
             "overview" => overview::overview(&mut db, false).await,
             "sessions" => {
