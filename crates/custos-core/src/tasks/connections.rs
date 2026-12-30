@@ -451,6 +451,14 @@ impl Store {
                 if !tasks.is_empty() || !presets.is_empty() {
                     return Err(TaskError::Referenced { tasks, presets });
                 }
+                // 使用它的计划停止执行，等待用户重新选择。
+                sqlx::query(
+                    "UPDATE schedules SET connection_name=(SELECT name FROM connections WHERE id=?1),
+                     problem=CASE WHEN enabled THEN 'connection_missing' ELSE problem END,next_at=NULL WHERE connection_id=?1",
+                )
+                .bind(i)
+                .execute(&mut *tx)
+                .await?;
                 sqlx::query("DELETE FROM connections WHERE id=?")
                     .bind(i)
                     .execute(&mut *tx)
@@ -544,6 +552,7 @@ impl Store {
             connection_id: Some(result.id),
             connection_name: Some(&result.name),
             action: None,
+            source: None,
         };
         record
             .write(&mut tx, event, &format!("version {}", result.version))

@@ -43,6 +43,7 @@ impl Store {
             include_str!("005.sql"),
             include_str!("006.sql"),
             include_str!("007.sql"),
+            include_str!("008.sql"),
         ];
         // 数据库由更新的版本创建时拒绝打开，避免破坏数据。
         let pending = usize::try_from(applied)
@@ -108,6 +109,7 @@ impl Store {
         ).fetch_all(&mut *tx).await?;
         for id in ids {
             state_event(&mut tx, id, "interrupted").await?;
+            Self::tally(&mut tx, id, "interrupted").await?;
         }
         tx.commit().await?;
         Ok(())
@@ -116,18 +118,29 @@ impl Store {
     pub async fn insert(&mut self, s: &Submission) -> Result<Task> {
         let mut tx = self.db.begin().await?;
         let before = match &s.before {
-            Some(b) => Some(Self::place(&mut tx, &self.clock, b, None).await?),
+            Some(b) => Some(Self::place(&mut tx, self.clock.clone(), b, None).await?),
             None => None,
         };
-        let task = Self::place(&mut tx, &self.clock, s, before.map(|t| t.summary.id)).await?;
+        let task =
+            Self::place(&mut tx, self.clock.clone(), s, before.map(|t| t.summary.id)).await?;
         tx.commit().await?;
         self.signal.send_replace(Status::Active);
         Ok(task)
     }
 
-    async fn place(
+    /// 在调用方的事务中核对并写入任务。装箱以固定生命周期，否则后台任务无法推断为 Send。
+    pub(super) fn place<'a>(
+        tx: &'a mut SqliteConnection,
+        clock: Clock,
+        s: &'a Submission,
+        before: Option<i64>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Task>> + Send + 'a>> {
+        Box::pin(Self::place_task(tx, clock, s, before))
+    }
+
+    async fn place_task(
         tx: &mut SqliteConnection,
-        clock: &Clock,
+        clock: Clock,
         s: &Submission,
         before: Option<i64>,
     ) -> Result<Task> {
@@ -137,18 +150,19 @@ impl Store {
         let (name, version) = connections::reference(tx, &s.plugin, s.connection_id)
             .await?
             .unzip();
-        let preview = s.check(tx, name.as_deref(), version, clock).await?;
+        let preview = s.check(tx, name.as_deref(), version, &clock).await?;
         let risk = match s.risk {
             Risk::Safe => "safe",
             Risk::Caution => "caution",
             Risk::Dangerous => "dangerous",
         };
         let row = sqlx::query(
-            "INSERT INTO tasks(plugin,plugin_version,action,input,connection_id,connection_name,transient,state,created_at,risk,connection_version,connection_test,backup_id,backup_before)
-             VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?,?,?) RETURNING *")
+            "INSERT INTO tasks(plugin,plugin_version,action,input,connection_id,connection_name,transient,state,created_at,risk,connection_version,connection_test,backup_id,backup_before,schedule_id,source)
+             VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?) RETURNING *")
             .bind(&s.plugin).bind(&s.version).bind(&s.action).bind(s.input.to_string())
             .bind(s.connection_id).bind(name.as_deref().or_else(||s.transient.as_ref().map(|c|c.name.as_str())))
             .bind(s.transient.is_some()).bind(clock().0).bind(risk).bind(version).bind(s.test).bind(s.backup_id).bind(before)
+            .bind(s.schedule).bind(if s.automatic { "schedule" } else { "local" })
             .fetch_one(&mut *tx).await?;
         let task = detail(row)?;
         if let Some(id) = preview {
@@ -166,6 +180,7 @@ impl Store {
                 action: Some(&s.action),
                 connection_id: s.connection_id,
                 connection_name: name.as_deref(),
+                source: None,
             }
             .write(tx, event, &detail)
             .await?;
@@ -224,6 +239,7 @@ impl Store {
             if let Some(commit) = &end.backup {
                 commit.apply(&mut tx, id, now).await?;
             }
+            Self::tally(&mut tx, id, end.state).await?;
             if end.state == "succeeded" {
                 sqlx::query("DELETE FROM preview_times WHERE tick<?")
                     .bind(tick - confirm::TTL)
@@ -286,6 +302,7 @@ async fn append(db: &mut SqliteConnection, id: i64, kind: &str, data: String) ->
 
 fn summary(r: &SqliteRow) -> Result<TaskSummary> {
     Ok(TaskSummary {
+        schedule_id: r.try_get("schedule_id")?,
         connection_id: r.try_get("connection_id")?,
         connection_name: r.try_get("connection_name")?,
         id: r.try_get("id")?,
@@ -340,7 +357,7 @@ impl TaskEngine {
         limit: u32,
     ) -> Result<Vec<TaskSummary>> {
         sqlx::query(
-            "SELECT id,connection_id,connection_name,plugin,plugin_version,action,state,created_at,started_at,ended_at
+            "SELECT id,schedule_id,connection_id,connection_name,plugin,plugin_version,action,state,created_at,started_at,ended_at
              FROM tasks WHERE id < ?1 AND (?2 IS NULL OR connection_id=?2) ORDER BY id DESC LIMIT ?3",
         )
         .bind(before.unwrap_or(i64::MAX))

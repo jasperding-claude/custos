@@ -4,6 +4,7 @@ pub use backups::{Backup, BackupPatch, Download};
 mod audit;
 pub use audit::{AuditEntry, AuditFilter, DEFAULT_AUDIT_DAYS};
 mod confirm;
+mod cron;
 pub use confirm::Confirmation;
 use custos_protocol::Risk;
 mod connections;
@@ -13,6 +14,8 @@ pub use connections::{ConnectionInput, SavedConnection, SecretPatch};
 use custos_platform::{KeyError, KeyProvider, KeyStore};
 use custos_protocol::Connection as Credentials;
 mod presets;
+mod schedules;
+pub use schedules::{Problem, Schedule, ScheduleInput, SchedulePreview, ScheduleRun};
 mod store;
 mod views;
 use super::{Error, Event, PluginHost};
@@ -90,6 +93,18 @@ pub enum TaskError {
     NotFound,
     #[error("任务已结束")]
     Finished,
+    #[error("找不到计划")]
+    ScheduleNotFound,
+    #[error("计划已被修改，请刷新后重试")]
+    ScheduleConflict,
+    #[error("已有同名计划")]
+    ScheduleExists,
+    #[error("该计划的上一次执行尚未结束")]
+    ScheduleBusy,
+    #[error("危险动作须由人预览并确认，不能定时执行")]
+    NotSchedulable,
+    #[error("{0}")]
+    InvalidSchedule(String),
     #[error("找不到已存配置")]
     PresetNotFound,
     #[error("配置已被修改，请刷新后重试")]
@@ -138,6 +153,9 @@ impl From<serde_json::Error> for TaskError {
 
 #[derive(Serialize, Debug)]
 pub struct TaskSummary {
+    /// 由哪个计划产生。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule_id: Option<i64>,
     pub connection_id: Option<i64>,
     pub connection_name: Option<String>,
     pub id: i64,
@@ -250,6 +268,9 @@ fn system_clock() -> Clock {
 }
 
 struct Submission {
+    schedule: Option<i64>,
+    /// 由定时触发，而非用户立即执行。
+    automatic: bool,
     /// 先行执行的备份。
     before: Option<Box<Submission>>,
     /// 预览指明了需要备份的内容，但用户选择跳过。
@@ -274,6 +295,8 @@ enum Request {
     Create(Box<Submission>, oneshot::Sender<Result<Task>>),
     Cancel(i64, oneshot::Sender<Result<()>>),
     Preset(Box<Change>, oneshot::Sender<Result<Preset>>),
+    Schedule(schedules::Change, oneshot::Sender<Result<Schedule>>),
+    RunSchedule(i64, oneshot::Sender<Result<Task>>),
 }
 
 impl TaskEngine {
@@ -375,11 +398,12 @@ impl TaskEngine {
             host: host.clone(),
             readers,
             signal: store.signal.subscribe(),
-            requests,
+            requests: requests.clone(),
             stop,
         };
         tokio::spawn(async move {
             let mut runner = Runner {
+                requests,
                 root,
                 keys,
                 transient: HashMap::new(),
@@ -466,6 +490,8 @@ impl TaskEngine {
             _ => (None, false),
         };
         let submission = Submission {
+            schedule: None,
+            automatic: false,
             before,
             skipped,
             backup_id,
@@ -496,34 +522,18 @@ impl TaskEngine {
         action: &str,
         input: Value,
     ) -> Result<(String, InvokeParams)> {
-        // 按最大编号预检编码长度，避免入队后才发现超限。
-        let mut params = InvokeParams {
-            workspace: None,
-            artifacts: vec![],
-            backup_before: None,
-            task_id: i64::MAX.to_string(),
-            action: action.into(),
-            input,
-            connection: Value::Null,
-        };
-        let (client, _) = self
-            .host
-            .prepare(plugin, &mut params, u64::MAX)
+        checked(&self.host, plugin, action, input)
             .await
             .map_err(|e| match e {
-                Error::Unknown => TaskError::Unknown,
-                Error::Closed => self.unavailable(),
-                Error::InvalidInput { path, rule } => TaskError::InvalidInput { path, rule },
-                _ => TaskError::Closed,
-            })?;
-        Ok((client.plugin.manifest.version.to_string(), params))
+                TaskError::Closed => self.unavailable(),
+                e => e,
+            })
     }
 
     pub async fn cancel(&self, id: i64) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.submit(Request::Cancel(id, tx), rx).await?
     }
-
     fn unavailable(&self) -> TaskError {
         if *self.stop.borrow() && *self.signal.borrow() != Status::Failed {
             TaskError::Closed
@@ -570,6 +580,35 @@ impl TaskEngine {
     }
 }
 
+/// 检查插件、动作和输入，返回插件版本和调用参数。
+async fn checked(
+    host: &PluginHost,
+    plugin: &str,
+    action: &str,
+    input: Value,
+) -> Result<(String, InvokeParams)> {
+    // 按最大编号预检编码长度，避免入队后才发现超限。
+    let mut params = InvokeParams {
+        workspace: None,
+        artifacts: vec![],
+        backup_before: None,
+        task_id: i64::MAX.to_string(),
+        action: action.into(),
+        input,
+        connection: Value::Null,
+    };
+    let (client, _) = host
+        .prepare(plugin, &mut params, u64::MAX)
+        .await
+        .map_err(|e| match e {
+            Error::Unknown => TaskError::Unknown,
+            Error::Closed => TaskError::Closed,
+            Error::InvalidInput { path, rule } => TaskError::InvalidInput { path, rule },
+            _ => TaskError::Closed,
+        })?;
+    Ok((client.plugin.manifest.version.to_string(), params))
+}
+
 type Outcome = std::result::Result<InvokeResult, Error>;
 enum Update {
     Backup(i64, Box<End>),
@@ -587,6 +626,7 @@ struct Running {
 }
 
 struct Runner {
+    requests: mpsc::Sender<Request>,
     root: backups::Root,
     keys: Arc<crypto::Keys>,
     transient: HashMap<i64, Box<Credentials>>,
@@ -635,6 +675,7 @@ impl Runner {
         let (updates, mut stream) = mpsc::channel(8);
         let mut closing = false;
         let mut queued = true;
+        let mut timer = self.begin_schedules().await?;
         let mut ready: VecDeque<(Box<Task>, Box<connections::Snapshot>)> = VecDeque::new();
         loop {
             if !closing && (*stop.borrow() || stop.has_changed().is_err()) {
@@ -681,6 +722,9 @@ impl Runner {
             }
             tokio::select! {
                 _ = stop.changed(), if !closing => (),
+                _ = tokio::time::sleep_until(timer.at), if !closing => {
+                    queued |= self.tick(&mut timer).await?;
+                }
                 _ = daily.tick(), if !closing => self.persist(async move |db|db.cleanup(days).await).await?,
                 Some(request) = inbox.recv(), if !closing => match request {
                     Request::Backup(id,change,tx)=>{let _=tx.send(self.store.backup_edit(id,change).await);}
@@ -706,6 +750,17 @@ impl Runner {
                     }
                     Request::Preset(change, tx) => {
                         let _ = tx.send(self.store.change(*change).await);
+                    }
+                    Request::Schedule(change, tx) => {
+                        let result = self.store.schedule_change(change).await;
+                        // 立即检查一次，随后重新确定下次检查的时间。
+                        timer.at = tokio::time::Instant::now();
+                        let _ = tx.send(result);
+                    }
+                    Request::RunSchedule(id, tx) => {
+                        let task = self.run_schedule(id).await;
+                        queued |= task.is_ok();
+                        let _ = tx.send(task);
                     }
                 },
                 Some(update) = stream.recv() => match update {
@@ -949,11 +1004,15 @@ impl Runner {
         {
             message.push_str(&format!("。执行前的自动备份编号为 {}", b.id));
         }
+        let cleans = matches!(end.backup, Some(backups::Commit::Publish { .. }));
         if !self
             .persist(async move |db| db.finish(id, "running", &end).await)
             .await?
         {
             return Err(TaskError::Storage);
+        }
+        if cleans {
+            self.expire(id).await?;
         }
         // 终态和审计提交后才移除，准备期间取消写入失败仍可重试。
         if let Some(waiter) = self.active.remove(&id).and_then(|t| t.preparing) {

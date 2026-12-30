@@ -108,6 +108,8 @@ impl TaskEngine {
                 e => e,
             })?;
         let submission = Submission {
+            schedule: None,
+            automatic: false,
             before: None,
             skipped: false,
             plugin: plugin.into(),
@@ -128,6 +130,8 @@ impl TaskEngine {
 
     pub async fn verify_backup(&self, id: i64) -> Result<Task> {
         let submission = Submission {
+            schedule: None,
+            automatic: false,
             before: None,
             skipped: false,
             plugin: CORE.into(),
@@ -630,7 +634,7 @@ mod tests {
             sqlx::query_scalar::<_, i64>("PRAGMA user_version")
                 .fetch_one(&pool)
                 .await?,
-            7
+            8
         );
         let unknown = root_path.join(".partial-unknown");
         tokio::task::spawn_blocking(move || fs::create_dir(unknown)).await??;

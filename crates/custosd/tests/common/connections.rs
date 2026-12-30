@@ -523,3 +523,6 @@ async fn exercise_numbers(data: &Path) -> Result {
 
 #[path = "backups.rs"]
 mod backups;
+
+#[path = "schedules.rs"]
+mod schedules;

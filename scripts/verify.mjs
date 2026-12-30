@@ -360,6 +360,23 @@ async function verifyConnections(mode) {
       await api(item, 'DELETE', { name: saved.name })
       if ((await api('backups')).items.length) throw new Error('备份删除失败')
       say('echo 备份、校验、断点续传、锁定和删除通过')
+      // 真实时钟下自动触发，最多等待一分钟。
+      const plan = await api('schedules', 'POST', {
+        name: '每分钟备份', plugin, action: 'backup', input: {}, connection_id: saved.id,
+        cron: '* * * * *', enabled: true, keep_count: 1,
+      })
+      const fired = await until(async () => {
+        const { last_run: run } = await api('schedules/' + plan.id)
+        return run && ['succeeded', 'failed'].includes(run.state) && run
+      }, 85, '按计划触发')
+      if (fired.state !== 'succeeded' || fired.kind !== 'scheduled' || fired.created_at - fired.scheduled_at > 5000)
+        throw new Error('计划没有准时成功执行：' + JSON.stringify(fired))
+      const { version } = await api('schedules/' + plan.id)
+      await api('schedules/' + plan.id + '?version=' + version, 'DELETE')
+      const { source } = await api('backups/' + fired.task_id)
+      if (source !== 'schedule') throw new Error('备份来源不符')
+      await api('backups/' + fired.task_id, 'DELETE', { name: saved.name })
+      say('计划准时触发，延迟 ' + (fired.created_at - fired.scheduled_at) + ' 毫秒，时区 ' + plan.zone)
     }
     if (!keychain) {
       const edited = await api(route, 'PUT', {
