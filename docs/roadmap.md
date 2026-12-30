@@ -36,8 +36,15 @@
 | [T019](tasks/T019-mysql-backup.md) | MySQL 备份与导出 | T016、T018 |
 | [T020](tasks/T020-mysql-restore.md) | MySQL 恢复、导入与恢复验证 | T019 |
 | [T021](tasks/T021-scheduler.md) | 定时任务与过期清理 | T018 |
-| [T022](tasks/T022-backup-ui.md) | 备份与定时任务界面 | T017、T020、T021 |
+| [T022](tasks/T022-backup-ui.md) | 备份与定时任务界面 | T020、T021、T025 |
 | [T023](tasks/T023-mysql-password.md) | 修改密码 | T017 |
+| [T024](tasks/T024-ui-frame.md) | 界面框架：窗口、树、标签与主题 | T017 |
+| [T025](tasks/T025-live-views.md) | 声明式视图：实时刷新、层级与命令预览 | T024 |
+| [T026](tasks/T026-metrics.md) | 指标采集与曲线 | T025 |
+| [T027](tasks/T027-problems.md) | 问题提醒与 24 小时时间线 | T026 |
+| [T028](tasks/T028-native-menu.md) | 系统菜单、菜单栏图标与通知 | T027 |
+
+实施顺序：T024、T025 先行，然后 T018～T023，最后 T026～T028。界面按[设计规范](design/README.md)实现。
 
 完成标志：添加一个 MySQL 连接，每天自动备份并按规则清理；从备份恢复到临时库并验证；修改密码后，定时备份仍然正常。
 

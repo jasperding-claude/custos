@@ -66,6 +66,22 @@ test = "test_connection"       # 用于测试连接的安全动作
 
 表格的行可带 `actions`：`[{"id":"kill_session","input":{…}}]`，`id` 为同一插件的动作。界面在该行提供进入该动作的按钮，并填好 `input` 和当前连接，用户仍须自行执行或确认。
 
+行可带 `level`（缩进层级，从 0 起）与 `tone`（`ok`、`warn`、`bad`），`tones` 为各列的 `tone`（`{"seconds":"bad"}`）。界面据此呈现，不解释含义。危险动作的预览结果可带 `command`（字符串，将要执行的命令），不得包含敏感值。（T025 起支持）
+
+### 视图
+
+插件可声明连接展开后显示的视图（T025 起支持）：
+
+```toml
+[[views]]
+id = "sessions"
+title = "会话"
+action = "sessions"       # safe 且 connection = true
+refresh = 5               # 建议的刷新间隔（秒），0 表示不自动刷新
+```
+
+顺序即界面顺序。视图经核心直接执行，不产生任务记录。
+
 ### 网络图
 
 `topology` 结果与网络图输入共用同一结构：
