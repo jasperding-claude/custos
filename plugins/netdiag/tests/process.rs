@@ -632,10 +632,10 @@ fn measures_bandwidth_on_loopback() -> Result {
     for row in rows {
         let rate = row["available"].as_f64().ok_or("rate")?;
         assert!((42.5..57.5).contains(&rate), "{reply}");
-        assert!(
-            row["used"].is_number() && row["peer_used"].is_number(),
-            "{row}"
-        );
+        // Windows 不统计回环网卡的流量。
+        for key in ["used", "peer_used"] {
+            assert_eq!(row[key].is_number(), !cfg!(windows), "{row}");
+        }
     }
     assert_eq!(
         (&rows[0]["total"], &rows[0]["source"]),

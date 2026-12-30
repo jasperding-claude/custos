@@ -8,7 +8,6 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::Command,
     time::{Duration, Instant},
 };
 
@@ -552,25 +551,16 @@ async fn cancel(env: &mut Env) -> Result {
         );
         let wait: Option<String> = env.admin.query_first(sql).await?;
         assert_eq!(wait.as_deref(), Some("300"));
-        let ps = Command::new("ps")
-            .args(["-axww", "-o", "command="])
-            .output()?;
-        let ps = String::from_utf8_lossy(&ps.stdout).into_owned();
-        assert!(ps.contains("--defaults-file=") && !ps.contains("T016"));
+        let running = processes()?;
+        assert!(cfg!(windows) || running.contains(&mark), "{running}");
+        assert!(!running.contains("T016"));
         let start = Instant::now();
         env.plugin.cancel()?;
         let (out, logs) = env.plugin.end()?;
         assert!(matches!(out, Err(e) if e["code"] == -32001));
         assert!(start.elapsed() < Duration::from_secs(10));
         assert!(!env.alive(id).await?, "服务端会话仍在执行");
-        let ps = Command::new("ps")
-            .args(["-axww", "-o", "command="])
-            .output()?;
-        assert!(
-            !String::from_utf8_lossy(&ps.stdout)
-                .lines()
-                .any(|l| l.contains("--defaults-file=") && l.contains(&mark))
-        );
+        assert!(!processes()?.contains(&mark), "客户端残留");
         if action == "restore" {
             assert!(logs.contains("stopped 已处于不完整状态"), "{logs}");
         }

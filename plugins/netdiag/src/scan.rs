@@ -260,7 +260,7 @@ pub async fn connect(limiter: &Limiter, ip: Ipv4Addr, port: u16, limit: Duration
     for attempt in 0..20 {
         limiter.acquire().await;
         let start = Instant::now();
-        match timeout(limit, TcpStream::connect((ip, port))).await {
+        match timeout(platform::patience(limit), TcpStream::connect((ip, port))).await {
             Err(_) => return Reply::Silent,
             Ok(Ok(_)) => return Reply::Open(probe::ms(start)),
             Ok(Err(e)) if platform::exhausted(&e) => {

@@ -268,3 +268,16 @@ pub fn same(left: &[String], right: &[String]) -> Result {
     }
     Err(format!("{differ:#?}").into())
 }
+
+/// 使用选项文件运行着的客户端工具的命令行。Windows 上不检查。
+pub fn processes() -> Result<String> {
+    if cfg!(windows) {
+        return Ok(String::new());
+    }
+    let out = Command::new("ps")
+        .args(["-axww", "-o", "pid=,command="])
+        .output()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let found = text.lines().filter(|l| l.contains("--defaults-file="));
+    Ok(found.collect::<Vec<_>>().join("\n"))
+}

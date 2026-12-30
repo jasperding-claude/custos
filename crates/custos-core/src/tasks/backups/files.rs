@@ -22,6 +22,28 @@ impl From<io::Error> for TaskError {
     }
 }
 
+/// 登记的路径以 `/` 分隔。Windows 的规范路径不转换分隔符，因此逐段拼接；空路径为目录本身。
+pub(super) fn at(dir: &Path, relative: &str) -> PathBuf {
+    let parts = relative.split('/').filter(|p| !p.is_empty());
+    parts.fold(dir.to_owned(), |path, part| path.join(part))
+}
+
+/// 规范化可能尚不存在的路径：磁盘未挂载时，也须得到与登记时相同的结果。
+pub(super) fn normalize(path: PathBuf) -> PathBuf {
+    let mut missing = vec![];
+    let mut base = path.as_path();
+    loop {
+        if let Ok(found) = base.canonicalize() {
+            return missing.iter().rev().fold(found, |p, name| p.join(name));
+        }
+        let (Some(parent), Some(name)) = (base.parent(), base.file_name()) else {
+            return path;
+        };
+        missing.push(name);
+        base = parent;
+    }
+}
+
 fn write_marker(dir: &Path, name: &str, key: &str) -> Result<()> {
     let mut f = File::options()
         .write(true)
@@ -175,13 +197,14 @@ impl Location {
         let tmp = self.parent(true);
         matches_marker(&tmp, ".owner", &self.slug)?;
         let dir = tmp.join("files");
-        let handle = disk::open(&dir, true, true)?;
+        // Windows 不能移动仍有句柄打开的目录，因此只记下身份。
+        let identity = disk::identity(&disk::open(&dir, true, true)?)?;
         let dirs = inventory(&dir, files)?;
         let stamps = hash(&dir, files, true, job)?;
         inventory(&dir, files)?;
         for sub in dirs.iter().rev() {
-            disk::open(&dir.join(sub), true, true)?;
-            disk::sync_dir(&dir.join(sub))?;
+            disk::open(&at(&dir, sub), true, true)?;
+            disk::sync_dir(&at(&dir, sub))?;
         }
         disk::sync_dir(&dir)?;
         disk::sync_dir(&tmp)?;
@@ -192,7 +215,7 @@ impl Location {
         }
         disk::publish(&tmp, &dest)?;
         self.check()?;
-        if disk::identity(&handle)? != disk::identity(&disk::open(&self.dir(), true, false)?)? {
+        if identity != disk::identity(&disk::open(&self.dir(), true, false)?)? {
             return Err(Invalid);
         }
         recheck(&self.dir(), files, &stamps, job)
@@ -220,14 +243,14 @@ impl Location {
         let dirs = paths(files)?;
         let dir = self.dir();
         for a in files {
-            let path = dir.join(&a.path);
+            let path = at(&dir, &a.path);
             // 删除登记的路径本身，不跟随链接。被换成目录时属于未知内容，保留。
             if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
                 missing_ok(disk::remove(&path, false))?;
             }
         }
         for sub in dirs.iter().rev() {
-            empty_only(&dir.join(sub))?;
+            empty_only(&at(&dir, sub))?;
         }
         empty_only(&dir)?;
         disk::remove(&parent.join(".owner"), false)?;
@@ -309,7 +332,7 @@ fn inventory(dir: &Path, files: &[Artifact]) -> Result<BTreeSet<String>> {
     let mut expected: HashSet<_> = files.iter().map(|a| a.path.as_str()).collect();
     let mut pending = vec![String::new()];
     while let Some(sub) = pending.pop() {
-        let p = dir.join(&sub);
+        let p = at(dir, &sub);
         disk::open(&p, true, true)?;
         for entry in fs::read_dir(p)? {
             let entry = entry?;
@@ -339,7 +362,7 @@ pub(super) fn total(files: &[Artifact]) -> Result<i64> {
     })
 }
 pub(super) fn open(dir: &Path, a: &Artifact, seal: bool) -> Result<File> {
-    let f = disk::open(&dir.join(&a.path), false, seal)?;
+    let f = disk::open(&at(dir, &a.path), false, seal)?;
     if f.metadata()?.len() != a.size {
         return Err(Invalid);
     }

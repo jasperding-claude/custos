@@ -541,20 +541,6 @@ async fn consistency(env: &mut Env) -> Result {
     Ok(())
 }
 
-/// 系统中运行着的 mysqldump 的命令行。
-#[cfg(unix)]
-fn processes() -> Result<String> {
-    let out = Command::new("ps")
-        .args(["-axww", "-o", "pid=,command="])
-        .output()?;
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    Ok(text
-        .lines()
-        .filter(|l| l.contains("--defaults-file="))
-        .collect::<Vec<_>>()
-        .join("\n"))
-}
-
 /// 等待锁期间检查密码是否外露，然后取消、断开。
 async fn interrupted(env: &mut Env) -> Result {
     let c = env.connection("hard", HARD);

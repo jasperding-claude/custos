@@ -9,6 +9,16 @@ use tokio::{
     process::Command,
 };
 
+/// 连接的等待时间。Windows 收到拒绝后仍会重试约 2 秒才报告，
+/// 等待过短会把关闭的端口误判为没有响应。
+pub fn patience(limit: Duration) -> Duration {
+    if cfg!(windows) {
+        limit.max(Duration::from_secs(3))
+    } else {
+        limit
+    }
+}
+
 pub fn reason(e: &Error) -> &'static str {
     match e.kind() {
         ErrorKind::ConnectionRefused => "拒绝连接",
