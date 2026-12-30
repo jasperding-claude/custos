@@ -41,6 +41,8 @@ custosd 可由桌面 App 在本机拉起，也可安装在现场服务器上供�
 | 11 | 凭据以主密钥加密后存入 SQLite，主密钥存于系统钥匙串或密钥文件 | 逐条存入钥匙串会使未签名或升级后的程序反复弹窗，夜间定时任务可能因此卡住；主密钥只在首次需要时读取一次，之后留在内存 |
 | 12 | 备份文件由核心分配目录、登记和清理 | 清理规则对所有产品一致，且只会删除核心登记过的文件 |
 | 13 | MySQL 的导出与恢复调用官方客户端工具，不自行实现 | 字符集、触发器、存储过程、生成列等细节繁多，自行实现难以保证备份可恢复 |
+| 14 | 界面以桌面 App 为主设计，采用「运维风格」 | 仓库所有者定稿，见[设计规范](design/README.md)；浏览器与手机使用同一套组件的简化布局 |
+| 15 | 实时视图不创建任务 | 每隔几秒的查询会淹没任务与事件记录；仅限插件声明的安全视图 |
 
 判断归属的标准：认识具体产品的代码放插件，通用机制放核心。
 
@@ -58,7 +60,7 @@ web/                  前端
 plugins/              各产品插件
 ```
 
-依赖方向：`custosd → custos-core → custos-protocol、custos-platform`；`plugins/* → custos-plugin-sdk → custos-protocol`。
+依赖方向：`custosd → custos-core → custos-protocol、custos-platform`，`custos-platform → custos-protocol`（仅复用敏感值类型）；`plugins/* → custos-plugin-sdk → custos-protocol`。
 
 ## 插件
 

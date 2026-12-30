@@ -41,6 +41,7 @@ Custos 是项目现场运维工具。本文件面向代码实施者（Codex）�
 - 不在异步任务里执行阻塞操作。
 - 前端使用 Vue 3 组合式 API 与 `<script setup lang="ts">`，开启 TypeScript 严格模式，不用 `any` 绕过类型检查。
 - 前端组件不得直接调用 `fetch` 或 Tauri API，一律经 `Transport` 接口。
+- 界面按 `docs/design/README.md` 及定稿图实现，颜色一律使用其中的变量。未实现的能力不用假数据占位。
 - 前端不得用 `v-html` 渲染插件或服务端返回的内容。
 - 开发工具的版本由仓库根目录的 `mise.toml` 统一管理，Rust 以 `rust-toolchain.toml` 为准。文档中的安装步骤一律使用 mise，不要求单独安装工具。
 - 新增依赖需在 PR 中说明理由。
