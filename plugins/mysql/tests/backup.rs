@@ -16,7 +16,12 @@ use std::{
 
 /// 含选项文件中所有须转义的字符。
 const HARD: &str = " T019-\"私'密\\n#;=\t[x]\\ ";
-const ODD: &str = "-odd `库 %_";
+/// Windows 上的工具不能接收中文名称，另行验证其被拒绝。
+const ODD: &str = if cfg!(windows) {
+    "-odd `x %_"
+} else {
+    "-odd `库 %_"
+};
 
 struct Env {
     tmp: tempfile::TempDir,
@@ -389,6 +394,10 @@ fn export(env: &mut Env) -> Result {
         }
         v
     };
+    if cfg!(windows) {
+        env.refuse("export", go(json!({})), &c, "tool_incompatible")?;
+        return Ok(());
+    }
     let (out, sql, _) = env.dump(
         "export",
         go(json!({"where":"id = 1 AND name LIKE '中文%'"})),
