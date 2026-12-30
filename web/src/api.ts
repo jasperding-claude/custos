@@ -96,7 +96,10 @@ export interface Preset extends PresetSummary {
 export type PresetContent = Pick<Preset, 'name' | 'plugin' | 'action' | 'input'>
 /** 已保存的连接。secrets 只有已设置的字段名，内容从不返回。 */
 export type Environment = 'production' | 'test'
+export type CredentialSide = 'current' | 'staged'
 export interface Saved {
+  rotation_task?: number | null
+  rotation_active?: boolean
   environment: Environment
   id: number
   name: string
@@ -242,7 +245,14 @@ export interface Transport {
   updateConnection(id: number, version: number, draft: Draft): Promise<Saved>
   deleteConnection(id: number, version: number): Promise<void>
   /** 测试已保存的连接。 */
-  testConnection(id: number): Promise<Task>
+  testConnection(id: number, side?: CredentialSide): Promise<Task>
+  rotate(
+    id: number,
+    secrets: Record<string, string>,
+    input: unknown,
+    confirm: Confirm,
+  ): Promise<Task>
+  resolveRotation(id: number, side: CredentialSide, version: number): Promise<Saved>
   /** 测试尚未保存的内容。带 id 时，未填写的敏感字段取自该连接。 */
   testDraft(draft: Omit<Draft, 'environment'>, id?: number): Promise<Task>
   audit(filter: AuditFilter): Promise<Page<AuditEntry>>

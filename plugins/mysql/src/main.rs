@@ -12,6 +12,7 @@ mod feed;
 mod filter;
 mod grants;
 mod overview;
+mod password;
 mod restore;
 mod scan;
 mod sessions;
@@ -56,7 +57,7 @@ fn duration(seconds: u64) -> String {
     }
 }
 
-const ACTIONS: [&str; 14] = [
+const ACTIONS: [&str; 18] = [
     "test_connection",
     "overview",
     "sessions",
@@ -71,6 +72,10 @@ const ACTIONS: [&str; 14] = [
     "verify_backup",
     "import_preview",
     "import",
+    "change_password_preview",
+    "change_password",
+    "discard_password_preview",
+    "discard_password",
 ];
 
 async fn run(
@@ -108,6 +113,27 @@ async fn run(
             Db::open(&ctx).await?
         };
         let output = match name {
+            "change_password_preview"
+            | "change_password"
+            | "discard_password_preview"
+            | "discard_password" => {
+                password::run(&ctx, &mut db, name, &input)
+                    .await
+                    .map_err(|mut e| {
+                        if name == "change_password"
+                            && matches!(
+                                e.reason,
+                                "read_only"
+                                    | "permission_denied"
+                                    | "password_policy"
+                                    | "current_required"
+                            )
+                        {
+                            e.message.push_str("。服务端拒绝了修改，请先测试原密码");
+                        }
+                        e
+                    })
+            }
             "test_connection" => overview::test(&mut db).await,
             "overview" => overview::overview(&mut db, false).await,
             "sessions" => {

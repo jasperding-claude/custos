@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import NewPassword from './NewPassword.vue'
 import TaskOutput from './TaskOutput.vue'
 import {
   computed,
@@ -223,8 +224,13 @@ async function copyCommand() {
     copied.value = '无法访问剪贴板，请手动复制'
   }
 }
+const rotating = props.action.implements === 'credential.rotate/v1'
+const password = ref<InstanceType<typeof NewPassword>>()
 const ready = computed(
-  () => preview.value?.task?.state === 'succeeded' && typed.value === preview.value.name,
+  () =>
+    preview.value?.task?.state === 'succeeded' &&
+    typed.value === preview.value.name &&
+    (!rotating || password.value?.valid),
 )
 function discard() {
   confirmDialog.value?.close()
@@ -234,12 +240,9 @@ function discard() {
   typed.value = ''
 }
 if (dangerous) watch([value, raw, chosen], discard, { deep: true, flush: 'sync' })
-watch(
-  () => target.value?.version,
-  () => {
-    if (preview.value) discard()
-  },
-)
+watch([() => target.value?.version, () => target.value?.rotation_task], () => {
+  if (preview.value) discard()
+})
 onUnmounted(discard)
 async function startPreview(input: unknown) {
   discard()
@@ -276,7 +279,7 @@ async function resumePreview() {
     await nextTick()
     if (!tab.background && preview.value?.task === task && !confirmDialog.value?.open) {
       confirmDialog.value?.showModal()
-      confirmInput.value?.focus()
+      if (!rotating) confirmInput.value?.focus()
     }
   } catch (e) {
     if (generation === n && preview.value === p) {
@@ -287,6 +290,7 @@ async function resumePreview() {
 }
 onDeactivated(() => {
   generation++
+  if (rotating) discard()
   confirmDialog.value?.close()
   prompt.value?.close()
 })
@@ -340,7 +344,14 @@ function accept() {
 }
 function submit() {
   if (tab.background) return
-  if (running.value || busy.value || !loaded.value || missingPreset.value) return
+  if (
+    target.value?.rotation_task ||
+    running.value ||
+    busy.value ||
+    !loaded.value ||
+    missingPreset.value
+  )
+    return
   problem.value = ''
   const input = read()
   if (props.action.connection && !target.value) {
@@ -370,7 +381,23 @@ async function execute(
   if (busy.value) return
   busy.value = true
   try {
-    const task = await session.api.create(props.plugin, props.action.id, input, connection, confirm)
+    let task: Task
+    if (rotating) {
+      const properties = workspace.plugin(props.plugin)?.connection?.schema.properties ?? {}
+      const key = Object.keys(properties).find((k) => properties[k].writeOnly)
+      if (!key || !connection || !confirm || !password.value?.valid) {
+        message.value = '请核对连接和新密码'
+        return
+      }
+      const request = session.api.rotate(
+        connection,
+        { [key]: password.value.take() },
+        input,
+        confirm,
+      )
+      discard()
+      task = await request
+    } else task = await session.api.create(props.plugin, props.action.id, input, connection, confirm)
     if (!alive) return
     discard()
     tab.output = task.id
@@ -387,6 +414,7 @@ async function execute(
   } catch (e) {
     editing.value = true
     if (confirm) discard()
+    if (rotating) void workspace.loadConnections()
     fail(e)
   } finally {
     busy.value = false
@@ -411,11 +439,15 @@ async function fail(e: unknown) {
     <strong>{{ action.title }}</strong>
     <small class="truncate mono">{{ summary }}</small>
     <button class="push" :disabled="running" @click="editing = true">修改参数</button>
-    <button :disabled="running || busy" @click="submit">重新执行</button>
+    <button :disabled="running || busy || !!target?.rotation_task" @click="submit">重新执行</button>
   </div>
   <h1 v-else>{{ action.title }}</h1>
   <p v-if="missingPreset" role="alert" class="error">
     已存配置不存在或已删除，请从左侧选择其他网络图或关闭此标签。
+  </p>
+  <p v-if="target?.rotation_task" class="warn" role="alert">
+    ◆ 密码修改中或待确认，任务和计划已暂停。
+    <RouterLink :to="'/connections/' + target.id">查看并处理</RouterLink>
   </p>
   <form v-if="editing && !missingPreset" class="panel" @submit.prevent="submit">
     <p class="warn" v-if="action.implements === 'backup.create/v1'">
@@ -466,7 +498,7 @@ async function fail(e: unknown) {
     <button
       class="primary"
       type="submit"
-      :disabled="busy || !loaded || (!!preview && !preview.task)"
+      :disabled="busy || !!target?.rotation_task || !loaded || (!!preview && !preview.task)"
     >
       {{ dangerous ? '预览影响' : '执行动作' }}
     </button>
@@ -501,6 +533,7 @@ async function fail(e: unknown) {
       没有已有内容会被覆盖，不需要自动备份
     </p>
     <form v-if="preview.task.state === 'succeeded'" class="field" @submit.prevent="confirmed">
+      <NewPassword v-if="rotating" ref="password" />
       <strong>请输入「{{ preview.name }}」以确认执行</strong>
       <small>预览 10 分钟内有效，修改参数或连接后须重新预览</small>
       <input
@@ -542,7 +575,7 @@ async function fail(e: unknown) {
     @missing="missing"
   />
   <Presets
-    v-if="!missingPreset"
+    v-if="!missingPreset && !rotating"
     v-show="editing"
     :key="tab.output && !loaded ? 'restore' : 'edit'"
     :preset="tab.output || loaded ? undefined : preset"

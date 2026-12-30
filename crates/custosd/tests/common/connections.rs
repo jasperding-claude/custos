@@ -49,6 +49,27 @@ impl Server {
         })
     }
 
+    async fn rotation_conflicts(&self, version: i64, body: Value) -> Result {
+        let read = "connections/1";
+        self.checked("POST", "connections/1/rotate", body, 409)
+            .await?;
+        self.checked(
+            "PUT",
+            read,
+            json!({"version":version,"name":"db","environment":"test","config":{"host":"new"}}),
+            409,
+        )
+        .await?;
+        self.checked(
+            "DELETE",
+            &format!("{read}?version={version}"),
+            Value::Null,
+            409,
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn wait_task(&self, id: i64, state: &str) -> Result<Value> {
         loop {
             let t = self
@@ -526,3 +547,148 @@ mod backups;
 
 #[path = "schedules.rs"]
 mod schedules;
+
+#[tokio::test]
+async fn rotate_through_http() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let plugins = tmp.path().join("plugins");
+    tokio::task::spawn_blocking(move || -> Result {
+        common::install(&plugins, &build_echo()?)?;
+        let manifest = plugins.join("custos.echo/0.1.0/plugin.toml");
+        let mut source = fs::read_to_string(&manifest)?;
+        source.push_str("\n[[views]]\nid='live'\ntitle='测试'\naction='test_connection'\n");
+        fs::write(manifest, source)?;
+        Ok(())
+    })
+    .await??;
+    timeout(Duration::from_secs(90), exercise_rotation(tmp.path())).await?
+}
+
+async fn exercise_rotation(data: &Path) -> Result {
+    let log = tokio::fs::File::create(data.join("daemon.log"))
+        .await?
+        .into_std()
+        .await;
+    let launch = || {
+        daemon(data)
+            .stdout(log.try_clone()?)
+            .stderr(log.try_clone()?)
+            .spawn()
+    };
+    let mut s = Server::wait_ready(data, launch()?).await?;
+    let new = json!({"environment":"test","plugin":"custos.echo","name":"db","config":{"host":"local"},"secrets":{"password":PASSWORD}});
+    s.checked("POST", "connections", new, 201).await?;
+    s.checked("POST","schedules",json!({"name":"plan","plugin":"custos.echo","action":"test_connection","connection_id":1,"cron":"0 0 * * *","enabled":true,"input":{}}),201).await?;
+    let route = "connections/1/rotate";
+    let resolve = "connections/1/resolve";
+    let read = "connections/1";
+    let mut version = 1;
+    for mode in ["wait", "cancel", "fail", "ok"] {
+        let input = match mode {
+            "cancel" | "wait" => json!({"mode":"wait"}),
+            "fail" => json!({"mode":"fail"}),
+            _ => json!({}),
+        };
+        let preview=s.checked("POST","tasks",json!({"plugin":"custos.echo","action":"rotate_preview","input":input,"connection_id":1}),201).await?["id"].as_i64().ok_or("preview")?;
+        s.wait_task(preview, "succeeded").await?;
+        let confirm = json!({"name":"db","preview_task":preview});
+        let body = json!({"confirm":confirm,"secrets":{"password":REPLACEMENT},"input":input});
+        s.checked("POST","tasks",json!({"plugin":"custos.echo","action":"rotate","input":input,"connection_id":1,"confirm":confirm}),422).await?;
+        s.checked(
+            "POST",
+            route,
+            json!({"secrets":{"password":REPLACEMENT},"input":input}),
+            428,
+        )
+        .await?;
+        let t = s.checked("POST", route, body.clone(), 201).await?;
+        assert_eq!(t["input"], input);
+        let id = t["id"].as_i64().ok_or("task")?;
+        if mode == "ok" {
+            s.wait_task(id, "succeeded").await?;
+        } else {
+            if mode == "fail" {
+                s.wait_task(id, "failed").await?;
+            } else {
+                loop {
+                    let history = s
+                        .checked("GET", &format!("tasks/{id}/events"), Value::Null, 200)
+                        .await?;
+                    if history["items"]
+                        .as_array()
+                        .ok_or("events")?
+                        .iter()
+                        .any(|v| v["kind"] == "progress")
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                s.checked("POST", resolve, json!({"use":"current"}), 409)
+                    .await?;
+                s.rotation_conflicts(version, body.clone()).await?;
+                if mode == "cancel" {
+                    s.checked("POST", &format!("tasks/{id}/cancel"), Value::Null, 202)
+                        .await?;
+                    s.wait_task(id, "cancelled").await?;
+                } else {
+                    s.child.kill().await?;
+                    s = Server::wait_ready(data, launch()?).await?;
+                    s.wait_task(id, "interrupted").await?;
+                }
+            }
+            assert_eq!(
+                s.checked("GET", read, Value::Null, 200).await?["rotation_task"],
+                id
+            );
+            s.rotation_conflicts(version, body).await?;
+            s.checked("POST", "connections/1/test", Value::Null, 409)
+                .await?;
+            s.checked(
+                "POST",
+                "connections/test",
+                json!({"id":1,"plugin":"custos.echo","name":"db","config":{"host":"local"}}),
+                409,
+            )
+            .await?;
+            s.checked(
+                "POST",
+                "views/custos.echo/live",
+                json!({"connection_id":1,"input":{}}),
+                409,
+            )
+            .await?;
+            s.checked("POST", "schedules/1/run", Value::Null, 409)
+                .await?;
+            assert_eq!(
+                s.checked("GET", "schedules/1", Value::Null, 200).await?["problem"]["code"],
+                "credential_pending"
+            );
+            s.checked("POST", resolve, json!({"use":"staged"}), 409)
+                .await?;
+            for side in ["current", "staged"] {
+                let probe = s
+                    .checked("POST", &format!("{read}/test?use={side}"), Value::Null, 201)
+                    .await?;
+                s.wait_task(probe["id"].as_i64().ok_or("probe")?, "succeeded")
+                    .await?;
+            }
+            let side = if mode == "fail" { "staged" } else { "current" };
+            s.checked("POST", resolve, json!({"use":side,"version":version}), 200)
+                .await?;
+        }
+        version += 1;
+        let c = s.checked("GET", read, Value::Null, 200).await?;
+        assert!(c["rotation_task"].is_null());
+        assert_eq!(c["version"], version);
+        assert!(s.checked("GET", "schedules/1", Value::Null, 200).await?["problem"].is_null());
+        s.checked("GET", "audit", Value::Null, 200).await?;
+        for file in ["tasks.db", "tasks.db-wal", "tasks.db-shm", "daemon.log"] {
+            scan(&tokio::fs::read(data.join(file)).await?)?;
+        }
+    }
+    s.checked("POST", "shutdown", json!({}), 202).await?;
+    assert!(s.child.wait().await?.success());
+    scan(&tokio::fs::read(data.join("tasks.db")).await?)?;
+    scan(&tokio::fs::read(data.join("daemon.log")).await?)
+}

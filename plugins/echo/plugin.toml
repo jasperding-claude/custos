@@ -100,3 +100,21 @@ implements = "backup.verify/v1"
 input_schema = "schemas/restore.json"
 result_view = "text"
 connection = true
+
+[[actions]]
+id = "rotate_preview"
+title = "预览凭据测试"
+risk = "safe"
+input_schema = "schemas/test_connection.json"
+result_view = "text"
+connection = true
+
+[[actions]]
+id = "rotate"
+title = "测试凭据轮换"
+risk = "dangerous"
+preview = "rotate_preview"
+implements = "credential.rotate/v1"
+input_schema = "schemas/test_connection.json"
+result_view = "text"
+connection = true

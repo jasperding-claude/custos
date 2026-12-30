@@ -424,7 +424,7 @@ if (process.platform === 'darwin') await step('钥匙串', () => verifyConnectio
 await step('MySQL 插件', async () => {
   const text = await command(
     'cargo',
-    ['test', '--locked', '-p', 'custos-mysql', '--test', 'server', '--', '--nocapture'],
+    ['test', '--locked', '-p', 'custos-mysql', '--test', 'server', '--test', 'password', '--', '--nocapture'],
     { limit: 1800, show: /panicked|^Error/ },
   )
   if (/^SKIPPED/m.test(text))
@@ -606,6 +606,7 @@ function checkCopy(port) {
 }
 async function withDatabase(run) {
   const password = 'verify-' + randomUUID()
+  secrets.push([password, '<密码>'])
   const example = ['--locked', '-p', 'custos-mysql', '--example', 'serve']
   await command('cargo', ['build', ...example], { limit: 1800 })
   if (finishing) return
@@ -809,6 +810,84 @@ async function ui() {
         store.close()
       }
       await page.goto(home)
+      // 仅锁定临时实例中的测试账号，模拟预览后无法登录。
+      const restrict = (enabled) => {
+        const client = path.join(process.env.CUSTOS_TEST_MYSQL_TOOLS || '', 'mysql')
+        const result = spawnSync(client, ['--no-defaults', '-h127.0.0.1', '-P' + info.port, '-uroot'], {
+          input: enabled ? "ALTER USER ops@'%' ACCOUNT LOCK" : "ALTER USER ops@'%' ACCOUNT UNLOCK",
+          timeout: 30000,
+        })
+        if (result.status !== 0) throw new Error('未能切换临时账号锁定状态')
+      }
+      const dialog = page.locator('dialog[open]')
+      const previewPassword = async () => {
+        await page.goto(home)
+        await page.locator('.action-link', { hasText: '修改密码' }).click()
+        await page.getByRole('button', { name: '预览影响' }).click()
+        await dialog.getByText('密码策略', { exact: true }).waitFor()
+        await dialog.locator('.command code', { hasText: "BY '<新密码>'" }).waitFor()
+      }
+      const generatePassword = async () => {
+        await dialog.getByRole('button', { name: '随机生成 24 位' }).click()
+        const generated = await dialog.locator('.generated').innerText()
+        secrets.push([generated, '<密码>'])
+        await dialog.getByRole('button', { name: '隐藏', exact: true }).click()
+        if (generated.length !== 24 || await dialog.locator('.generated').count())
+          throw new Error('一次性密码显示异常')
+        await dialog.getByLabel('确认名称').fill(name)
+        return generated
+      }
+      const mobileShot = async (label) => {
+        await page.setViewportSize({ width: 375, height: 800 })
+        await shot(label)
+        if (await page.evaluate(() => [document.documentElement, ...document.querySelectorAll('dialog[open]')]
+          .some(el => el.scrollWidth > el.clientWidth + 1))) throw new Error('手机改密界面溢出')
+        await page.setViewportSize({ width: 1440, height: 900 })
+      }
+      const tested = [password]
+      await previewPassword()
+      await shot('11-改密深色')
+      await mobileShot('11-改密手机')
+      await page.setViewportSize({ width: 375, height: 800 })
+      await dialog.getByLabel('确认名称').scrollIntoViewIfNeeded()
+      await shot('11-改密手机确认')
+      await page.setViewportSize({ width: 1440, height: 900 })
+      tested.push(await generatePassword())
+      const client = path.join(process.env.CUSTOS_TEST_MYSQL_TOOLS || '', 'mysql')
+      if (spawnSync(client, ['--version']).status === 0) {
+        restrict(true)
+        try {
+          await dialog.locator('form .danger').click()
+          await state('失败')
+        } finally {
+          restrict(false)
+        }
+        await page.goto(home)
+        await page.locator('main h2', { hasText: '密码待确认' }).waitFor()
+        await page.locator('main .rotation-error').waitFor()
+        await shot('11-待确认深色')
+        await mobileShot('11-待确认手机')
+        await page.getByLabel('主题').selectOption('light')
+        await shot('11-待确认浅色')
+        await page.getByRole('button', { name: '测试新密码' }).click()
+        await page.locator('main .buttons', { hasText: '测试新密码' }).locator('[data-state=failed]').waitFor()
+        await page.getByRole('button', { name: '测试原密码' }).click()
+        await page.getByRole('button', { name: '选用原密码' }).click()
+        await page.getByRole('button', { name: '测试连接' }).waitFor()
+        await previewPassword()
+        await shot('11-改密浅色')
+        tested.push(await generatePassword())
+      }
+      await dialog.locator('form .danger').click()
+      await state('成功')
+      await page.getByText('新密码已重新登录验证', { exact: true }).waitFor()
+      await shot('11-改密成功')
+      await page.getByLabel('主题').selectOption('dark')
+      if (await page.evaluate((values) => values.some(v => [
+        location.href, JSON.stringify(localStorage), JSON.stringify(sessionStorage),
+        document.body.innerText, ...Array.from(document.querySelectorAll('input'), el => el.value),
+      ].some(text => text.includes(v))), tested)) throw new Error('改密后页面残留密码')
+      await page.goto(home)
       let backup
       await page.locator('.action-link', { hasText: '检查备份工具' }).click()
       await run()
@@ -989,7 +1068,7 @@ async function ui() {
         await page.getByRole('button', { name: label, exact: true }).click()
       await page.waitForURL(/#\/connections$/)
       for (const file of ['tasks.db', 'tasks.db-wal'])
-        if (existsSync(path.join(data, file)) && readFileSync(path.join(data, file)).includes(password))
+        if (existsSync(path.join(data, file)) && tested.some(value => readFileSync(path.join(data, file)).includes(value)))
           throw new Error('数据库中存在明文密码')
       return 'MySQL ' + info.version
     })

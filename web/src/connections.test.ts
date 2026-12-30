@@ -830,3 +830,83 @@ it('危险操作只按文本展示命令，复制后仍需确认', async () => {
     Reflect.deleteProperty(navigator, 'clipboard')
   }
 })
+
+it('改密仅在确认时提交秘密，生成值隐藏、切换标签和提交后均清除', async () => {
+  vi.mocked(api.plugins).mockResolvedValue({
+    ...catalog,
+    plugins: catalog.plugins.map((p) => ({
+      ...p,
+      actions: [
+        ...p.actions,
+        { ...base, id: 'preview', title: '预览', risk: 'safe', input_schema: none },
+        {
+          ...base,
+          id: 'rotate',
+          title: '修改密码',
+          risk: 'dangerous',
+          input_schema: none,
+          implements: 'credential.rotate/v1',
+          preview: 'preview',
+        },
+      ],
+    })),
+  })
+  api.rotate = vi.fn(async (_id, _secrets, input) => done('db', 'rotate', input))
+  const url = '/action/db/rotate?connection=1'
+  await open(url)
+  await click('预览影响')
+  await type('确认名称', '生产库')
+  await type('新密码', SECRET)
+  await type('再次输入新密码', 'different')
+  expect(button('修改密码')?.disabled).toBe(true)
+  expect(root.textContent).toContain('两次输入不一致')
+  await click('随机生成 24 位')
+  const generated = field('新密码').value
+  expect(generated).toHaveLength(24)
+  expect(root.textContent).toContain(generated)
+  expect(root.textContent).toContain('强度 · 强')
+  await click('隐藏')
+  expect(root.textContent).not.toContain(generated)
+  await router.push('/connections/1')
+  await settle()
+  await router.push(url)
+  await settle()
+  expect(field('新密码')).toBeNull()
+  await click('预览影响')
+  expect(field('新密码').value).toBe('')
+  await type('新密码', SECRET)
+  await type('再次输入新密码', SECRET)
+  await type('确认名称', '生产库')
+  await click('修改密码')
+  expect(api.rotate).toHaveBeenCalledWith(
+    1,
+    { password: SECRET },
+    {},
+    { name: '生产库', preview_task: 2 },
+  )
+  expect(field('新密码')).toBeNull()
+  const visible =
+    JSON.stringify([tasks, localStorage, sessionStorage, vi.mocked(api.create).mock.calls]) +
+    root.innerHTML
+  for (const value of [SECRET, generated]) expect(visible).not.toContain(value)
+})
+
+it('待确认时只提供手工测试，成功后才能选定', async () => {
+  const failure = '权限不足。服务端拒绝了修改，请先测试原密码'
+  const task = done('db', 'rotate', {}, { state: 'failed', error_message: failure })
+  saved = [record({ rotation_task: task.id })]
+  api.resolveRotation = vi.fn(async () => (saved[0] = record({ version: 2 })))
+  await open('/connections/1')
+  expect(root.textContent).toContain('密码待确认')
+  expect(root.textContent).toContain(failure)
+  expect(button('测试连接')).toBeUndefined()
+  expect(button('删除')).toBeUndefined()
+  expect(api.testConnection).not.toHaveBeenCalled()
+  expect(button('选用新密码')?.disabled).toBe(true)
+  await click('测试新密码')
+  expect(api.testConnection).toHaveBeenCalledWith(1, 'staged')
+  expect(button('选用原密码')?.disabled).toBe(true)
+  await click('选用新密码')
+  expect(api.resolveRotation).toHaveBeenCalledWith(1, 'staged', 1)
+  expect(button('测试连接')).toBeDefined()
+})

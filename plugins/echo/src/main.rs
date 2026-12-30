@@ -59,7 +59,7 @@ async fn test_connection(ctx: Context, input: Value) -> Result<Value, RpcError> 
     }
 }
 
-const ACTIONS: [&str; 11] = [
+const ACTIONS: [&str; 13] = [
     "crash_preview",
     "hang_preview",
     "echo",
@@ -71,6 +71,8 @@ const ACTIONS: [&str; 11] = [
     "restore_preview",
     "restore",
     "test_backup",
+    "rotate_preview",
+    "rotate",
 ];
 
 fn main() -> Result<(), custos_protocol::Error> {
@@ -86,6 +88,8 @@ fn main() -> Result<(), custos_protocol::Error> {
         preview_restore,
         apply_restore,
         try_restore,
+        preview_rotate,
+        rotate,
     ] = ACTIONS;
     Plugin::new(ID, VERSION)
         .action(echo, |_, input| async move {
@@ -94,6 +98,16 @@ fn main() -> Result<(), custos_protocol::Error> {
         })
         .action(counter, count)
         .action(test, test_connection)
+        .action(preview_rotate, |_, _| async {
+            Ok(json!({"text":"模拟凭据轮换"}))
+        })
+        .action(rotate, |ctx, input| async move {
+            let c = ctx.connection().ok_or_else(invalid)?;
+            if c.staged.as_ref().and_then(|s| s.get("password")).is_none() {
+                return Err(invalid());
+            }
+            test_connection(ctx, input).await
+        })
         .action(create, backup)
         .action(try_restore, restore)
         .action(preview_restore, async |ctx, input| {

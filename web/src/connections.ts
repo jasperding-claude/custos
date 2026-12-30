@@ -67,6 +67,8 @@ export function address(c: Saved) {
 }
 
 export function marker(c: Saved) {
+  if (c.rotation_task)
+    return { icon: '◆', label: c.rotation_active ? '正在修改密码' : '密码待确认', tone: 'warn' }
   const state = c.last_test?.current && c.last_test.state
   if (state === 'succeeded') return { icon: '●', label: '测试成功', tone: 'ok' }
   if (state === 'failed') return { icon: '■', label: '测试失败', tone: 'error' }

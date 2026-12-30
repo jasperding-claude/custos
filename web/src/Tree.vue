@@ -55,7 +55,11 @@ const items = computed(() => {
           !!workspace.plugin(c.plugin)?.views?.length ||
           workspace.actions.some((x) => x.p.id === c.plugin && x.a.connection),
         status: marker(c),
-        note: /^\d+\.\d+\.\d+\.\d+$/.test(host) ? host.split('.').slice(-2).join('.') : host,
+        note: c.rotation_task
+          ? marker(c).label
+          : /^\d+\.\d+\.\d+\.\d+$/.test(host)
+            ? host.split('.').slice(-2).join('.')
+            : host,
       })
       if (!expanded.value.has(path)) continue
       const views = workspace.plugin(c.plugin)?.views ?? []

@@ -549,6 +549,62 @@ pub fn named(row: &Row, names: &[&str]) -> Option<String> {
     text(row, index)
 }
 
+impl Db {
+    // 不调用 trace，也不把驱动错误原文带出此处。
+    pub async fn alter(&mut self, sql: &str, rules: &str) -> Result<()> {
+        let conn = self.conn.as_mut().ok_or_else(disconnected)?;
+        let result = timeout(QUERY, conn.query_drop(sql))
+            .await
+            .map_err(|_| Fault::timeout())?;
+        match result {
+            Err(Error::Server(e)) => Err(match e.code {
+                3892 => Fault::new("current_required", "服务端要求验证当前密码"),
+                1819 | 3638 | 3639 | 3879 => Fault::new(
+                    "password_policy",
+                    format!(
+                        "服务端拒绝新密码（MySQL {}），请核对密码强度与历史限制。{rules}",
+                        e.code
+                    ),
+                ),
+                1290 => Fault::new("read_only", "服务端限制写入，请确认实例可写并在主库执行"),
+                1044 | 1142 | 1143 | 1227 | 1370 => Fault::new(
+                    "permission_denied",
+                    "修改账号权限不足，双密码操作还需 APPLICATION_PASSWORD_ADMIN 或相应管理权限",
+                ),
+                _ => server(e.code, &e.state),
+            }),
+            other => other.map_err(Fault::from),
+        }
+    }
+
+    pub async fn verify_password(&self, password: &str, account: &str) -> Result<()> {
+        // 复用首次协商后的配置和 CA，不复用会话，也不再次降级 TLS。
+        let mut conn = timeout(CONNECT, Conn::new(self.opts.clone().pass(Some(password))))
+            .await
+            .map_err(|_| connect_timeout())?
+            .map_err(|e| {
+                Fault::new(
+                    "verification",
+                    format!(
+                        "已提交修改，但新密码重新登录失败：{}",
+                        Fault::from(e).message
+                    ),
+                )
+            })?;
+        let matched: Option<String> = timeout(QUERY, conn.query_first("SELECT CURRENT_USER()"))
+            .await
+            .map_err(|_| Fault::timeout())??;
+        if matched.as_deref() != Some(account) {
+            return Err(Fault::new(
+                "verification",
+                "重新登录匹配的账号发生变化，请人工确认",
+            ));
+        }
+        let _ = timeout(QUERY, conn.disconnect()).await;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

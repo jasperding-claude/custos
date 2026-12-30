@@ -256,8 +256,14 @@ export function createTransport(send: Fetcher): Transport {
       request(send, 'connections/' + id + '?version=' + version, {
         method: 'DELETE',
       }),
-    testConnection: (id) =>
-      request(send, 'connections/' + id + '/test', { method: 'POST' }),
+    testConnection: (id, side) =>
+      request(send, 'connections/' + id + '/test' + (side ? '?use=' + side : ''), {
+        method: 'POST',
+      }),
+    rotate: (id, secrets, input, confirm) =>
+      request(send, 'connections/' + id + '/rotate', json('POST', { secrets, input, confirm })),
+    resolveRotation: (id, side, version) =>
+      request(send, 'connections/' + id + '/resolve', json('POST', { use: side, version })),
     testDraft: (draft, id) =>
       request(send, 'connections/test', json('POST', { ...draft, id })),
     audit: (filter) => request(send, 'audit' + query({ ...filter })),
