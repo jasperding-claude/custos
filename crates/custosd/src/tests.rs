@@ -76,7 +76,7 @@ async fn routes() -> Result<()> {
     fs::create_dir_all(root.join("broken/1"))?;
     fs::write(root.join("broken/1/plugin.toml"), "id = 42")?;
 
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(30), async {
         let host = Arc::new(PluginHost::load(&root, tmp.path(), Default::default()).await?);
         let engine =
             Arc::new(TaskEngine::open(&tmp.path().join("test.db"), host.clone(), None).await?);

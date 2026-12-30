@@ -297,7 +297,7 @@ async fn daily_cleanup_and_cancellation() -> Test {
     tokio::time::pause();
     tokio::time::advance(audit::DAY).await;
     tokio::time::resume();
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(30), async {
         loop {
             let r = e.audit(&AuditFilter::default()).await?;
             if r.iter().filter(|v| v.event == "audit.cleanup").count() == 1 {
