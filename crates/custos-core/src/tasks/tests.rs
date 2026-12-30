@@ -912,7 +912,9 @@ async fn plugin_receives_current_and_staged_values() -> Test {
         input: json!({}),
         connection: crate::redact::wire(&data),
     };
-    let (reply, _guard) = host.enqueue("test", params, mpsc::channel(1).0).await?;
+    let (reply, _guard) = host
+        .enqueue("test", params, mpsc::channel(1).0, None)
+        .await?;
     let invoke = call(&mut rx, 1).await?;
     let wire: Value = serde_json::from_slice(invoke.message.expose())?;
     let received: Credentials = serde_json::from_value(wire["params"]["connection"].clone())?;
@@ -1024,6 +1026,120 @@ async fn changing_only_environment_is_versioned_and_audited() -> Test {
         .await?;
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].detail, "version 2");
+    engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_queries() -> Test {
+    timeout(Duration::from_secs(75), exercise_views()).await?
+}
+
+async fn exercise_views() -> Test {
+    let dir = tempfile::tempdir()?;
+    let (mut host, mut rx) = connected()?;
+    let client = Arc::get_mut(&mut host)
+        .ok_or("shared")?
+        .clients
+        .get_mut("test")
+        .ok_or("missing")?;
+    let m = &mut Arc::get_mut(&mut client.plugin).ok_or("shared")?.manifest;
+    // 即使绕过清单解析，核心仍须拒绝危险、非安全以及无需连接的动作。
+    for name in ["test_connection", "crash", "run", "count"] {
+        m.views.push(custos_protocol::View {
+            id: format!("v-{name}"),
+            title: name.into(),
+            action: name.into(),
+            refresh: 5,
+        });
+    }
+    let engine = Arc::new(with_file(&dir.path().join("db"), host, Some(1)).await?);
+    let c = engine.create_connection("test", input("first")).await?;
+    for name in ["test_connection", "crash", "v-crash", "v-run", "v-count"] {
+        assert!(matches!(
+            engine.query_view("test", name, c.id, json!({})).await,
+            Err(TaskError::Unknown)
+        ));
+    }
+    let view = "v-test_connection";
+    assert!(matches!(
+        engine.query_view("test", view, c.id, json!("bad")).await,
+        Err(TaskError::InvalidInput { .. })
+    ));
+    let run = |n| {
+        let e = engine.clone();
+        tokio::spawn(async move { e.query_view("test", view, c.id, json!({"n":n})).await })
+    };
+    let a = run(1);
+    let Some(Command::Invoke(first)) = rx.recv().await else {
+        return Err("invoke".into());
+    };
+    let b = run(1);
+    while engine.views.waiters() != 2 {
+        tokio::task::yield_now().await;
+    }
+    a.abort();
+    let _ = a.await;
+    assert!(!first.reply.is_closed());
+    for n in 0..140 {
+        first.events.send(log(0, n)).await?;
+    }
+    first.reply.send(success()).map_err(|_| "reply")?;
+    drop(first.events);
+    let data = b.await??;
+    assert_eq!(data.output, 42);
+    assert_eq!(data.events.len(), 128);
+    assert!(data.truncated);
+    drop(first.view);
+    let old = run(2);
+    let Some(Command::Invoke(pending)) = rx.recv().await else {
+        return Err("invoke".into());
+    };
+    engine
+        .update_connection(c.id, c.version, input("updated"))
+        .await?;
+    let changed = run(2);
+    let other = run(3);
+    let fourth = run(4);
+    let mut calls = vec![pending];
+    for _ in 0..3 {
+        let Some(Command::Invoke(call)) = rx.recv().await else {
+            return Err("invoke".into());
+        };
+        calls.push(call);
+    }
+    assert!(matches!(run(5).await?, Err(TaskError::ViewBusy)));
+    assert!(engine.list(None, 10).await?.is_empty());
+    assert_eq!(engine.max_event_id().await?, 0);
+    let task = call(&mut rx, create(&engine).await?).await?;
+    old.abort();
+    let _ = old.await;
+    assert!(matches!(rx.recv().await,Some(Command::Abandon(id)) if id==calls[0].id));
+    assert!(!task.reply.is_closed());
+    task.reply.send(success()).map_err(|_| "reply")?;
+    drop(task.events);
+    for call in calls {
+        let _ = call.reply.send(Err(Error::Exited));
+    }
+    for job in [changed, other, fourth] {
+        assert!(matches!(job.await?, Err(TaskError::ViewFailed(_))));
+    }
+    let slow = run(6);
+    let Some(Command::Invoke(hang)) = rx.recv().await else {
+        return Err("invoke".into());
+    };
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert!(matches!(slow.await?, Err(TaskError::ViewTimeout)));
+    assert!(matches!(rx.recv().await,Some(Command::Abandon(id)) if id==hang.id));
+    tokio::time::resume();
+    let last = run(7);
+    let Some(Command::Invoke(_last)) = rx.recv().await else {
+        return Err("invoke".into());
+    };
+    engine.stop.send_replace(true);
+    assert!(matches!(last.await?, Err(TaskError::Closed)));
+    drop(rx);
     engine.shutdown().await?;
     Ok(())
 }

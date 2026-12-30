@@ -70,11 +70,28 @@ async function events(init?: RequestInit) {
 }
 export const send: Fetcher = async (path, init) => {
   if (path === 'events') return events(init)
-  const reply = await invoke<{ status: number; body: string }>('api', {
-    method: init?.method ?? 'GET',
-    path,
-    body: init?.body ?? null,
-  })
+  const signal = init?.signal
+  signal?.throwIfAborted()
+  const cancellation = signal ? new Channel<number>() : undefined
+  let id: number | undefined
+  function abort() {
+    if (id !== undefined) void invoke('close_events', { id })
+  }
+  if (cancellation)
+    cancellation.onmessage = (value) => {
+      id = value
+      if (signal?.aborted) abort()
+    }
+  signal?.addEventListener('abort', abort, { once: true })
+  const reply = await invoke<{ status: number; body: string }>(
+    cancellation ? 'cancellable_api' : 'api',
+    {
+      ...(cancellation && { cancellation }),
+      method: init?.method ?? 'GET',
+      path,
+      body: init?.body ?? null,
+    },
+  ).finally(() => signal?.removeEventListener('abort', abort))
   return new Response(reply.body || null, { status: reply.status })
 }
 export const transport = createTransport(send)

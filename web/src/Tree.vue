@@ -50,16 +50,30 @@ const items = computed(() => {
         name: c.name,
         level: 2,
         parent: env,
-        children: workspace.actions.some((x) => x.p.id === c.plugin && x.a.connection),
+        children:
+          !!workspace.plugin(c.plugin)?.views?.length ||
+          workspace.actions.some((x) => x.p.id === c.plugin && x.a.connection),
         status: marker(c),
         note: /^\d+\.\d+\.\d+\.\d+$/.test(host) ? host.split('.').slice(-2).join('.') : host,
       })
-      if (expanded.value.has(path))
-        for (const { p, a, path: base } of workspace.actions)
-          if (p.id === c.plugin && a.connection) {
-            const url = base + '?connection=' + c.id
-            out.push({ key: url, path: url, name: a.title, level: 3, parent: path })
-          }
+      if (!expanded.value.has(path)) continue
+      const views = workspace.plugin(c.plugin)?.views ?? []
+      for (const v of views) {
+        const url = '/views/' + c.plugin + '/' + v.id + '/' + c.id
+        out.push({ key: url, path: url, name: v.title, level: 3, parent: path })
+      }
+      const more = workspace.actions.filter(
+        ({ p, a }) => p.id === c.plugin && a.connection && !views.some((v) => v.action === a.id),
+      )
+      const parent = views.length ? path + '/more' : path
+      if (views.length && more.length) {
+        out.push({ key: parent, name: '更多操作', level: 3, parent: path, children: true })
+        if (!expanded.value.has(parent)) continue
+      }
+      for (const { a, path: base } of more) {
+        const url = base + '?connection=' + c.id
+        out.push({ key: url, path: url, name: a.title, level: views.length ? 4 : 3, parent })
+      }
     }
   }
   if (workspace.graphs.length && group('graphs', '网络图'))
@@ -90,7 +104,7 @@ function toggle(x: Item) {
 }
 function activate(x: Item) {
   focus.value = x.key
-  if (x.group || (x.children && !open(x))) toggle(x)
+  if (x.group || (x.children && (!x.path || !open(x)))) toggle(x)
   if (x.path) {
     emit('navigate', x.path)
   }

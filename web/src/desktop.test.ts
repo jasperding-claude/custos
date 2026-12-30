@@ -107,7 +107,10 @@ function mount() {
 const up = { running: true, version: '1', expected: '1' }
 
 it('启动失败可重试，停止后不自动启动', async () => {
-  core.invoke.mockRejectedValueOnce({ message: '磁盘已满', log: '/x/custosd.log' })
+  core.invoke.mockRejectedValueOnce({
+    message: '磁盘已满',
+    log: '/x/custosd.log',
+  })
   const { root, click } = mount()
   expect(root.textContent).toContain('正在启动')
   await flush()
@@ -150,4 +153,34 @@ it('版本不同时提示，有任务时确认后才重启', async () => {
     confirmed: true,
   })
   expect(root.textContent).not.toContain('与应用版本')
+})
+
+it('实时视图经转发器请求，断开时释放正在等待的 HTTP 请求', async () => {
+  const controller = new AbortController()
+  core.invoke.mockResolvedValueOnce({
+    status: 200,
+    body: '{"output":{},"events":[],"truncated":false}',
+  })
+  const reply = transport.view(
+    'db.test',
+    'live',
+    1,
+    { n: 2 },
+    controller.signal,
+  )
+  expect(core.invoke).toHaveBeenCalledWith(
+    'cancellable_api',
+    expect.objectContaining({
+      path: 'views/db.test/live',
+      method: 'POST',
+      body: '{"connection_id":1,"input":{"n":2}}',
+    }),
+  )
+  controller.abort()
+  const channel = core.invoke.mock.calls[0][1].cancellation as {
+    onmessage: (id: number) => void
+  }
+  channel.onmessage(3)
+  expect(core.invoke).toHaveBeenCalledWith('close_events', { id: 3 })
+  await reply
 })

@@ -12,6 +12,7 @@ use custos_platform::{KeyError, KeyProvider, KeyStore};
 use custos_protocol::Connection as Credentials;
 mod presets;
 mod store;
+mod views;
 use super::{Error, Event, PluginHost};
 use custos_protocol::{InvokeParams, InvokeResult, code};
 use presets::Change;
@@ -27,11 +28,18 @@ use std::{
 };
 use store::Store;
 use tokio::sync::{mpsc, oneshot, watch};
+pub use views::ViewResult;
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum TaskError {
     #[error("危险动作需要有效确认")]
     ConfirmationRequired(&'static str),
+    #[error("实时查询超时")]
+    ViewTimeout,
+    #[error("实时查询繁忙，请稍后重试")]
+    ViewBusy,
+    #[error("{0}")]
+    ViewFailed(String),
     #[error("找不到插件或动作")]
     Unknown,
     #[error("输入字段 {path} 不符合规则 {rule}")]
@@ -187,6 +195,7 @@ impl Subscription {
 }
 
 pub struct TaskEngine {
+    views: views::Queries,
     keys: Arc<crypto::Keys>,
     host: Arc<PluginHost>,
     readers: SqlitePool,
@@ -307,6 +316,7 @@ impl TaskEngine {
         let (stop, closing) = watch::channel(false);
 
         let engine = Self {
+            views: views::Queries::new(),
             keys: keys.clone(),
             host: host.clone(),
             readers,
@@ -801,7 +811,7 @@ impl Runner {
         let (events, rx) = mpsc::channel(64);
         // 在处理下一个取消前，确保 Invoke 已进入同一插件的命令队列。
         let host = self.host.clone();
-        let reply = match host.enqueue(&plugin, params, events).await {
+        let reply = match host.enqueue(&plugin, params, events, None).await {
             Ok((reply, mut guard)) => {
                 guard.0 = None;
                 reply

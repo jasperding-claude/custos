@@ -331,3 +331,17 @@ it('必填优先，组内按定义顺序，自动展开错误选项', async () =
   const optional = await mount(ActionPage,{plugin:'p',action:{id:'a',risk:'safe',input_schema:{...input_schema,required:[]}}})
   expect(optional.querySelector('details')?.open).toBe(true)
 })
+
+it('时长列按秒筛选，显示分秒或时分秒，保留原始顺序', async () => {
+  const root = await mount(Result, {
+    view: 'table',
+    live: { search: '时长>=60', hierarchy: false },
+    data: {
+      columns: [{ key: 'elapsed', title: '时长', format: 'duration' }],
+      rows: [3723, 59, 1122, 60].map((elapsed) => ({ elapsed })),
+    },
+  })
+  expect(Array.from(root.querySelectorAll('td'), (td) => td.textContent?.trim())).toEqual([
+    '1:02:03', '18:42', '01:00',
+  ])
+})

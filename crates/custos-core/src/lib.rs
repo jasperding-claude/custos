@@ -72,6 +72,7 @@ type Stderr = Arc<Mutex<VecDeque<u8>>>;
 type Reply = oneshot::Sender<Result<InvokeResult, Error>>;
 
 struct Call {
+    view: Option<tokio::sync::OwnedSemaphorePermit>,
     redactor: redact::Redactor,
     id: u64,
     task_id: String,
@@ -207,7 +208,7 @@ impl PluginHost {
                 rule: "confirmation_required".into(),
             });
         }
-        let (result, mut guard) = self.enqueue(plugin, params, events).await?;
+        let (result, mut guard) = self.enqueue(plugin, params, events, None).await?;
         let outcome = result.await;
         guard.0 = None;
         outcome.unwrap_or(Err(Error::Closed))
@@ -272,6 +273,7 @@ impl PluginHost {
         plugin: &str,
         params: InvokeParams,
         events: mpsc::Sender<Event>,
+        view: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<(oneshot::Receiver<Result<InvokeResult, Error>>, Abandon<'_>), Error> {
         let mut params = params;
         if tasks::needs_connection(self, plugin, &params.action) == params.connection.is_null() {
@@ -288,6 +290,7 @@ impl PluginHost {
         client
             .commands
             .send(Command::Invoke(Call {
+                view,
                 redactor,
                 connected,
                 id,

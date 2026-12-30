@@ -53,6 +53,31 @@ async fn api(
     service.request(&method, &path, body).await
 }
 
+#[tauri::command]
+async fn cancellable_api(
+    app: tauri::AppHandle,
+    streams: State<'_, Streams>,
+    cancellation: Channel<u32>,
+    method: String,
+    path: String,
+    body: Option<String>,
+) -> Result<Response> {
+    // 仅转发可取消的 HTTP 请求。复用事件流的页面生命周期和关闭入口。
+    let page = streams.page();
+    let task =
+        tokio::spawn(async move { app.state::<Service>().request(&method, &path, body).await });
+    if let Some(id) = streams.register(page, task.abort_handle())
+        && cancellation.send(id).is_err()
+    {
+        streams.close(id);
+    }
+    task.await.map_err(|_| Failure {
+        code: "cancelled",
+        message: "请求已取消".into(),
+        log: None,
+    })?
+}
+
 #[derive(Serialize)]
 struct Opened {
     status: u16,
@@ -187,6 +212,7 @@ fn main() -> std::process::ExitCode {
             service_stop,
             service_restart,
             api,
+            cancellable_api,
             open_events,
             close_events
         ])

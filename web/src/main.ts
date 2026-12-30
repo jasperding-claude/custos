@@ -20,6 +20,7 @@ const router = createRouter({
   routes: [
     { path: '/', component: Home },
     { path: '/action/:plugin/:action', component: Home },
+    { path: '/views/:plugin/:view/:id', component: Home },
     { path: '/tasks', component: Tasks },
     { path: '/connections', component: Connections },
     { path: '/connections/new', component: ConnectionForm },

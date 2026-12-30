@@ -419,6 +419,17 @@ fn check(path: &str) -> Result<()> {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || extra.contains(&b))
     };
     let first = route.split('/').next().unwrap_or_default();
+    // 插件和视图编号允许内部的点，但绝不允许点路径段。
+    let valid = |id: &str| {
+        id.starts_with(|c: char| c.is_ascii_lowercase()) && !id.ends_with('.') && plain(id, b".")
+    };
+    if let ["views", plugin, view] = route.split('/').collect::<Vec<_>>().as_slice()
+        && valid(plugin)
+        && valid(view)
+        && query.is_empty()
+    {
+        return Ok(());
+    }
     if route
         .split('/')
         .all(|part| !part.is_empty() && plain(part, b""))
@@ -440,6 +451,7 @@ mod tests {
         for ok in [
             "plugins",
             "tasks?limit=100&before=3",
+            "views/custos.test/list.v1",
             "tasks/12/cancel",
             "tasks/1/events?after=0&limit=1",
             "audit?event=task.created&connection_id=1",
@@ -449,6 +461,8 @@ mod tests {
         for bad in [
             "",
             "/plugins",
+            "views/../shutdown",
+            "views/a/.",
             "../health",
             "tasks/../shutdown",
             "tasks/%2e%2e/shutdown",

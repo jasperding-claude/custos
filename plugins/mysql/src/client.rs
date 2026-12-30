@@ -16,7 +16,7 @@ const GRACE: Duration = Duration::from_secs(2);
 /// 账号不存在时，8.0 起的服务端会随机伪装一种认证方式，因此须同时提示检查用户名。
 const UNSUPPORTED: &str = "登录失败：用户名可能不正确，或该账号的认证方式不受支持（支持 caching_sha2_password 和 mysql_native_password）";
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Fault {
     /// 稳定的英文标识。
     pub reason: &'static str,
@@ -201,6 +201,12 @@ pub enum Tls {
 }
 
 pub struct Db {
+    pub identity: Option<std::sync::Arc<(String, u32)>>,
+    pub process: Option<bool>,
+    pub mdl: Option<Result<bool>>,
+    pub lost: bool,
+    pub reused: bool,
+    timed_out: bool,
     ctx: Context,
     opts: OptsBuilder,
     conn: Option<Conn>,
@@ -214,6 +220,41 @@ pub struct Db {
 }
 
 impl Db {
+    pub fn matches(&self, ctx: &Context) -> bool {
+        Self::same(&self.ctx, ctx)
+    }
+    pub fn same(left: &Context, ctx: &Context) -> bool {
+        let Some((a, b)) = left.connection().zip(ctx.connection()) else {
+            return false;
+        };
+        a.id == b.id
+            && a.config == b.config
+            && a.staged.is_none()
+            && b.staged.is_none()
+            && a.secrets.len() == b.secrets.len()
+            && a.secrets.iter().all(|(k, v)| {
+                b.secrets
+                    .get(k)
+                    .is_some_and(|other| other.expose() == v.expose())
+            })
+    }
+    pub fn bind(&mut self, ctx: &Context) {
+        self.ctx = ctx.clone();
+        self.reused = true;
+    }
+    pub fn timed_out(&self) -> bool {
+        self.timed_out
+    }
+
+    async fn trace(&self, sql: &str, n: usize, start: Instant) {
+        let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.log(
+            LogLevel::Info,
+            format!("{n} 行，{} ms   {sql}", start.elapsed().as_millis()),
+        )
+        .await;
+    }
+
     pub async fn open(ctx: &Context) -> Result<Self> {
         let c = ctx
             .connection()
@@ -265,6 +306,12 @@ impl Db {
             }
         };
         let mut db = Self {
+            identity: None,
+            process: None,
+            mdl: None,
+            lost: false,
+            reused: false,
+            timed_out: false,
             ctx: ctx.clone(),
             opts,
             conn: None,
@@ -329,6 +376,12 @@ impl Db {
         Ok(())
     }
 
+    /// 普通任务的独立分项可以换新连接继续查询。
+    pub async fn reopen(&mut self) -> Result<()> {
+        *self = Self::open(&self.ctx).await?;
+        Ok(())
+    }
+
     pub async fn log(&self, level: LogLevel, message: impl Into<String>) {
         self.ctx.log(level, message).await;
     }
@@ -337,15 +390,18 @@ impl Db {
         self.conn.as_ref().map(Conn::id)
     }
 
-    /// 执行查询并取回全部行。超时后断开连接，下次查询时重新连接。
+    /// 执行查询并取回全部行。超时或断线后整次调用不再使用此连接。
     pub async fn rows(
         &mut self,
         sql: &str,
         params: impl Into<Params>,
         limit: Duration,
     ) -> Result<Vec<Row>> {
-        if self.conn.is_none() {
-            self.connect().await?;
+        if self.lost {
+            return Err(disconnected());
+        }
+        if self.timed_out {
+            return Err(Fault::timeout());
         }
         let mut conn = self.conn.take().ok_or_else(disconnected)?;
         let guard = if self.maria {
@@ -354,6 +410,7 @@ impl Db {
             format!("SET SESSION max_execution_time={}", limit.as_millis())
         };
         let params = params.into();
+        let start = Instant::now();
         let work = async {
             // 不支持该变量的旧版本仍有客户端时限。
             match conn.query_drop(guard).await {
@@ -367,13 +424,22 @@ impl Db {
                 conn.exec(sql, params).await
             }
         };
-        let result = timeout(limit + GRACE, work)
-            .await
-            .map_err(|_| Fault::timeout())?;
-        if !matches!(&result, Err(e) if e.is_fatal()) {
+        let result: Result<Vec<Row>> = match timeout(limit + GRACE, work).await {
+            Ok(Ok(rows)) => Ok(rows),
+            Ok(Err(e)) => {
+                self.lost = e.is_fatal();
+                Err(e.into())
+            }
+            Err(_) => Err(Fault::timeout()),
+        };
+        self.timed_out = matches!(&result,Err(e) if matches!(e.reason,"timeout"|"connect_timeout"));
+        self.lost |= matches!(&result,Err(e) if e.reason=="disconnected");
+        if !self.lost && !self.timed_out {
             self.conn = Some(conn);
         }
-        Ok(result?)
+        self.trace(sql, result.as_ref().map_or(0, Vec::len), start)
+            .await;
+        result
     }
 
     pub async fn one(&mut self, sql: &str) -> Result<Option<String>> {
@@ -381,9 +447,11 @@ impl Db {
         let Some(conn) = self.conn.as_mut() else {
             return Err(disconnected());
         };
+        let start = Instant::now();
         let row: Option<Row> = timeout(QUERY, conn.query_first(sql))
             .await
             .map_err(|_| Fault::timeout())??;
+        self.trace(sql, usize::from(row.is_some()), start).await;
         Ok(row.and_then(|r| text(&r, 0)))
     }
 

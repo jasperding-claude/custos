@@ -89,6 +89,7 @@ pub fn router(
         .route("/api/connections/{id}/test", post(test_saved))
         .route("/api/connections/test", post(test_unsaved))
         .route("/api/audit", get(audit))
+        .route("/api/views/{plugin}/{view}", post(query_view))
         .route("/api/tasks", get(list).post(create))
         .route("/api/tasks/{id}", get(detail))
         .route("/api/tasks/{id}/cancel", post(cancel))
@@ -152,6 +153,17 @@ impl IntoResponse for ApiError {
             }
             TaskError::Key(_) | TaskError::Cipher => {
                 error(Status::SERVICE_UNAVAILABLE, code, &self.0.to_string())
+            }
+            TaskError::ViewBusy => error(
+                Status::SERVICE_UNAVAILABLE,
+                "view_busy",
+                &self.0.to_string(),
+            ),
+            TaskError::ViewTimeout => {
+                error(Status::GATEWAY_TIMEOUT, "view_timeout", &self.0.to_string())
+            }
+            TaskError::ViewFailed(_) => {
+                error(Status::BAD_GATEWAY, "view_failed", &self.0.to_string())
             }
             TaskError::Unknown => error(Status::NOT_FOUND, "unknown_action", "插件或动作不存在"),
             TaskError::NotFound => error(Status::NOT_FOUND, "task_not_found", "任务不存在"),
@@ -273,10 +285,33 @@ async fn plugins(State(app): State<Shared>) -> Json<Value> {
                     })
                 })
                 .collect();
-            json!({"connection":p.connection.as_ref().map(|c|json!({"schema":app.host.connection_schema(&p.id),"test":c.test})),"id":p.id,"name":p.name,"version":p.version.to_string(),"actions":actions})
+            json!({"views":p.views,"connection":p.connection.as_ref().map(|c|json!({"schema":app.host.connection_schema(&p.id),"test":c.test})),"id":p.id,"name":p.name,"version":p.version.to_string(),"actions":actions})
         })
         .collect();
     Json(json!({"plugins":plugins,"errors":app.errors}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ViewQuery {
+    connection_id: i64,
+    #[serde(default = "empty_input")]
+    input: Value,
+}
+fn empty_input() -> Value {
+    json!({})
+}
+
+async fn query_view(
+    State(app): State<Shared>,
+    Path((plugin, view)): Path<(String, String)>,
+    Json(q): Json<ViewQuery>,
+) -> Reply<Response> {
+    let mut stop = app.stop.subscribe();
+    tokio::select! {
+        _=stop.wait_for(|v|*v)=>Err(ApiError(TaskError::Closed)),
+        result=app.engine.query_view(&plugin,&view,q.connection_id,q.input)=>Ok(([("cache-control","no-store")],Json(result?)).into_response())
+    }
 }
 
 #[derive(Deserialize)]

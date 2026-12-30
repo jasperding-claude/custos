@@ -171,6 +171,11 @@ export function createTransport(send: Fetcher): Transport {
     body: stringify(body),
   })
   return {
+    view: (plugin, view, connection_id, input, signal) =>
+      request(send, 'views/' + plugin + '/' + view, {
+        ...json('POST', { connection_id, input }),
+        signal,
+      }),
     plugins: () => request(send, 'plugins'),
     tasks: (before, connection_id) =>
       request(send, 'tasks' + query({ before, connection_id })),
@@ -181,9 +186,13 @@ export function createTransport(send: Fetcher): Transport {
         'tasks',
         json('POST', { plugin, action, input, connection_id, confirm }),
       ),
-    cancel: (id) => request(send, 'tasks/' + id + '/cancel', { method: 'POST' }),
+    cancel: (id) =>
+      request(send, 'tasks/' + id + '/cancel', { method: 'POST' }),
     history: (id, after, limit) =>
-      request(send, 'tasks/' + id + '/events?after=' + after + '&limit=' + limit),
+      request(
+        send,
+        'tasks/' + id + '/events?after=' + after + '&limit=' + limit,
+      ),
     presets: () => request(send, 'presets'),
     preset: (id) => request(send, 'presets/' + id),
     createPreset: (content, connection_id) =>

@@ -146,6 +146,7 @@ async function open(path: string) {
     routes: [
       { path: '/', component: Home },
       { path: '/action/:plugin/:action', component: Home },
+    { path: '/views/:plugin/:view/:id', component: Home },
       { path: '/connections', component: Connections },
       { path: '/connections/new', component: ConnectionForm },
       { path: '/connections/:id', component: ConnectionPage, props: id },
@@ -713,4 +714,119 @@ it('后台动作不轮询，回到前台后读取历史并补齐任务状态', a
   await settle()
   expect(api.task).toHaveBeenCalledWith(1)
   expect(root.querySelector('.logs')?.textContent).toContain('后台新增日志')
+})
+
+it('声明视图按稳定编号保留选择、筛选与菜单，隐藏停止，恢复刷新，失败退避', async () => {
+  api.plugins = async () => ({
+    errors: [],
+    plugins: catalog.plugins.map((p) => ({
+      ...p,
+      views: [{ id: 'live', action: 'view', title: '实时列表', refresh: 5 }],
+      actions: p.actions.map((a) => (a.id === 'view' ? { ...a, result_view: 'table' } : a)),
+    })),
+  })
+  let count = 0,
+    fail = false
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+  api.view = vi.fn(async () => {
+    count++
+    if (fail) throw new Error('暂不可用')
+    const rows = [
+      {
+        id: 1,
+        n: '目标 ' + count,
+        level: 1,
+        tones: { n: 'warn' },
+        actions: [{ id: 'kill', input: { n: 1 } }],
+      },
+      { id: 2, n: '另一目标' },
+    ]
+    return {
+      events: [{ kind: 'log', created_at: 1, payload: { message: '日志' } }],
+      truncated: false,
+      output: {
+        metrics: [{ title: '数量', value: 2 }],
+        columns: [
+          { key: 'id', title: '编号' },
+          { key: 'n', title: '值' },
+        ],
+        rows: count % 2 ? rows : rows.reverse(),
+      },
+    }
+  })
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    await open('/connections/1')
+    expect(root.querySelector('nav [title="更多操作"]')).toBeTruthy()
+    root.querySelector<HTMLButtonElement>('nav [title="实时列表"]')!.click()
+    await settle()
+    expect(count).toBe(1)
+    expect(root.querySelector('.metrics')?.textContent).toContain('数量')
+    await type('筛选', 'id > 1')
+    expect(root.querySelectorAll('.live-grid tbody tr')).toHaveLength(1)
+    await type('筛选', '目标')
+    const box = root.querySelector<HTMLElement>('.live-grid')!
+    box.scrollTop = 25
+    box
+      .querySelector('tr[data-tone],tbody tr')!
+      .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }))
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(root.querySelector('tbody tr[aria-selected=true]')?.textContent).toContain('目标 2')
+    expect(root.querySelector('[role=menu]')?.textContent).toContain('终止')
+    expect(box.scrollTop).toBe(25)
+    expect(field('筛选').value).toBe('目标')
+    expect(root.querySelector('#output')?.textContent).toContain('日志')
+    fail = true
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(root.textContent).toContain('暂不可用')
+    expect(root.textContent).toContain('上次成功')
+    expect(box.textContent).toContain('目标 2')
+    await vi.advanceTimersByTimeAsync(9999)
+    expect(count).toBe(3)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(count).toBe(4)
+    await vi.advanceTimersByTimeAsync(19999)
+    expect(count).toBe(4)
+    fail = false
+    hidden.mockReturnValue(true)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(30000)
+    expect(count).toBe(4)
+    hidden.mockReturnValue(false)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await settle()
+    expect(count).toBe(5)
+    const path = router.currentRoute.value.path
+    await router.push('/')
+    await vi.advanceTimersByTimeAsync(30000)
+    expect(count).toBe(5)
+    await router.push(path)
+    await settle()
+    expect(count).toBe(6)
+    expect(field('筛选').value).toBe('目标')
+    await type('刷新间隔', '0')
+    await vi.advanceTimersByTimeAsync(30000)
+    expect(count).toBe(6)
+    expect(api.create).not.toHaveBeenCalled()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('危险操作只按文本展示命令，复制后仍需确认', async () => {
+  const command = 'stop <b>target</b>'
+  const writeText = vi.fn(async () => {})
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+  try {
+    api.create = vi.fn(async (p, a, i) => done(p, a, i, { result: { text: '影响', command } }))
+    await open('/action/db/kill?connection=1')
+    await type('编号', '5')
+    await click('预览影响')
+    expect(root.querySelector('.command code')?.textContent).toBe(command)
+    await click('⧉ 复制')
+    expect(writeText).toHaveBeenCalledWith(command)
+    expect(button('终止')?.disabled).toBe(true)
+  } finally {
+    Reflect.deleteProperty(navigator, 'clipboard')
+  }
 })
