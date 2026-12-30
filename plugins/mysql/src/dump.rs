@@ -419,6 +419,17 @@ impl Plan {
 
     /// 见 [`Tool::misreads`]。无法修正时，只允许全部为 ASCII 的名称和条件。
     async fn encoding(&self, db: &mut Db, tool: &Tool, input: &Value) -> Result<()> {
+        // Windows 版的工具按系统代码页读取命令行参数，其他字符会变成问号。
+        if cfg!(windows)
+            && let Some(name) = self.arguments().into_iter().find(|a| !a.is_ascii())
+        {
+            return Err(Fault::new(
+                "tool_incompatible",
+                format!(
+                    "Windows 上的 mysqldump 不能处理中文等非 ASCII 的库名和表名（{name}），因此没有执行。请在 macOS 或 Linux 上运行 Custos 来备份"
+                ),
+            ));
+        }
         if !tool.misreads(db.number) {
             return Ok(());
         }
