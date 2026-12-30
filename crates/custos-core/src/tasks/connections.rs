@@ -9,6 +9,7 @@ pub type SecretPatch = BTreeMap<String, Option<Secret>>;
 
 #[derive(Serialize)]
 pub struct SavedConnection {
+    pub environment: String,
     pub id: i64,
     pub name: String,
     pub plugin: String,
@@ -28,13 +29,26 @@ pub struct LastTest {
 }
 
 pub struct ConnectionInput {
+    /// 仅测试未保存的连接时可省略。
+    pub environment: Option<String>,
     pub name: String,
     pub config: Value,
     pub secrets: SecretPatch,
 }
 
+impl ConnectionInput {
+    fn environment(&self) -> Result<&'static str> {
+        match self.environment.as_deref() {
+            Some("production") => Ok("production"),
+            Some("test") => Ok("test"),
+            _ => Err(invalid("/environment", "production | test")),
+        }
+    }
+}
+
 pub(super) enum Edit {
     Save {
+        environment: &'static str,
         plugin: String,
         version: Option<i64>,
         data: Box<Credentials>,
@@ -173,6 +187,7 @@ pub(super) async fn reference(
 
 fn summary(row: SqliteRow) -> Result<SavedConnection> {
     Ok(SavedConnection {
+        environment: row.try_get("environment")?,
         id: row.try_get("id")?,
         plugin: row.try_get("plugin")?,
         name: row.try_get("name")?,
@@ -282,9 +297,11 @@ impl TaskEngine {
         plugin: &str,
         input: ConnectionInput,
     ) -> Result<SavedConnection> {
+        let environment = input.environment()?;
         let data = schema(&self.host, plugin)?.apply(None, input, Secrets::new())?;
         let fields = data.secrets.keys().cloned().collect();
-        self.save(plugin.into(), None, data, fields).await
+        self.save(plugin.into(), None, data, fields, environment)
+            .await
     }
     pub async fn update_connection(
         &self,
@@ -292,6 +309,7 @@ impl TaskEngine {
         version: i64,
         input: ConnectionInput,
     ) -> Result<SavedConnection> {
+        let environment = input.environment()?;
         let old = Snapshot::read(&mut *self.readers.acquire().await?, id).await?;
         if old.data.version != version {
             return Err(TaskError::ConnectionConflict);
@@ -300,7 +318,7 @@ impl TaskEngine {
         let secrets = old.decrypt(&self.keys).await?;
         let fields = input.secrets.keys().cloned().collect();
         let data = spec.apply(Some(id), input, secrets)?;
-        self.save(old.data.plugin, Some(version), data, fields)
+        self.save(old.data.plugin, Some(version), data, fields, environment)
             .await
     }
     async fn save(
@@ -309,6 +327,7 @@ impl TaskEngine {
         version: Option<i64>,
         data: Credentials,
         fields: Vec<String>,
+        environment: &'static str,
     ) -> Result<SavedConnection> {
         let key = if data.secrets.is_empty() {
             None
@@ -316,6 +335,7 @@ impl TaskEngine {
             Some(self.keys.get().await?)
         };
         self.edit(Edit::Save {
+            environment,
             plugin,
             version,
             data: Box::new(data),
@@ -345,6 +365,9 @@ impl TaskEngine {
         input: ConnectionInput,
         id: Option<i64>,
     ) -> Result<Task> {
+        if input.environment.is_some() {
+            input.environment()?;
+        }
         let spec = schema(&self.host, plugin)?;
         let secrets = if let Some(id) = id {
             let mut old = Snapshot::read(&mut *self.readers.acquire().await?, id).await?;
@@ -435,6 +458,7 @@ impl Store {
                 (existing.ok_or(TaskError::Storage)?, Vec::new())
             }
             Edit::Save {
+                environment,
                 plugin,
                 data,
                 key,
@@ -453,10 +477,11 @@ impl Store {
                 }
                 let id = if let Some(c) = existing {
                     sqlx::query(
-                        "UPDATE connections SET name=?,config=?,version=version+1 WHERE id=?",
+                        "UPDATE connections SET name=?,config=?,environment=?,version=version+1 WHERE id=?",
                     )
                     .bind(data.name)
                     .bind(data.config.to_string())
+                    .bind(environment)
                     .bind(c.id)
                     .execute(&mut *tx)
                     .await?;
@@ -467,11 +492,12 @@ impl Store {
                     c.id
                 } else {
                     sqlx::query(
-                        "INSERT INTO connections(name,plugin,config,version) VALUES(?,?,?,1)",
+                        "INSERT INTO connections(name,plugin,config,environment,version) VALUES(?,?,?,?,1)",
                     )
                     .bind(data.name)
                     .bind(plugin)
                     .bind(data.config.to_string())
+                    .bind(environment)
                     .execute(&mut *tx)
                     .await?
                     .last_insert_rowid()

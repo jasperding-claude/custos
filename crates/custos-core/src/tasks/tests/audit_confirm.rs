@@ -340,6 +340,7 @@ async fn upgrade_without_risk_cannot_authorize_dangerous_tasks() -> Test {
     let (host, mut rx) = fixture()?;
     let e = with_file(&path, host, None).await?;
     assert_eq!(e.connection(1).await?.version, 8);
+    assert_eq!(e.connection(1).await?.environment, "production");
     assert_eq!(
         e.create_confirmed("test", "hang", json!({}), None, danger("挂起", 1))
             .await

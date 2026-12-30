@@ -202,11 +202,11 @@ export function createTransport(send: Fetcher): Transport {
     connection: (id) => request(send, 'connections/' + id),
     createConnection: (draft) =>
       request(send, 'connections', json('POST', draft)),
-    updateConnection: (id, version, { name, config, secrets }) =>
+    updateConnection: (id, version, { environment, name, config, secrets }) =>
       request(
         send,
         'connections/' + id,
-        json('PUT', { version, name, config, secrets }),
+        json('PUT', { version, environment, name, config, secrets }),
       ),
     deleteConnection: (id, version) =>
       request(send, 'connections/' + id + '?version=' + version, {

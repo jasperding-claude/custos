@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, shallowRef } from 'vue'
+import { onUnmounted, computed, nextTick, ref, shallowRef } from 'vue'
 import { failure, service, type Failure, type Status } from './desktop'
+import { overlay, mac } from './workspace'
 import App from './App.vue'
 const status = shallowRef<Status>(),
   error = shallowRef<Failure>(),
@@ -23,6 +24,17 @@ async function start() {
   }
 }
 void start()
+// 服务页尚未挂载工作区，仍需阻止窗口关闭与页面重载。
+function protect(e: KeyboardEvent) {
+  if (
+    phase.value !== 'running' &&
+    (mac ? e.metaKey : e.ctrlKey) &&
+    ['r', 'w'].includes(e.key.toLowerCase())
+  )
+    e.preventDefault()
+}
+window.addEventListener('keydown', protect)
+onUnmounted(() => window.removeEventListener('keydown', protect))
 
 const prompt = ref<HTMLDialogElement>(),
   question = ref(''),
@@ -55,7 +67,7 @@ async function change(kind: 'stop' | 'restart', confirmed = false) {
 </script>
 <template>
   <template v-if="phase === 'running'">
-    <p v-if="outdated || error" class="notice wrap" role="alert">
+    <p v-if="outdated || error" class="notice" :class="{ overlay }" role="alert">
       <template v-if="error">{{ error.message }}</template>
       <template v-else>
         正在运行的服务版本为 {{ status?.version }}，与应用版本
@@ -71,9 +83,9 @@ async function change(kind: 'stop' | 'restart', confirmed = false) {
       </template>
     </App>
   </template>
-  <main v-else class="wrap service">
-    <h1>◈ Custos</h1>
-    <div class="panel" role="status">
+  <main v-else class="service">
+    <h1 :data-tauri-drag-region="overlay ? 'deep' : undefined">Custos</h1>
+    <div class="panel" role="status" :class="{ loading: phase === 'starting' }">
       <template v-if="phase === 'starting'">
         <h2>正在启动服务…</h2>
         <p>安装或升级后首次启动，系统会进行安全检查，可能需要数秒。</p>
@@ -94,11 +106,7 @@ async function change(kind: 'stop' | 'restart', confirmed = false) {
       </template>
     </div>
   </main>
-  <dialog
-    ref="prompt"
-    aria-labelledby="stop-title"
-    @cancel.prevent="prompt?.close()"
-  >
+  <dialog ref="prompt" aria-labelledby="stop-title" @cancel.prevent="prompt?.close()">
     <h2 id="stop-title">
       {{ pending === 'stop' ? '停止服务？' : '重启服务？' }}
     </h2>

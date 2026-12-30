@@ -14,6 +14,7 @@ import {
   type Transport,
 } from './api'
 import App from './App.vue'
+import Tasks from './Tasks.vue'
 import Audit from './Audit.vue'
 import ConnectionForm from './ConnectionForm.vue'
 import ConnectionPage from './ConnectionPage.vue'
@@ -62,7 +63,7 @@ let seen: Draft[]
 
 function record(c: Partial<Saved>): Saved {
   return {
-    id: 1, name: '生产库', plugin: 'db', version: 1,
+    environment: 'production', id: 1, name: '生产库', plugin: 'db', version: 1,
     config: { host: 'h1', port: 3306, user: 'ops', tls: 'preferred' },
     secrets: ['password'], last_test: null, ...c,
   }
@@ -78,6 +79,9 @@ function done(plugin: string, action: string, input: unknown, extra: Partial<Tas
   return t
 }
 beforeEach(() => {
+  localStorage.clear()
+  HTMLDialogElement.prototype.showModal = function () { this.open = true }
+  HTMLDialogElement.prototype.close = function () { this.open = false }
   saved = [record({})]
   tasks = []
   seen = []
@@ -112,7 +116,9 @@ beforeEach(() => {
       const c = saved.find((c) => c.id === id)!
       if (c.version !== version)
         throw new ApiError(409, 'connection_conflict', '连接已被修改，请刷新后重试')
-      return Object.assign(c, { name: d.name, version: version + 1 })
+      const updated = { ...c, name: d.name, environment: d.environment, version: version + 1 }
+      saved[saved.indexOf(c)] = updated
+      return updated
     }),
     deleteConnection: vi.fn(async (id: number) => {
       saved = saved.filter((c) => c.id !== id)
@@ -130,7 +136,7 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 async function settle() {
-  for (let i = 0; i < 12; i++) await new Promise((r) => setTimeout(r))
+  await new Promise<void>((resolve) => setImmediate(resolve))
 }
 async function open(path: string) {
   root = document.body.appendChild(document.createElement('div'))
@@ -145,6 +151,7 @@ async function open(path: string) {
       { path: '/connections/:id', component: ConnectionPage, props: id },
       { path: '/connections/:id/edit', component: ConnectionForm, props: id },
       { path: '/audit', component: Audit },
+      { path: '/tasks', component: Tasks },
       { path: '/tasks/:id', component: Detail, props: id },
     ],
   })
@@ -166,7 +173,7 @@ async function type(label: string, value: string) {
   await nextTick()
 }
 const button = (text: string) =>
-  Array.from(root.querySelectorAll('button')).find((b) => b.textContent?.trim() === text)
+  Array.from(root.querySelectorAll<HTMLButtonElement>('main button,dialog[open] button')).find((b) => b.textContent?.trim() === text)
 async function click(text: string) {
   const el = button(text)
   if (!el) throw new Error('没有按钮 ' + text)
@@ -207,7 +214,13 @@ it('新增：先测试再保存，密码只提交给接口，保存后清除', a
   // 路由、页面、浏览器存储和控制台中都没有密码。
   expect(router.currentRoute.value.fullPath + root.innerHTML).not.toContain(SECRET)
   for (const el of root.querySelectorAll('input')) expect(el.value).not.toContain(SECRET)
-  expect(localStorage.length + sessionStorage.length).toBe(0)
+  expect(sessionStorage.length).toBe(0)
+  expect(Object.keys(localStorage).sort()).toEqual(['custos.current', 'custos.tabs'])
+  expect(localStorage.getItem('custos.current')).toBe('/connections/2')
+  expect(JSON.parse(localStorage.getItem('custos.tabs')!)).toEqual([
+    { path: '/' }, { path: '/connections/2' },
+  ])
+  expect(JSON.stringify(localStorage)).not.toContain(SECRET)
   for (const log of logs) expect(JSON.stringify(log.mock.calls)).not.toContain(SECRET)
 })
 
@@ -253,11 +266,11 @@ it('详情列出动作并带入连接，不单独显示预览动作', async () =
   saved.push(record({ id: 2, name: '测试库' }))
   await open('/connections/2')
   expect(api.tasks).toHaveBeenCalledWith(undefined, 2)
-  const cards = Array.from(root.querySelectorAll<HTMLAnchorElement>('.card'))
+  const cards = Array.from(root.querySelectorAll<HTMLAnchorElement>('.action-link'))
   expect(cards.map((c) => c.querySelector('strong')!.textContent)).toEqual(['概况', '终止'])
   cards[0].click()
   await settle()
-  expect(root.querySelector('select')!.selectedOptions[0].textContent).toContain('测试库')
+  expect(root.querySelector<HTMLSelectElement>('main select')!.selectedOptions[0].textContent).toContain('测试库')
   await click('执行动作')
   expect(api.create).toHaveBeenCalledWith('db', 'view', {}, 2, undefined)
 })
@@ -294,7 +307,9 @@ it('危险操作：预览、名称完全一致后执行，参数固定为预览�
   expect(call.slice(0, 2)).toEqual(['db', 'kill'])
   expect(String((call[2] as Record<string, unknown>).n)).toBe('6')
   expect(call.slice(3)).toEqual([1, { name: '生产库', preview_task: 2 }])
-  expect(router.currentRoute.value.path).toBe('/tasks/3')
+  expect(router.currentRoute.value.path).toBe('/action/db/kill')
+  expect(root.querySelector('[data-task]')?.getAttribute('data-task')).toBe('3')
+  expect(root.textContent).toContain('kill 的结果')
 })
 
 it('更换连接、预览失败或确认被拒绝时须重新预览', async () => {
@@ -357,7 +372,7 @@ it('从结果行进入后续动作，带入参数和连接，忽略未知动作'
   await click('终止')
   expect(router.currentRoute.value.path).toBe('/action/db/kill')
   expect(field('编号').value).toBe('7')
-  expect(root.querySelector('select')!.selectedOptions[0].textContent).toContain('测试库')
+  expect(root.querySelector<HTMLSelectElement>('main select')!.selectedOptions[0].textContent).toContain('测试库')
 })
 
 it('事件到达后立即取得结果，不等待下次轮询', async () => {
@@ -388,4 +403,314 @@ it('审计按条件筛选并翻页', async () => {
   expect(api.audit).toHaveBeenLastCalledWith(
     expect.objectContaining({ before: undefined, event: 'connection.deleted' }),
   )
+})
+
+function key(target: EventTarget, key: string, options: KeyboardEventInit = {}) {
+  const e = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key, ...options })
+  target.dispatchEvent(e)
+  return e.defaultPrevented
+}
+it('按标签所属连接切换生产提示，改名与环境变更同步更新', async () => {
+  saved.push(record({ id: 2, name: '测试', environment: 'test' }))
+  await open('/action/db/view?connection=1')
+  const bar = () => root.querySelector('.production')?.textContent
+  expect(bar()).toContain('ops@h1:3306')
+  await type('连接', '2')
+  expect(bar()).toBeUndefined()
+  await router.push('/connections/1')
+  await settle()
+  expect(bar()).toContain('生产环境')
+  await router.push('/connections/1/edit')
+  await settle()
+  await type('环境', 'test')
+  await type('名称', '已更名')
+  await click('保存')
+  expect(bar()).toBeUndefined()
+  expect(root.querySelector('[role=tab][aria-selected=true]')?.textContent).toContain('已更名')
+  expect(root.querySelector('nav')?.textContent).toContain('已更名')
+})
+
+it('恢复标签和审计筛选，动作输入和额外查询参数不写入存储，删除后可关闭', async () => {
+  await open('/audit')
+  await type('事件', 'connection.deleted')
+  await router.push('/action/db/kill?connection=1&extra=private-query')
+  await settle()
+  await type('编号', '90887766')
+  await router.push('/connections/1')
+  await settle()
+  expect(JSON.stringify(localStorage)).not.toMatch(/90887766|private-query/)
+  stop()
+  saved = []
+  await open('/audit')
+  expect(field('事件').value).toBe('connection.deleted')
+  const tabs = () => Array.from(root.querySelectorAll<HTMLButtonElement>('[role=tab]'))
+  expect(tabs()).toHaveLength(3)
+  tabs()[2].focus()
+  key(tabs()[2], 'ArrowRight')
+  await settle()
+  expect(document.activeElement).toBe(tabs()[0])
+  tabs()[2].click()
+  await settle()
+  expect(root.querySelector('main')?.textContent).toContain('找不到连接')
+  key(tabs()[2], 'Delete')
+  await settle()
+  expect(tabs()).toHaveLength(2)
+  expect(router.currentRoute.value.path).toBe('/action/db/kill')
+  expect(root.textContent).toContain('原来的连接已删除')
+})
+
+it('查找框焦点、输入法与浏览器保留快捷键，选择动作只跳转', async () => {
+  await open('/audit')
+  const ctrl = { ctrlKey: true }
+  for (const k of ['w', '1', 'r']) expect(key(window, k, ctrl)).toBe(false)
+  expect(key(window, 'k', { ...ctrl, isComposing: true })).toBe(false)
+  expect(key(field('动作标识'), 'k', ctrl)).toBe(true)
+  root.querySelector<HTMLButtonElement>('.finder button')!.click()
+  expect(key(window, 'k', ctrl)).toBe(true)
+  const search = field('搜索')
+  expect(document.activeElement).toBe(search)
+  await type('搜索', '概况')
+  expect(root.querySelectorAll('[role=option]')).toHaveLength(1)
+  key(search, 'Enter', { isComposing: true })
+  await settle()
+  expect(router.currentRoute.value.path).toBe('/audit')
+  key(search, 'Enter')
+  await settle()
+  expect(router.currentRoute.value.path).toBe('/action/db/view')
+  expect(api.create).not.toHaveBeenCalled()
+})
+
+it('树可用方向键展开，弹窗 Esc 清除密码和危险确认', async () => {
+  await open('/')
+  const home = root.querySelector<HTMLElement>('[role=treeitem]')!
+  key(home, 'ArrowDown')
+  await nextTick()
+  key(document.activeElement!, 'ArrowDown')
+  await nextTick()
+  const connection = document.activeElement!
+  expect(connection.textContent).toContain('生产库')
+  key(connection, 'ArrowRight')
+  await nextTick()
+  expect(connection.getAttribute('aria-expanded')).toBe('true')
+  expect(root.querySelector('nav')?.textContent).not.toContain('预览终止')
+  await router.push('/connections/new')
+  await settle()
+  await type('密码', SECRET)
+  const cancel = async () => {
+    root.querySelector('dialog[open]')!.dispatchEvent(new Event('cancel', { cancelable: true }))
+    await settle()
+  }
+  await cancel()
+  expect(field('密码')).toBeNull()
+  expect(JSON.stringify(localStorage)).not.toContain(SECRET)
+  await router.push('/action/db/kill?connection=1')
+  await settle()
+  await type('编号', '42')
+  await click('预览影响')
+  expect(document.activeElement).toBe(field('确认名称'))
+  await cancel()
+  expect(field('确认名称')).toBeNull()
+  expect(api.create).toHaveBeenCalledTimes(1)
+})
+
+it('恢复行选择和滚动位置，行菜单保留编辑入口，回车打开详情', async () => {
+  saved.push(record({ id: 2, name: '另一个库' }))
+  await open('/connections')
+  const rows = () => root.querySelectorAll<HTMLTableRowElement>('tbody tr')
+  rows()[0].click()
+  key(rows()[0], 'ArrowDown')
+  expect(document.activeElement).toBe(rows()[1])
+  const main = root.querySelector('main')!
+  main.scrollTop = 73
+  main.dispatchEvent(new Event('scroll'))
+  stop()
+  await open('/connections')
+  expect(root.querySelector('main')!.scrollTop).toBe(73)
+  expect(rows()[1].getAttribute('aria-selected')).toBe('true')
+  key(rows()[1], 'ContextMenu')
+  await settle()
+  expect(root.querySelector('dialog[open]')?.textContent).toContain('编辑')
+  await click('关闭')
+  key(rows()[1], 'Enter')
+  await settle()
+  expect(router.currentRoute.value.path).toBe('/connections/2')
+})
+
+it('已删除配置的标签不会执行默认输入，可关闭并回到总览', async () => {
+  await open('/')
+  await router.push('/action/db/view?preset=3')
+  await settle()
+  expect(root.querySelector('main')?.textContent).toContain('已存配置不存在或已删除')
+  root.querySelector('main form')?.dispatchEvent(new Event('submit', { cancelable: true }))
+  expect(api.create).not.toHaveBeenCalled()
+  key(root.querySelector('[role=tab][aria-selected=true]')!, 'Delete')
+  await settle()
+  expect(router.currentRoute.value.path).toBe('/')
+})
+
+it('输出面板随当前任务切换，支持暂停、调整高度与收起', async () => {
+  done('db', 'check', {})
+  await open('/tasks/1')
+  const output = () => root.querySelector('#output .output')
+  const pause = output()!.querySelector<HTMLButtonElement>('[aria-pressed]')!
+  pause.click()
+  await nextTick()
+  expect(pause.getAttribute('aria-pressed')).toBe('true')
+  const handle = output()!.querySelector('[role=separator]')!
+  key(handle, 'ArrowUp')
+  await nextTick()
+  expect(handle.getAttribute('aria-valuenow')).toBe('154')
+  output()!.querySelector<HTMLButtonElement>('[aria-expanded]')!.click()
+  await nextTick()
+  expect(output()!.querySelector('.logs')).toBeNull()
+  await router.push('/')
+  await settle()
+  expect(output()).toBeNull()
+})
+
+it('主题设置保存在本机，恢复后仍可选择跟随系统', async () => {
+  await open('/')
+  await type('主题', 'light')
+  expect(document.documentElement.dataset.theme).toBe('light')
+  stop()
+  await open('/')
+  expect(field('主题').value).toBe('light')
+  await type('主题', 'system')
+  expect(localStorage.getItem('custos.theme')).toBe('system')
+  await type('主题', 'dark')
+  expect(document.documentElement.dataset.theme).toBe('dark')
+})
+
+it('树打开安全动作只执行一次，切换与重启均恢复结果，详情复用一个标签', async () => {
+  await open('/connections/1')
+  root.querySelector<HTMLButtonElement>('nav [title="概况"]')!.click()
+  await settle()
+  const path = router.currentRoute.value.fullPath
+  expect(path).toBe('/action/db/view?connection=1')
+  expect(api.create).toHaveBeenCalledTimes(1)
+  expect(root.querySelector('.run-summary')).toBeTruthy()
+  expect(root.textContent).toContain('view 的结果')
+  await router.push('/')
+  await settle()
+  expect(root.querySelector('#output .output')).toBeNull()
+  await router.push(path)
+  await settle()
+  expect(root.textContent).toContain('view 的结果')
+  expect(root.querySelectorAll('#output .output')).toHaveLength(1)
+  stop()
+  await open(path)
+  expect(api.create).toHaveBeenCalledTimes(1)
+  expect(root.textContent).toContain('view 的结果')
+  await click('重新执行')
+  expect(api.create).toHaveBeenCalledTimes(2)
+  expect(router.currentRoute.value.fullPath).toBe(path)
+  for (const id of [1, 2]) {
+    await router.push('/tasks/' + id)
+    await settle()
+    expect(root.querySelector('[data-task]')?.getAttribute('data-task')).toBe(String(id))
+  }
+  expect(
+    Array.from(root.querySelectorAll('[role=tab]')).filter(
+      (el) => el.textContent?.trim() === '任务详情',
+    ),
+  ).toHaveLength(1)
+})
+
+it('动作草稿与预览跟随标签，后台改连接后预览失效，关闭释放内容', async () => {
+  const path = '/action/db/kill?connection=1'
+  await open(path)
+  await type('编号', '765432')
+  await click('预览影响')
+  await router.push('/')
+  await settle()
+  expect(root.querySelector('dialog[open]')).toBeNull()
+  expect(root.querySelector('.output')).toBeNull()
+  await router.push(path)
+  await settle()
+  expect(field('编号').value).toBe('765432')
+  expect(field('确认名称')).toBeTruthy()
+  await router.push('/')
+  await settle()
+  await router.push('/connections/1/edit')
+  await settle()
+  await type('名称', '已更改')
+  await click('保存')
+  await router.push(path)
+  await settle()
+  expect(field('确认名称')).toBeNull()
+  expect(field('编号').value).toBe('765432')
+  expect(JSON.stringify(localStorage)).not.toContain('765432')
+  key(root.querySelector('[role=tab][aria-selected=true]')!, 'Delete')
+  await settle()
+  await router.push(path)
+  await settle()
+  expect(field('编号').value).toBe('')
+})
+
+it('桌面输入中刷新保留草稿，组合输入不触发，弹窗拦截关闭窗口', async () => {
+  vi.stubGlobal('__TAURI_INTERNALS__', {})
+  try {
+    await open('/')
+    await router.push('/action/db/kill?connection=1')
+    await settle()
+    await type('编号', '746')
+    const ctrl = { ctrlKey: true }
+    const input = field('编号')
+    input.focus()
+    expect(key(input, 'r', ctrl)).toBe(true)
+    await settle()
+    expect(field('编号').value).toBe('746')
+    expect(document.activeElement).toBe(input)
+    expect(key(input, 'w', { ...ctrl, isComposing: true })).toBe(false)
+    expect(key(input, 'k', ctrl)).toBe(true)
+    expect(key(field('搜索'), 'w', ctrl)).toBe(true)
+    expect(key(field('搜索'), 'r', ctrl)).toBe(true)
+    root.querySelector<HTMLButtonElement>('.finder button')!.click()
+    expect(key(input, 'w', ctrl)).toBe(true)
+    await settle()
+    expect(router.currentRoute.value.path).toBe('/')
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it('恢复时任务已删除回到表单，执行失败后显示原因并允许改参数', async () => {
+  const path = '/action/db/view?connection=1'
+  localStorage.setItem('custos.tabs', JSON.stringify([{ path, output: 77 }]))
+  vi.mocked(api.task).mockRejectedValueOnce(new ApiError(404, 'task_not_found', '任务不存在'))
+  await open(path)
+  expect(api.create).not.toHaveBeenCalled()
+  expect(button('执行动作')).toBeTruthy()
+  vi.mocked(api.create).mockImplementationOnce(async () =>
+    done('db', 'view', {}, { state: 'failed', error_message: '连接不可用' }),
+  )
+  await click('执行动作')
+  expect(root.querySelector('main')?.textContent).toContain('连接不可用')
+  expect(field('连接').value).toBe('1')
+  expect(button('执行动作')!.disabled).toBe(false)
+})
+
+it('后台动作不轮询，回到前台后读取历史并补齐任务状态', async () => {
+  await open('/action/db/view?connection=1')
+  observer.status('已连接')
+  await settle()
+  await click('执行动作')
+  const history = vi.fn(async () => ({
+    items: [
+      { id: 1, task_id: 1, created_at: 1, kind: 'log', payload: { message: '后台新增日志' } },
+    ],
+    next: null,
+  }))
+  api.history = history
+  await router.push('/audit')
+  await settle()
+  vi.mocked(api.task).mockClear()
+  observer.status('已连接')
+  await settle()
+  expect(api.task).not.toHaveBeenCalled()
+  expect(history).not.toHaveBeenCalled()
+  await router.push('/action/db/view?connection=1')
+  await settle()
+  expect(api.task).toHaveBeenCalledWith(1)
+  expect(root.querySelector('.logs')?.textContent).toContain('后台新增日志')
 })

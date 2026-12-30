@@ -1,12 +1,16 @@
 <script setup lang="ts">
+import Rows from './Rows.vue'
+import { useTab } from './workspace'
 import { ref, watch, onUnmounted } from 'vue'
 import { useSession } from './session'
 import type { Summary } from './api'
 const session = useSession(),
+  tab = useTab(),
   rows = ref<Summary[]>([]),
-  before = ref<number>(),
+  before = ref<number | undefined>(tab.before),
   next = ref<number | null>(),
   error = ref('')
+watch(before, (v) => (tab.before = v))
 let version = 0,
   timer: ReturnType<typeof setTimeout> | undefined
 async function load() {
@@ -45,14 +49,16 @@ onUnmounted(() => {
 })
 import StateLabel from './StateLabel.vue'
 function title(r: Summary) {
-  return session.catalog?.plugins.find(p => p.id === r.plugin)
-    ?.actions.find(a => a.id === r.action)?.title ?? r.action
+  return (
+    session.catalog?.plugins.find((p) => p.id === r.plugin)?.actions.find((a) => a.id === r.action)
+      ?.title ?? r.action
+  )
 }
 </script>
 <template>
   <h1>任务记录</h1>
   <p class="error">{{ error }}</p>
-  <div class="panel table-scroll">
+  <Rows name="list">
     <table>
       <thead>
         <tr>
@@ -64,11 +70,9 @@ function title(r: Summary) {
         </tr>
       </thead>
       <tbody>
-        <tr v-for="r in rows" :key="r.id">
+        <tr v-for="r in rows" :key="r.id" :data-row="r.id">
           <td data-label="任务">
-            <RouterLink :to="'/tasks/' + r.id"
-              >#{{ r.id }} · {{ title(r) }}</RouterLink
-            >
+            <RouterLink :to="'/tasks/' + r.id">#{{ r.id }} · {{ title(r) }}</RouterLink>
           </td>
           <td data-label="插件">{{ r.plugin }}</td>
           <td data-label="连接">{{ r.connection_name ?? '—' }}</td>
@@ -80,7 +84,7 @@ function title(r: Summary) {
       </tbody>
     </table>
     <p v-if="!rows.length">暂无任务</p>
-  </div>
+  </Rows>
   <p>
     <button v-if="before" @click="before = undefined">最新任务</button>
     <button v-if="next" @click="before = next">更早任务</button>

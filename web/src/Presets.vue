@@ -8,9 +8,11 @@ import {
   type PresetContent,
   type PresetSummary,
 } from './api'
+import { useWorkspace } from './workspace'
 import { object } from './schema'
 import { useSession } from './session'
 const props = defineProps<{
+  preset?: number
   plugin: string
   action: string
   /** 返回已校验的当前输入，不合格时返回 undefined。 */
@@ -19,7 +21,8 @@ const props = defineProps<{
   connection?: number
 }>()
 const emit = defineEmits<{ load: [input: unknown, connection?: number] }>()
-const session = useSession()
+const session = useSession(),
+  workspace = useWorkspace()
 const items = shallowRef<PresetSummary[]>([]),
   current = shallowRef<PresetSummary>(),
   name = ref(''),
@@ -28,9 +31,7 @@ const items = shallowRef<PresetSummary[]>([]),
   busy = ref(false),
   removing = ref<number>()
 // 名称未改时更新已载入的配置，改名则另存为新配置。
-const updating = computed(
-  () => current.value && current.value.name === name.value.trim(),
-)
+const updating = computed(() => current.value && current.value.name === name.value.trim())
 function tell(text: string, error = false) {
   message.value = text
   failed.value = error
@@ -51,19 +52,23 @@ async function run(work: () => Promise<void>) {
 }
 async function refresh() {
   const all = (await session.api.presets()).items
-  items.value = all.filter(
-    (p) => p.plugin === props.plugin && p.action === props.action,
-  )
+  workspace.presets = all
+  items.value = all.filter((p) => p.plugin === props.plugin && p.action === props.action)
 }
-void run(refresh)
+
 const load = (id: number) =>
   run(async () => {
     const preset = await session.api.preset(id)
+    if (!preset || preset.action !== props.action || preset.plugin !== props.plugin)
+      throw new Error('已存配置不存在或不适用于此动作')
     current.value = preset
     name.value = preset.name
     emit('load', preset.input, preset.connection_id ?? undefined)
     tell('已载入「' + preset.name + '」')
   })
+void run(refresh).then(() => {
+  if (props.preset) void load(props.preset)
+})
 const save = () =>
   run(async () => {
     const input = props.read()
@@ -71,13 +76,7 @@ const save = () =>
     let saved: Preset
     if (updating.value && current.value) {
       const { id, version } = current.value
-      saved = await session.api.updatePreset(
-        id,
-        version,
-        name.value,
-        input,
-        props.connection,
-      )
+      saved = await session.api.updatePreset(id, version, name.value, input, props.connection)
     } else {
       const { plugin, action } = props
       const content = { name: name.value, plugin, action, input }
@@ -146,8 +145,7 @@ async function importPreset() {
     return
   }
   if (content.plugin !== props.plugin || content.action !== props.action) {
-    problem.value =
-      '该配置属于其他动作（' + content.plugin + ' / ' + content.action + '）'
+    problem.value = '该配置属于其他动作（' + content.plugin + ' / ' + content.action + '）'
     return
   }
   const { name: base, plugin, action, input } = content
@@ -185,12 +183,8 @@ async function importPreset() {
       <li v-for="p in items" :key="p.id" class="spread">
         <strong>{{ p.name }}</strong>
         <span class="actions">
-          <button type="button" :disabled="busy" @click="load(p.id)">
-            载入
-          </button>
-          <button type="button" :disabled="busy" @click="exportPreset(p.id)">
-            导出
-          </button>
+          <button type="button" :disabled="busy" @click="load(p.id)">载入</button>
+          <button type="button" :disabled="busy" @click="exportPreset(p.id)">导出</button>
           <button
             type="button"
             :class="{ danger: removing === p.id }"
@@ -235,12 +229,7 @@ async function importPreset() {
       <div class="spread">
         <button type="button" @click="dialog?.close()">关闭</button>
         <button v-if="exporting" type="button" @click="copy">复制</button>
-        <button
-          v-else
-          type="button"
-          :disabled="!text.trim()"
-          @click="importPreset"
-        >
+        <button v-else type="button" :disabled="!text.trim()" @click="importPreset">
           确认导入
         </button>
       </div>

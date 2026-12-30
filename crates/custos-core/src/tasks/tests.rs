@@ -670,6 +670,7 @@ fn connected() -> Test<(Arc<PluginHost>, Inbox)> {
 
 fn input(name: &str) -> ConnectionInput {
     ConnectionInput {
+        environment: Some("test".into()),
         name: name.into(),
         config: json!({"host":name}),
         secrets: [(
@@ -728,6 +729,7 @@ async fn exercise_connections() -> Test {
         Err(TaskError::ConnectionExists)
     ));
     let queued = engine.test_saved(c.id).await?.summary;
+    assert_eq!(engine.active_counts().await?, (1, 1));
     assert_eq!(queued.connection_name.as_deref(), Some("before"));
     assert!(
         matches!(engine.delete_connection(c.id,1).await,Err(TaskError::Referenced{tasks,..}) if tasks==[queued.id])
@@ -998,3 +1000,30 @@ async fn blocked_key_does_not_block_work_cancel_or_shutdown() -> Test {
 }
 
 mod audit_confirm;
+
+#[tokio::test]
+async fn changing_only_environment_is_versioned_and_audited() -> Test {
+    let dir = tempfile::tempdir()?;
+    let (host, _) = connected()?;
+    let engine = with_file(&dir.path().join("db"), host, None).await?;
+    let old = engine.create_connection("test", input("demo")).await?;
+    let mut changes = input("demo");
+    changes.environment = Some("production".into());
+    changes.secrets.clear();
+    let saved = engine
+        .update_connection(old.id, old.version, changes)
+        .await?;
+    assert_eq!(saved.environment, "production");
+    assert_eq!(saved.version, old.version + 1);
+    let records = engine
+        .audit(&AuditFilter {
+            connection_id: Some(old.id),
+            event: Some("connection.updated".into()),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].detail, "version 2");
+    engine.shutdown().await?;
+    Ok(())
+}

@@ -1,13 +1,17 @@
 <script setup lang="ts">
+import TaskOutput from './TaskOutput.vue'
 import { computed, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { pretty, type Saved, type Summary, type Task } from './api'
-import { explain, split, visible } from './connections'
+import { environments, explain, split, visible } from './connections'
 import { useSession } from './session'
+import { useTab, useWorkspace } from './workspace'
 import LastTest from './LastTest.vue'
 import Outcome from './Outcome.vue'
 import StateLabel from './StateLabel.vue'
 const props = defineProps<{ id: number }>()
+const tab = useTab(),
+  workspace = useWorkspace()
 const session = useSession(),
   router = useRouter()
 const saved = shallowRef<Saved>(),
@@ -28,24 +32,23 @@ async function load() {
     ])
     if (n !== version) return
     saved.value = c
+    error.value = ''
     tasks.value = page.items.slice(0, 10)
   } catch (e) {
-    if (n === version) error.value = explain(e)
+    if (n === version) {
+      saved.value = undefined
+      error.value = explain(e)
+    }
   }
 }
 watch(() => [session.epoch, session.reset], load, { immediate: true })
-const plugin = computed(() =>
-  session.catalog?.plugins.find((p) => p.id === saved.value?.plugin),
-)
+const plugin = computed(() => session.catalog?.plugins.find((p) => p.id === saved.value?.plugin))
 const actions = computed(() =>
   plugin.value
-    ? visible(plugin.value).filter(
-        (a) => a.connection && a.id !== plugin.value!.connection?.test,
-      )
+    ? visible(plugin.value).filter((a) => a.connection && a.id !== plugin.value!.connection?.test)
     : [],
 )
-const title = (id: string) =>
-  plugin.value?.actions.find((a) => a.id === id)?.title ?? id
+const title = (id: string) => plugin.value?.actions.find((a) => a.id === id)?.title ?? id
 const fields = computed(() => {
   const c = saved.value
   if (!c) return []
@@ -56,10 +59,7 @@ const fields = computed(() => {
       schema.properties?.[k]?.title ?? k,
       typeof v === 'string' ? v : pretty(v),
     ]),
-    ...known.secrets.map((s) => [
-      s.title,
-      c.secrets.includes(s.key) ? '已设置' : '未设置',
-    ]),
+    ...known.secrets.map((s) => [s.title, c.secrets.includes(s.key) ? '已设置' : '未设置']),
   ]
 })
 async function run(work: () => Promise<void>) {
@@ -78,7 +78,9 @@ const tryOut = () =>
   run(async () => {
     test.value = undefined
     const { id } = await session.api.testConnection(props.id)
+    tab.output = id
     test.value = await session.settled(id, () => alive)
+    await workspace.loadConnections()
     if (alive) await load()
   })
 const remove = () =>
@@ -89,6 +91,7 @@ const remove = () =>
     }
     removing.value = false
     await session.api.deleteConnection(props.id, saved.value!.version)
+    await workspace.loadConnections()
     await router.push('/connections')
   })
 </script>
@@ -96,7 +99,7 @@ const remove = () =>
   <RouterLink to="/connections">← 全部连接</RouterLink>
   <p v-if="!saved" class="error">{{ error }}</p>
   <template v-else>
-    <h1>{{ saved.name }}</h1>
+    <h1>{{ saved.name }} · {{ environments[saved.environment] }}</h1>
     <section class="panel">
       <div class="spread">
         <LastTest :test="saved.last_test" />
@@ -119,10 +122,7 @@ const remove = () =>
       <Outcome
         v-if="test"
         :task="test"
-        :view="
-          plugin?.actions.find((a) => a.id === plugin?.connection?.test)
-            ?.result_view
-        "
+        :view="plugin?.actions.find((a) => a.id === plugin?.connection?.test)?.result_view"
       />
       <dl v-for="[label, text] in fields" :key="label">
         <dt>{{ label }}</dt>
@@ -133,11 +133,11 @@ const remove = () =>
       此连接所属的插件未安装：{{ saved.plugin }}
     </p>
     <h2>可执行的动作</h2>
-    <div class="grid">
+    <div class="action-list">
       <RouterLink
         v-for="a in actions"
         :key="a.id"
-        class="panel card"
+        class="action-link"
         :to="'/action/' + saved.plugin + '/' + a.id + '?connection=' + id"
       >
         <strong>{{ a.title }}</strong>
@@ -156,4 +156,5 @@ const remove = () =>
       </p>
     </div>
   </template>
+  <TaskOutput v-if="tab.output" :key="tab.output" :id="tab.output" />
 </template>

@@ -15,7 +15,7 @@ use futures_util::StreamExt;
 use serde::Serialize;
 use std::{path::PathBuf, time::Duration};
 use tauri::{
-    Manager, State, WebviewUrl, WebviewWindowBuilder,
+    Manager, State, WebviewWindowBuilder,
     ipc::{Channel, Response as Bytes},
     webview::{NewWindowResponse, PageLoadEvent},
 };
@@ -124,6 +124,23 @@ fn main() -> std::process::ExitCode {
     let result = tauri::Builder::default()
         .manage(Streams::default())
         .setup(|app| {
+            // Tauri 默认在 macOS 的 File 和 Window 菜单都绑定了 ⌘W。
+            // 让 WebView 处理标签关闭，保留系统编辑、退出和窗口缩放等菜单。
+            if let Some(menu) = app.menu() {
+                use tauri::menu::{MenuItemKind, WINDOW_SUBMENU_ID};
+                for item in menu.items()? {
+                    if let MenuItemKind::Submenu(sub) = item {
+                        if sub.text()? == "File" {
+                            menu.remove(&sub)?;
+                        } else if sub.id().as_ref() == WINDOW_SUBMENU_ID {
+                            // 默认窗口菜单依次为最小化、缩放、分隔符、关闭。
+                            for entry in sub.items()?.into_iter().skip(2) {
+                                sub.remove(&entry)?;
+                            }
+                        }
+                    }
+                }
+            }
             // 可指定独立的数据目录，用于验证时不影响日常数据。
             let data = match directory("CUSTOS_DATA_DIR") {
                 Some(path) => path,
@@ -136,10 +153,15 @@ fn main() -> std::process::ExitCode {
             let service = Service::new(data, runtime, START_TIMEOUT)
                 .map_err(|Failure { message, .. }| message)?;
             app.manage(service);
-            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
-                .title("Custos")
-                .inner_size(1200., 820.)
-                .min_inner_size(375., 480.)
+            let config = app
+                .config()
+                .app
+                .windows
+                .first()
+                .ok_or("Missing window configuration")?;
+            let window = WebviewWindowBuilder::from_config(app, config)?
+                // 界面验证使用临时 WebView 存储，不读写日常标签和筛选。
+                .incognito(cfg!(feature = "e2e"))
                 .on_navigation(internal)
                 .on_new_window(|_, _| NewWindowResponse::Deny)
                 .on_page_load(|window, payload| {

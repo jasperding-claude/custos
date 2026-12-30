@@ -1,0 +1,209 @@
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 0;
+  font-size: 13px;
+}
+.canvas {
+  width: 100%;
+  height: clamp(260px, 44vh, 520px);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  touch-action: none;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.canvas text {
+  font-size: 13px;
+  fill: var(--ink);
+}
+.canvas .sub {
+  font-size: 13px;
+  fill: var(--muted);
+}
+.canvas .name {
+  font-weight: 600;
+}
+.canvas .mark {
+  text-anchor: end;
+}
+.canvas .node {
+  cursor: pointer;
+}
+.canvas rect {
+  fill: var(--panel);
+  stroke: var(--line);
+  stroke-width: 1.5;
+}
+.canvas .me rect {
+  stroke: var(--accent);
+}
+.canvas .on rect,
+.canvas .picked rect {
+  stroke: var(--accent);
+  stroke-width: 3;
+}
+.canvas .bad rect {
+  stroke: var(--bad);
+}
+.canvas .dim {
+  opacity: 0.22;
+}
+.canvas .line path {
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.5;
+}
+.canvas .line text {
+  text-anchor: middle;
+  font-size: 13px;
+  paint-order: stroke;
+  stroke: var(--bg);
+  stroke-width: 4;
+}
+.canvas .line .hit {
+  stroke: transparent;
+  stroke-width: 14;
+  cursor: pointer;
+}
+.canvas .strong path:not(.hit) {
+  stroke-width: 3.5;
+}
+.canvas .line[data-status='ok'] path:not(.hit) {
+  stroke: var(--ok);
+}
+.canvas .line[data-status='unstable'] path:not(.hit) {
+  stroke: var(--warn);
+  stroke-dasharray: 9 4;
+}
+.canvas .line[data-status='failed'] path:not(.hit) {
+  stroke: var(--bad);
+  stroke-dasharray: 3 4;
+}
+.canvas .line[data-status='unverified'] path:not(.hit) {
+  stroke-dasharray: 1 5;
+}
+.canvas.far text {
+  display: none;
+}
+
+[data-status='ok'] {
+  color: var(--ok);
+}
+[data-status='unstable'] {
+  color: var(--warn);
+}
+[data-status='failed'] {
+  color: var(--bad);
+}
+[data-status='unverified'] {
+  color: var(--muted);
+}
+.canvas .mark[data-status] {
+  fill: currentColor;
+  font-weight: 700;
+}
+.topology ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.topology .nodes {
+  max-height: 60vh;
+  overflow: auto;
+}
+.topology .nodes li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0;
+}
+.topology .nodes button,
+.topology .edges li > button {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 13px;
+  width: 100%;
+  text-align: left;
+}
+.topology .nodes [data-status],
+.topology .edges [data-status] {
+  margin-left: auto;
+}
+.topology .nodes [aria-pressed='true'] {
+  border-color: var(--accent);
+}
+.topology .detail {
+  border: 1px solid var(--line);
+  display: grid;
+  padding: 12px;
+  gap: 6px;
+}
+.topology .detail h3,
+.topology .detail p {
+  margin: 0;
+}
+.topology .edges {
+  display: grid;
+  gap: 8px;
+}
+.topology .edges pre {
+  max-height: 220px;
+  overflow: auto;
+  font-size: 13px;
+}
+.topology {
+  display: grid;
+  gap: 7px;
+}
+.topology .tools input {
+  flex: 0 1 190px;
+}
+.topology .detail h3 {
+  padding: 0;
+}
+.canvas .sub {
+  font-family: var(--mono);
+}
+.edge-table {
+  max-height: 24vh;
+  overflow: auto;
+}
+.edge-table button {
+  background: none;
+  border: 0;
+  padding: 0;
+  min-height: 22px;
+}
+.edge-table td,
+.edge-table th {
+  padding: 2px 8px;
+}
+.edge-table tr {
+  cursor: pointer;
+}
+.edge-table [aria-selected='true'] td {
+  color: var(--ink);
+}
+@media (min-width: 900px) {
+  .network {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  .network .canvas {
+    display: block;
+    border-radius: 0;
+  }
+  .network .inspector {
+    overflow: auto;
+    max-height: 44vh;
+  }
+}
+@media (max-width: 639px) {
+  .edge-table {
+    display: none;
+  }
+}

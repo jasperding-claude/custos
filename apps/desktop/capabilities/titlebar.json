@@ -1,0 +1,7 @@
+{
+  "identifier": "titlebar",
+  "description": "仅允许 macOS 主窗口通过融合标题栏拖动自身",
+  "windows": ["main"],
+  "platforms": ["macOS"],
+  "permissions": ["core:window:allow-start-dragging"]
+}
