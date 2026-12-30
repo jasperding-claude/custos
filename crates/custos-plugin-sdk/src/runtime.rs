@@ -224,6 +224,8 @@ fn start(
         entry.insert(cancel);
     }
     let ctx = Context {
+        workspace: p.workspace.map(Arc::from),
+        artifacts: p.artifacts.into(),
         connection: connection.map(Arc::new),
         task_id: Arc::from(p.task_id.as_str()),
         cancel: rx,

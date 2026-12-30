@@ -20,6 +20,11 @@ export const pointer = (base: string, key: string | number) =>
 export function supported(s: Schema, value?: unknown, depth = 0): boolean {
   if (isTopology(s))
     return depth === 1 && (value === undefined || isGraph(value))
+  // 备份编号，目前按普通整数填写。
+  if (s?.format === 'custos-backup' && s.type === 'integer') {
+    const { format: _, ...rest } = s
+    return depth === 1 && supported(rest, value, depth)
+  }
   if (
     !s ||
     typeof s !== 'object' ||

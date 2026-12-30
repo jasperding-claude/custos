@@ -33,6 +33,8 @@ pub fn install(root: &Path, exe: &Path, id: &str, version: &str) -> Result<PathB
 
 pub fn params(task: &str, action: &str, input: Value) -> InvokeParams {
     InvokeParams {
+        workspace: None,
+        artifacts: vec![],
         task_id: task.into(),
         action: action.into(),
         input,

@@ -36,6 +36,19 @@ pub struct InvokeParams {
     pub action: String,
     pub input: Value,
     pub connection: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<Artifact>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Artifact {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub summary: Value,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -95,6 +108,7 @@ pub enum LogLevel {
 }
 
 crate::redacted_debug!(
+    Artifact,
     InitializeParams,
     InvokeParams,
     InvokeResult,

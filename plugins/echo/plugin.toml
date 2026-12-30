@@ -64,3 +64,30 @@ risk = "safe"
 input_schema = "schemas/test_connection.json"
 result_view = "text"
 connection = true
+
+[[actions]]
+id = "backup"
+title = "测试备份"
+risk = "caution"
+implements = "backup.create/v1"
+input_schema = "schemas/backup.json"
+result_view = "text"
+connection = true
+
+[[actions]]
+id = "restore_preview"
+title = "预览测试恢复"
+risk = "safe"
+input_schema = "schemas/restore.json"
+result_view = "text"
+connection = true
+
+[[actions]]
+id = "restore"
+title = "测试恢复"
+risk = "dangerous"
+implements = "backup.restore/v1"
+preview = "restore_preview"
+input_schema = "schemas/restore.json"
+result_view = "text"
+connection = true

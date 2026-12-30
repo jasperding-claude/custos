@@ -1,0 +1,8 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "mode": { "enum": ["success", "fail", "wait", "mismatch", "escape", "symlink", "extra", "hardlink", "disk_full"] }
+  },
+  "additionalProperties": false
+}

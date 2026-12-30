@@ -42,6 +42,10 @@ impl Redactor {
         patterns.sort_by_key(|s| std::cmp::Reverse(s.expose().len()));
         Self(patterns)
     }
+    pub fn path(&mut self, path: &str) {
+        self.0.push(Secret::new(path.replace('\\', "\\\\")));
+        self.0.push(Secret::new(path.into()));
+    }
     pub fn text(&self, s: &mut String) {
         for pattern in &self.0 {
             if s.contains(pattern.expose()) {

@@ -195,6 +195,9 @@ impl PluginHost {
         if *self.stop.borrow() {
             return Err(Error::Closed);
         }
+        if params.workspace.is_some() || !params.artifacts.is_empty() {
+            return Err(Error::Unknown);
+        }
         // 危险动作只能由任务引擎在确认和审计提交后入队。
         if self.clients.get(plugin).is_some_and(|c| {
             c.plugin
@@ -247,6 +250,12 @@ impl PluginHost {
         let mut obj = serde_json::json!({
             "task_id":params.task_id, "action":params.action, "input":params.input
         });
+        if let Some(dir) = params.workspace.take() {
+            obj["workspace"] = dir.into();
+        }
+        if !params.artifacts.is_empty() {
+            obj["artifacts"] = serde_json::json!(params.artifacts);
+        }
         obj["connection"] = params.connection.take();
         let mut message = custos_protocol::Message::Request {
             id: custos_protocol::Id::Number(id.into()),
@@ -283,8 +292,17 @@ impl PluginHost {
             });
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let connected = !params.connection.is_null();
-        let redactor = redact::Redactor::new(&params.connection);
+        let connected = !params.connection.is_null()
+            || params.workspace.is_some()
+            || !params.artifacts.is_empty();
+        let mut redactor = redact::Redactor::new(&params.connection);
+        for path in params
+            .workspace
+            .iter()
+            .chain(params.artifacts.iter().map(|a| &a.path))
+        {
+            redactor.path(path);
+        }
         let (client, message) = self.prepare(plugin, &mut params, id).await?;
         let (reply, result) = oneshot::channel();
         client

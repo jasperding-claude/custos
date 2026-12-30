@@ -520,3 +520,6 @@ async fn exercise_numbers(data: &Path) -> Result {
     assert!(s.child.wait().await?.success());
     Result::Ok(())
 }
+
+#[path = "backups.rs"]
+mod backups;
