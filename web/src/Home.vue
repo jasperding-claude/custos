@@ -1,83 +1,66 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, inject } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { tabKey, useWorkspace } from './workspace'
 import { useSession } from './session'
 import ActionPage from './ActionPage.vue'
-import { visible } from './connections'
+import Connections from './Connections.vue'
+import StateLabel from './StateLabel.vue'
+import Rows from './Rows.vue'
 const session = useSession(),
+  workspace = useWorkspace(),
   route = useRoute()
-const mobile = ref(matchMedia('(max-width: 640px)').matches),
-  q = ref('')
-const action = computed(() =>
-  session.catalog?.plugins
-    .find((p) => p.id === route.params.plugin)
-    ?.actions.find((a) => a.id === route.params.action),
-)
-const groups = computed(() =>
-  session.catalog?.plugins
-    .map((p) => ({
-      ...p,
-      actions: visible(p).filter(
-        (a) =>
-          (!mobile.value || a.mobile) &&
-          [p.name, p.id, a.id, a.title]
-            .join(' ')
-            .toLowerCase()
-            .includes(q.value.trim().toLowerCase()),
-      ),
-    }))
-    .filter((p) => p.actions.length || (!mobile.value && !q.value)),
+const tab = inject(tabKey, undefined)
+const position = useRouter().resolve(tab?.path ?? route.fullPath)
+const plugin = String(position.params.plugin ?? '')
+const id = String(position.params.action ?? '')
+const action = computed(() => workspace.plugin(plugin)?.actions.find((a) => a.id === id))
+const failed = computed(() =>
+  workspace.tasks.filter((t) => ['failed', 'interrupted'].includes(t.state)).slice(0, 8),
 )
 </script>
 <template>
   <ActionPage
     v-if="action"
+    :plugin="plugin"
     :action="action"
-    :plugin="String(route.params.plugin)"
-    :connection="Number(route.query.connection) || undefined"
+    :connection="tab?.connection ?? (Number(position.query.connection) || undefined)"
+    :preset="Number(position.query.preset) || undefined"
   />
-  <p v-else-if="!session.catalog">正在加载插件…</p>
-  <p v-else-if="route.params.action">未找到该动作</p>
+  <p class="loading" v-else-if="!session.catalog">正在加载插件…</p>
+  <p v-else-if="id">未找到该动作，请检查插件是否已安装。</p>
   <template v-else>
-    <h1>插件与动作</h1>
-    <div class="spread">
-      <input
-        type="search"
-        placeholder="搜索插件或动作"
-        aria-label="搜索"
-        v-model="q"
-      /><label><input type="checkbox" v-model="mobile" /> 仅移动端动作</label>
-    </div>
     <p class="error" v-for="e in session.catalog.errors" :key="e.path">
       {{ e.path }} · {{ e.message }}
     </p>
-    <p v-if="!groups?.length">暂无匹配动作</p>
-    <section v-for="p in groups" :key="p.id">
-      <h2>
-        {{ p.name }} <small>{{ p.id }} · v{{ p.version }}</small>
-      </h2>
-      <div class="grid">
-        <RouterLink
-          v-for="a in p.actions"
-          :key="a.id"
-          class="panel card"
-          :to="'/action/' + p.id + '/' + a.id"
-        >
-          <div class="spread">
-            <strong>{{ a.title }}</strong
-            ><span>{{
-              a.risk === 'dangerous'
-                ? '需预览并确认'
-                : a.risk === 'caution'
-                  ? '谨慎执行'
-                  : a.connection
-                    ? '需选择连接'
-                    : '↗'
-            }}</span>
-          </div>
-          <small>{{ a.id }}</small>
-        </RouterLink>
-      </div>
-    </section>
+    <h2>最近失败的任务</h2>
+    <Rows v-if="failed.length" name="failed"
+      ><table>
+        <thead>
+          <tr>
+            <th>状态</th>
+            <th>时间</th>
+            <th>对象</th>
+            <th>任务</th>
+            <th>处理</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="t in failed" :key="t.id" :data-row="t.id">
+            <td data-label="状态"><StateLabel :state="t.state" /></td>
+            <td data-label="时间">{{ new Date(t.created_at).toLocaleString() }}</td>
+            <td data-label="对象">
+              {{ t.connection_name ?? workspace.plugin(t.plugin)?.name ?? t.plugin }}
+            </td>
+            <td data-label="任务">#{{ t.id }} · {{ workspace.title(t.plugin, t.action) }}</td>
+            <td><RouterLink :to="'/tasks/' + t.id" class="button">查看详情</RouterLink></td>
+          </tr>
+        </tbody>
+      </table></Rows
+    >
+    <p class="muted" v-else>
+      最近的任务中没有失败记录。<RouterLink to="/tasks">查看任务记录</RouterLink>
+    </p>
+    <Connections />
   </template>
 </template>

@@ -69,6 +69,8 @@ pub struct Service {
 impl Service {
     pub fn new(data: PathBuf, runtime: PathBuf, timeout: Duration) -> Result<Self> {
         let client = Client::builder()
+            // 多个面板并发加载后只保留一条空闲连接，另有一条活动的事件流。
+            .pool_max_idle_per_host(1)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))

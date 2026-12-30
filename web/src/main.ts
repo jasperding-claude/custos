@@ -11,8 +11,10 @@ import Connections from './Connections.vue'
 import ConnectionForm from './ConnectionForm.vue'
 import ConnectionPage from './ConnectionPage.vue'
 import Audit from './Audit.vue'
-import 'element-plus/theme-chalk/base.css'
+import { applyTheme, lastTab, read, theme } from './workspace'
 import './style.css'
+import './frame.css'
+applyTheme(theme(read('custos.theme')))
 const router = createRouter({
   history: createWebHashHistory(),
   routes: [
@@ -45,6 +47,7 @@ async function start() {
     '__TAURI_INTERNALS__' in window
       ? await Promise.all([import('./desktop'), import('./Desktop.vue')])
       : undefined
+  await router.replace(window.location.hash ? router.options.history.location : lastTab())
   createApp(desktop ? desktop[1].default : App)
     .provide(transport, desktop ? desktop[0].transport : http)
     .use(createPinia())

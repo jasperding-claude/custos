@@ -38,6 +38,7 @@ impl Store {
             include_str!("002.sql"),
             include_str!("003.sql"),
             include_str!("004.sql"),
+            include_str!("005.sql"),
         ];
         // 数据库由更新的版本创建时拒绝打开，避免破坏数据。
         let pending = usize::try_from(applied)
@@ -309,6 +310,16 @@ impl TaskEngine {
         .iter()
         .map(summary)
         .collect()
+    }
+
+    /// 状态栏统计全部任务，不受列表分页限制。
+    pub async fn active_counts(&self) -> Result<(i64, i64)> {
+        Ok(sqlx::query_as(
+            "SELECT (SELECT count(*) FROM tasks WHERE state='running'),
+                    (SELECT count(*) FROM tasks WHERE state='queued')",
+        )
+        .fetch_one(&self.readers)
+        .await?)
     }
 
     pub async fn max_event_id(&self) -> Result<i64> {

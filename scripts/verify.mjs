@@ -68,6 +68,7 @@ const secrets = [
 function clean(text) {
   for (const [from, to] of secrets) text = text.replaceAll(from, to)
   return text
+    .replace(/配对码 \S+，端口/g, '配对码 <已遮盖>，端口')
     .replace(/\x1b\[[0-9;]*m/g, '')
     .replace(/(?<![0-9a-f:-])[0-9a-f]{1,2}([:-])(?:[0-9a-f]{1,2}\1){4}[0-9a-f]{1,2}(?![0-9a-f:-])/gi, '<MAC>')
 }
@@ -310,7 +311,7 @@ async function verifyConnections(mode) {
       }
     }
     const config = { host: 'first' }
-    const saved = await api('connections', 'POST', { name: 'verify', plugin, config, secrets: { password } })
+    const saved = await api('connections', 'POST', { environment: 'production', name: 'verify', plugin, config, secrets: { password } })
     const route = 'connections/' + saved.id
     if (keychain) {
       await stop()
@@ -327,7 +328,7 @@ async function verifyConnections(mode) {
     await test('first')
     if (!keychain) {
       const edited = await api(route, 'PUT', {
-        name: 'edited', version: saved.version, config: { host: 'second' }, secrets: { password: replacement },
+        environment: 'test', name: 'edited', version: saved.version, config: { host: 'second' }, secrets: { password: replacement },
       })
       await test('second')
       await api(route + '?version=' + edited.version, 'DELETE')
@@ -534,12 +535,18 @@ async function ui() {
     page.screenshot({ path: path.join(folder, name + '.png'), fullPage: true })
   const base = 'http://127.0.0.1:5173/'
   const online = () => page.getByText('● 已连接').waitFor({ timeout: 20000 })
-  // 首个面板显示任务状态。
+  const result = () => page.locator('main .task-state')
+  const taskId = () => result().getAttribute('data-task')
+  const sameTab = async (url) => {
+    await result().waitFor()
+    if (page.url() !== url || !url.includes('#/action/')) throw new Error('执行后离开动作标签')
+  }
   const state = (text, seconds = 30) =>
-    page.locator('.panel').first().getByText(text).waitFor({ timeout: seconds * 1000 })
+    result().getByText(text).waitFor({ timeout: seconds * 1000 })
   const open = async (title) => {
     await page.goto(base + '#/')
-    await page.locator('.card').filter({ has: page.getByText(title, { exact: true }) }).click()
+    await page.getByRole('button', { name: '查找', exact: true }).click()
+    await page.getByRole('option').filter({ has: page.getByText(title, { exact: true }) }).click()
     await page.locator('form').first().waitFor()
   }
   const fill = async (field, value) => {
@@ -548,10 +555,11 @@ async function ui() {
     await input.fill(String(value))
   }
   const run = async () => {
+    const url = page.url()
     await page.getByRole('button', { name: '执行动作' }).click()
     const confirm = page.locator('dialog[open]').getByRole('button', { name: '确认执行' })
     if (await confirm.isVisible()) await confirm.click()
-    await page.waitForURL(/#\/tasks\/\d+$/)
+    await sameTab(url)
   }
   /** 启动临时 MySQL，在界面上新增连接、测试、终止会话、查看审计，最后删除连接。 */
   async function connectionUi() {
@@ -582,39 +590,98 @@ async function ui() {
       await page.goto(base + '#/connections/new')
       await page.getByLabel('类型').selectOption({ label: 'MySQL' })
       await page.getByLabel('名称', { exact: true }).fill(name)
+      await page.getByLabel('环境', { exact: true }).selectOption('production')
       await fill('/config/host', '127.0.0.1')
       await fill('/config/port', info.port)
       await fill('/config/user', 'ops')
+      await shot('9-新连接表单')
       await page.getByLabel('密码').fill('wrong-' + password)
       await page.getByRole('button', { name: '测试连接' }).click()
       await page.getByText('用户名或密码错误').waitFor()
       await page.getByLabel('密码').fill(password)
       await page.getByRole('button', { name: '测试连接' }).click()
-      await page.getByText('连接成功').waitFor()
+      await page.getByText('连接成功').first().waitFor()
       await shot('9-新增连接')
       await page.getByRole('button', { name: '保存', exact: true }).click()
       await page.waitForURL(/#\/connections\/\d+$/)
       await page.getByRole('button', { name: '测试连接' }).click()
-      await page.getByText('上次测试').waitFor()
+      await page.getByText(/上次测试.*成功/).waitFor()
+      await page
+        .locator('.production')
+        .getByText('ops@127.0.0.1:' + info.port)
+        .waitFor()
+      if (
+        !(await page
+          .locator('.production')
+          .evaluate((el) => getComputedStyle(el).backgroundColor === 'rgb(179, 38, 30)'))
+      )
+        throw new Error('生产环境横条未显示为红色')
       await shot('9-连接详情')
+      if (
+        await page.evaluate(
+          (p) =>
+            [location.href, JSON.stringify(localStorage), JSON.stringify(sessionStorage)].some((x) =>
+              x.includes(p),
+            ) || !!document.querySelector('input[type=password]'),
+          password,
+        )
+      )
+        throw new Error('密码未清除')
+      const detail = page.url()
+      await page.goto(base + '#/')
+      await page.locator('main tbody tr', { hasText: name }).last().waitFor()
+      await shot('9-总览深色')
+      await page.getByLabel('主题').selectOption('light')
+      await shot('9-总览浅色')
+      await page.goto(detail)
+      await page.getByRole('link', { name: '编辑', exact: true }).click()
+      await page.getByLabel('环境', { exact: true }).selectOption('test')
+      await page.getByRole('button', { name: '保存', exact: true }).click()
+      await page.waitForURL(detail)
+      await page.locator('.production').waitFor({ state: 'hidden' })
+      await page.getByRole('link', { name: '编辑', exact: true }).click()
+      await page.getByLabel('环境', { exact: true }).selectOption('production')
+      await page.getByRole('button', { name: '保存', exact: true }).click()
+      await page.waitForURL(detail)
+      await page.locator('.production').waitFor()
+      await page.getByLabel('主题').selectOption('dark')
       const home = page.url()
-      await page.locator('.card', { hasText: '实例概况' }).click()
+      await page.locator('.action-link', { hasText: '实例概况' }).click()
       await run()
       await state('成功')
       await page.getByText('缓冲池命中率').waitFor()
+      await shot('9-实例概况')
       await page.goto(home)
-      await page.locator('.card', { hasText: '当前会话' }).click()
-      await run()
+      await page.getByRole('treeitem', { name: '当前会话' }).click()
       await state('成功')
       const row = page.locator('tbody tr', { hasText: 'batch' })
       if (!(await row.innerText()).includes(String(info.session))) throw new Error('会话编号不符')
       await shot('9-当前会话')
+      await shot('9-同一标签执行结果')
+      const actionUrl = page.url()
+      const previous = await taskId()
+      await page.getByRole('button', {name:'重新执行'}).click()
+      await until(async () => (await taskId()) !== previous, 20, '创建新任务')
+      await sameTab(actionUrl)
+      await state('成功')
+      await page.getByRole('button', {name:'修改参数'}).waitFor()
+      await shot('9-表单收起')
+      const latest = await taskId()
+      await page.reload()
+      await state('成功')
+      if (latest !== await taskId()) throw new Error('恢复时自动重新执行了动作')
       // 从结果行进入，参数与连接已填好。
       await row.getByRole('button', { name: '终止会话' }).click()
+      await page.getByRole('button', { name: '预览影响' }).waitFor()
+      await page.getByRole('tab', { name: /当前会话/ }).click()
+      await row.waitFor()
+      if (latest !== await taskId()) throw new Error('切换标签后结果丢失')
+      await shot('9-切换标签后保留结果')
+      await page.getByRole('tab', { name: /终止会话/ }).click()
       await page.getByRole('button', { name: '预览影响' }).click()
       const confirm = page.getByLabel('确认名称')
       await confirm.waitFor()
-      const execute = page.locator('form .danger')
+      const execute = page.locator('dialog[open] form .danger')
       await confirm.fill('验证用')
       if (await execute.isEnabled()) throw new Error('名称不一致时仍可执行')
       await confirm.fill(name)
@@ -623,11 +690,12 @@ async function ui() {
       await page.emulateMedia({ colorScheme: 'dark' })
       await shot('9-手机确认终止会话')
       const width = await page.evaluate(() => document.documentElement.scrollWidth)
-      await page.setViewportSize({ width: 1280, height: 850 })
+      await page.setViewportSize({ width: 1440, height: 900 })
       await page.emulateMedia({ colorScheme: 'light' })
       if (width > 375) throw new Error(`手机宽度下页面宽 ${width}，超出屏幕`)
+      const url = page.url()
       await execute.click()
-      await page.waitForURL(/#\/tasks\/\d+$/)
+      await sameTab(url)
       await state('成功')
       await page.getByText('已终止', { exact: true }).first().waitFor()
       await page.goto(base + '#/audit')
@@ -690,7 +758,7 @@ async function ui() {
         handleSIGTERM: false,
         handleSIGHUP: false,
       })
-      page = await browser.newPage({ viewport: { width: 1280, height: 850 }, locale: 'zh-CN' })
+      page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1, locale: 'zh-CN' })
       page.setDefaultTimeout(15000)
       page.on('pageerror', (e) => errors.push(String(e)))
       page.on('console', (m) => m.type() === 'error' && errors.push(m.text()))
@@ -700,7 +768,10 @@ async function ui() {
     await step('界面：首页', async () => {
       await page.goto(base)
       await online()
-      const count = await page.locator('.card').count()
+      await page.getByRole('treeitem', { name: /网络诊断/ }).waitFor()
+      await page.getByRole('button', { name: '查找', exact: true }).click()
+      const count = await page.getByRole('option').count()
+      await page.keyboard.press('Escape')
       await shot('1-首页')
       if (count < 17) throw new Error(`只显示了 ${count} 个动作`)
       return count + ' 个动作'
@@ -720,8 +791,44 @@ async function ui() {
       await state('成功')
       const text = await page.locator('table').innerText()
       await shot('2-端口检测')
+      await shot('2-参数摘要与结果')
       if (!text.includes('正常') || !text.includes('拒绝连接'))
         throw new Error('结果表格不正确：' + text)
+    })
+    await step('界面：500 行表格键盘选取', async () => {
+      // 仅在独立测试页扩充端口检测的响应，不写入服务。
+      const test = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+      try {
+        await test.route(/\/api\/tasks\/\d+$/, async (route) => {
+          const response = await route.fetch()
+          const json = await response.json()
+          const rows = json.result?.rows
+          if (rows?.length) json.result.rows = Array.from({ length: 500 }, (_, i) => rows[i % rows.length])
+          await route.fulfill({ response, json })
+        })
+        await test.goto(base + '#/tasks/' + await taskId())
+        await test.locator('tbody tr').nth(499).waitFor()
+        const ms = await test.evaluate(async () => {
+          const row = document.querySelector('tbody tr')
+          row.click()
+          const times = []
+          for (let i = 0; i < 40; i++) {
+            const start = performance.now()
+            document.activeElement.dispatchEvent(
+              new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }),
+            )
+            await new Promise(requestAnimationFrame)
+            times.push(performance.now() - start)
+          }
+          if (document.activeElement !== document.querySelectorAll('tbody tr')[40])
+            throw new Error('选中行不正确')
+          return times.sort((a, b) => a - b)[36]
+        })
+        if (ms > 200) throw new Error('表格移动过慢')
+        return '移动选中行 90% 的帧不超过 ' + Math.ceil(ms) + ' 毫秒'
+      } finally {
+        await test.close()
+      }
     })
     // 本机网络页面含 MAC 地址，不截图。
     for (const [title, input] of [
@@ -746,8 +853,15 @@ async function ui() {
       const line = (n) => page.locator('.logs').getByText(`第 ${n} 次`).first()
       await line(2).waitFor()
       await page.context().setOffline(true)
-      await sleep(2500)
-      await page.context().setOffline(false)
+      try {
+        const id = await taskId()
+        await until(async () => {
+          const response = await fetch(base + 'api/tasks/' + id + '/events?after=0&limit=100')
+          return response.ok && (await response.text()).includes('第 4 次')
+        }, 20, '生成离线期间的日志')
+      } finally {
+        await page.context().setOffline(false)
+      }
       // 离线模式不会断开已建立的连接，刷新页面以重新订阅并补齐历史。
       await page.reload()
       await online()
@@ -768,10 +882,11 @@ async function ui() {
       await dialog.waitFor()
       await shot('5-确认')
       await dialog.getByRole('button', { name: '取消' }).click()
-      if (page.url().includes('/tasks/')) throw new Error('取消后仍然执行了')
+      const url = page.url()
+      if (url.includes('/tasks/') || await result().count()) throw new Error('取消后仍然执行了')
       await page.getByRole('button', { name: '执行动作' }).click()
       await dialog.getByRole('button', { name: '确认执行' }).click()
-      await page.waitForURL(/#\/tasks\/\d+$/)
+      await sameTab(url)
       await state('成功', 60)
     })
     await step('界面：从探测结果创建网络图', async () => {
@@ -820,6 +935,12 @@ async function ui() {
       await page.getByText('已载入「验证用网络图 (2)」').waitFor()
       if ((await nodes.last().getAttribute('transform')) !== place)
         throw new Error('节点位置没有保存')
+      await page.getByRole('treeitem', { name: '验证用网络图 (2)' }).click()
+      await page.waitForURL(/preset=\d+$/)
+      await page.reload()
+      await page.getByText('已载入「验证用网络图 (2)」').waitFor()
+      if ((await nodes.last().getAttribute('transform')) !== place)
+        throw new Error('网络图标签没有恢复节点位置')
       await shot('6-编辑网络图')
       await run()
       await state('成功', 40)

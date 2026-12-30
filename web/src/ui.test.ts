@@ -9,7 +9,7 @@ import ActionPage from './ActionPage.vue'
 import Detail from './Detail.vue'
 import Tasks from './Tasks.vue'
 import LogView from './LogView.vue'
-import Home from './Home.vue'
+import Finder from './Finder.vue'
 import { http } from './http'
 import { transport, useSession } from './session'
 import tcp from '../../plugins/netdiag/schemas/tcp_check.json'
@@ -229,7 +229,7 @@ it('重连刷新任务列表', async () => {
 it('窄屏默认仅展示移动动作，可切换全部并搜索', async () => {
   vi.stubGlobal('matchMedia', () => ({ matches: true }))
   const root = await mount(
-    Home,
+    Finder,
     {},
     {
       plugins: async () => ({
@@ -273,7 +273,7 @@ it('虚拟日志只挂载可见行，滚动后可展开长文本', async () => {
   }))
   const root = await mount(LogView, { entries })
   const logs = root.querySelector<HTMLElement>('.logs')!
-  logs.scrollTop = 900 * 36
+  logs.scrollTop = 900 * 22
   logs.dispatchEvent(new Event('scroll'))
   await nextTick()
   expect(logs.childElementCount).toBe(1)

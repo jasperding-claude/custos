@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import Rows from './Rows.vue'
 import { computed } from 'vue'
 import { isLosslessNumber } from 'lossless-json'
 import { useRouter } from 'vue-router'
@@ -31,11 +32,7 @@ function follow(id: string, input: unknown) {
   void router.push('/action/' + plugin + '/' + id)
 }
 function cell(v: unknown) {
-  return (
-    v === null ||
-    ['string', 'number', 'boolean'].includes(typeof v) ||
-    isLosslessNumber(v)
-  )
+  return v === null || ['string', 'number', 'boolean'].includes(typeof v) || isLosslessNumber(v)
 }
 function display(v: unknown, key?: string) {
   if (v === null) return '—'
@@ -82,29 +79,19 @@ const result = computed(() => {
   if (!object(d)) return
   if (props.view === 'text' && typeof d.text === 'string')
     return { type: 'text', text: d.text } as const
-  if (props.view === 'topology' && isGraph(d))
-    return { type: 'topology', graph: d } as const
+  if (props.view === 'topology' && isGraph(d)) return { type: 'topology', graph: d } as const
   if (
     props.view === 'keyvalue' &&
     Array.isArray(d.items) &&
-    d.items.every(
-      (i) => object(i) && typeof i.label === 'string' && cell(i.value),
-    )
+    d.items.every((i) => object(i) && typeof i.label === 'string' && cell(i.value))
   )
     return {
       type: 'kv',
       items: d.items as { label: string; value: unknown }[],
     } as const
-  if (
-    props.view === 'table' &&
-    Array.isArray(d.columns) &&
-    Array.isArray(d.rows)
-  ) {
+  if (props.view === 'table' && Array.isArray(d.columns) && Array.isArray(d.rows)) {
     if (
-      !d.columns.every(
-        (c) =>
-          object(c) && typeof c.key === 'string' && typeof c.title === 'string',
-      )
+      !d.columns.every((c) => object(c) && typeof c.key === 'string' && typeof c.title === 'string')
     )
       return
     const columns = d.columns as { key: string; title: string }[]
@@ -113,8 +100,7 @@ const result = computed(() => {
       (!columns.length ||
         !d.rows.every(
           (row) =>
-            object(row) &&
-            columns.every((c) => !Object.hasOwn(row, c.key) || cell(row[c.key])),
+            object(row) && columns.every((c) => !Object.hasOwn(row, c.key) || cell(row[c.key])),
         ))
     )
       return
@@ -122,9 +108,7 @@ const result = computed(() => {
       type: 'table',
       columns,
       rows: d.rows as Record<string, unknown>[],
-      notes: Array.isArray(d.notes)
-        ? d.notes.filter((n) => typeof n === 'string')
-        : [],
+      notes: Array.isArray(d.notes) ? d.notes.filter((n) => typeof n === 'string') : [],
     } as const
   }
   if (
@@ -135,9 +119,7 @@ const result = computed(() => {
         object(s) &&
         typeof s.name === 'string' &&
         Array.isArray(s.points) &&
-        s.points.every(
-          (p) => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite),
-        ),
+        s.points.every((p) => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite)),
     )
   ) {
     return {
@@ -150,19 +132,13 @@ const result = computed(() => {
   }
 })
 const followed = computed(
-  () =>
-    result.value?.type === 'table' &&
-    result.value.rows.some((r) => actions(r).length),
+  () => result.value?.type === 'table' && result.value.rows.some((r) => actions(r).length),
 )
 </script>
 <template>
   <pre v-if="!result">{{ pretty(data) }}</pre>
   <pre v-else-if="result.type === 'text'">{{ result.text || '暂无数据' }}</pre>
-  <TopologyResult
-    v-else-if="result.type === 'topology'"
-    :graph="result.graph"
-    :logs="logs"
-  />
+  <TopologyResult v-else-if="result.type === 'topology'" :graph="result.graph" :logs="logs" />
   <template v-else-if="result.type === 'kv'">
     <p v-if="!result.items.length">暂无数据</p>
     <dl v-for="(item, i) in result.items" :key="i">
@@ -172,32 +148,36 @@ const followed = computed(
   </template>
   <template v-else-if="result.type === 'table'">
     <p v-if="!result.rows.length">暂无数据</p>
-    <div v-else class="table-scroll"><table>
-      <thead>
-        <tr>
-          <th v-for="c in result.columns" :key="c.key">{{ c.title }}</th>
-          <th v-if="followed">操作</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr v-for="(row, i) in result.rows" :key="i">
-          <td v-for="c in result.columns" :key="c.key" :data-label="c.title">
-            <span class="cell">{{ Object.hasOwn(row, c.key) ? display(row[c.key], c.key) : "—" }}</span>
-          </td>
-          <td v-if="followed" :data-label="actions(row).length ? '操作' : undefined">
-            <button
-              v-for="a in actions(row)"
-              :key="a.action.id"
-              type="button"
-              :class="{ danger: a.action.risk === 'dangerous' }"
-              @click="follow(a.action.id, a.input)"
-            >
-              {{ a.action.title }}
-            </button>
-          </td>
-        </tr>
-      </tbody>
-    </table></div>
+    <Rows v-else name="result"
+      ><table>
+        <thead>
+          <tr>
+            <th v-for="c in result.columns" :key="c.key">{{ c.title }}</th>
+            <th v-if="followed">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="(row, i) in result.rows" :key="i">
+            <td v-for="c in result.columns" :key="c.key" :data-label="c.title">
+              <span class="cell">{{
+                Object.hasOwn(row, c.key) ? display(row[c.key], c.key) : '—'
+              }}</span>
+            </td>
+            <td v-if="followed" :data-label="actions(row).length ? '操作' : undefined">
+              <button
+                v-for="a in actions(row)"
+                :key="a.action.id"
+                type="button"
+                :class="{ danger: a.action.risk === 'dangerous' }"
+                @click="follow(a.action.id, a.input)"
+              >
+                {{ a.action.title }}
+              </button>
+            </td>
+          </tr>
+        </tbody>
+      </table></Rows
+    >
     <ul v-if="result.notes.length" class="muted">
       <li v-for="note in result.notes" :key="note">{{ note }}</li>
     </ul>
@@ -209,19 +189,8 @@ const followed = computed(
       <template v-if="s.points.length">
         <small>范围 {{ s.minY }} – {{ s.maxY }}</small>
         <svg viewBox="0 0 500 120" role="img" :aria-label="s.name">
-          <polyline
-            :points="s.coords"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-          />
-          <circle
-            v-if="s.points.length === 1"
-            cx="5"
-            cy="115"
-            r="4"
-            fill="currentColor"
-          />
+          <polyline :points="s.coords" fill="none" stroke="currentColor" stroke-width="2" />
+          <circle v-if="s.points.length === 1" cx="5" cy="115" r="4" fill="currentColor" />
         </svg>
         <details>
           <summary>时间与数值</summary>

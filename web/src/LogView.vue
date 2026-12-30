@@ -1,15 +1,34 @@
 <script setup lang="ts">
-import { computed, ref, watch, shallowRef, onMounted } from 'vue'
+import { computed, ref, watch, shallowRef, onMounted, onUnmounted } from 'vue'
 import { labels } from './session'
 import type { Entry } from './api'
-const props = defineProps<{ entries: Entry[] }>()
+const props = defineProps<{ entries: Entry[]; height?: number }>()
+const phone = globalThis.matchMedia?.('(max-width:639px)')
+const line = ref(phone?.matches ? 44 : 22)
+function updateSize(e: MediaQueryListEvent) {
+  line.value = e.matches ? 44 : 22
+}
+phone?.addEventListener?.('change', updateSize)
+onUnmounted(() => phone?.removeEventListener?.('change', updateSize))
+const copied = ref('')
+async function copy() {
+  try {
+    await navigator.clipboard.writeText(props.entries.map(message).join('\n'))
+    copied.value = '已复制'
+  } catch {
+    copied.value = '无法访问剪贴板，请手动复制'
+    manual.value = true
+  }
+}
+const manual = ref(false)
+defineExpose({ copy })
 const box = ref<HTMLElement>(),
   start = ref(0),
   follow = ref(true),
   selected = shallowRef<Entry>()
 function scroll() {
   const el = box.value!
-  start.value = Math.max(0, Math.floor(el.scrollTop / 36) - 2)
+  start.value = Math.max(0, Math.floor(el.scrollTop / line.value) - 2)
   follow.value = el.scrollHeight - el.clientHeight - el.scrollTop < 5
 }
 function followTail() {
@@ -19,6 +38,7 @@ function followTail() {
   }
 }
 onMounted(followTail)
+watch([line, () => props.height], () => (follow.value ? followTail() : scroll()), { flush: 'post' })
 watch(
   () => props.entries,
   (items) => {
@@ -29,26 +49,44 @@ watch(
   { flush: 'post' },
 )
 const visible = computed(() =>
-  props.entries.slice(start.value, start.value + 14),
+  props.entries.slice(start.value, start.value + Math.ceil((props.height ?? 264) / line.value) + 4),
 )
 function message(e: Entry) {
   return [
     new Date(e.created_at).toLocaleTimeString(),
-    e.payload.level === 'warn' ? '⚠ warn' : e.payload.level === 'error' ? '✕ error' : e.payload.level,
+    e.payload.level === 'warn'
+      ? '⚠ warn'
+      : e.payload.level === 'error'
+        ? '✕ error'
+        : e.payload.level,
     e.payload.message ?? labels[e.payload.state ?? ''],
   ].join(' ')
 }
 </script>
 <template>
-  <small>选择一行查看完整内容</small>
-  <div ref="box" class="logs" @scroll="scroll">
+  <small role="status">{{ copied }}</small>
+  <textarea v-if="manual" readonly aria-label="日志内容" :value="entries.map(message).join('\n')" />
+  <div
+    ref="box"
+    class="logs"
+    role="log"
+    aria-label="任务日志"
+    :style="{ height: (height ?? 264) + 'px' }"
+    @scroll="scroll"
+  >
     <div
       :style="{
-        height: entries.length * 36 + 'px',
-        paddingTop: start * 36 + 'px',
+        height: entries.length * line + 'px',
+        paddingTop: start * line + 'px',
       }"
     >
-      <button v-for="e in visible" :key="e.id" :data-level="e.payload.level" @click="selected = e">
+      <button
+        v-for="e in visible"
+        :style="{ height: line + 'px' }"
+        :key="e.id"
+        :data-level="e.payload.level"
+        @click="selected = selected === e ? undefined : e"
+      >
         {{ message(e) }}
       </button>
     </div>

@@ -1,13 +1,25 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, onMounted, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { ApiError, decode, type Draft, type Saved, type Task } from './api'
+import { ApiError, decode, type Draft, type Environment, type Saved, type Task } from './api'
 import { explain, split } from './connections'
 import { prepare, validate } from './schema'
 import { useSession } from './session'
+import { useWorkspace } from './workspace'
 import Field from './Field.vue'
 import Outcome from './Outcome.vue'
-const props = defineProps<{ id?: number }>()
+const props = defineProps<{ id?: number; back?: string }>()
+const workspace = useWorkspace()
+const dialog = ref<HTMLDialogElement>(),
+  environment = ref<Environment>('production')
+onMounted(() => {
+  dialog.value?.showModal()
+  dialog.value?.querySelector<HTMLElement>('input,select:not(:disabled),button')?.focus()
+})
+function cancel() {
+  forget()
+  void router.replace(props.back ?? '/')
+}
 const session = useSession(),
   router = useRouter()
 const saved = shallowRef<Saved>(),
@@ -26,20 +38,19 @@ const saved = shallowRef<Saved>(),
 let alive = true,
   round = 0
 function forget() {
+  for (const el of dialog.value?.querySelectorAll<HTMLInputElement>('input[type=password]') ?? [])
+    el.value = ''
   secrets.value = {}
   cleared.value = {}
 }
-onUnmounted(() => {
+onBeforeUnmount(() => {
+  dialog.value?.close()
   alive = false
   forget()
 })
-const choices = computed(
-  () => session.catalog?.plugins.filter((p) => p.connection) ?? [],
-)
+const choices = computed(() => session.catalog?.plugins.filter((p) => p.connection) ?? [])
 const spec = computed(() => choices.value.find((p) => p.id === plugin.value))
-const parts = computed(
-  () => spec.value?.connection && split(spec.value.connection.schema),
-)
+const parts = computed(() => spec.value?.connection && split(spec.value.connection.schema))
 function reset(config?: unknown) {
   forget()
   errors.value = {}
@@ -56,12 +67,16 @@ async function load() {
     const c = await session.api.connection(props.id!)
     saved.value = c
     name.value = c.name
+    environment.value = c.environment
     plugin.value = c.plugin
     reset(c.config)
   } catch (e) {
     message.value = explain(e)
   }
 }
+watch(plugin, () => {
+  if (!props.id) reset()
+})
 // 等插件列表就绪后再生成表单。之后刷新列表不影响已填写的内容。
 watch(
   () => !!session.catalog,
@@ -72,9 +87,6 @@ watch(
   },
   { immediate: true },
 )
-watch(plugin, () => {
-  if (!props.id) reset()
-})
 const isSet = (key: string) => saved.value?.secrets.includes(key) ?? false
 function read(needName: boolean): Draft | undefined {
   errors.value = {}
@@ -101,6 +113,7 @@ function read(needName: boolean): Draft | undefined {
     return
   }
   return {
+    environment: environment.value,
     name: name.value.trim() || '未保存的连接',
     plugin: plugin.value,
     config,
@@ -122,11 +135,13 @@ async function tryOut() {
   const n = ++round
   try {
     const task = await session.api.testDraft(draft, props.id)
+    draft.secrets = {}
     const done = await session.settled(task.id, () => alive && n === round)
     if (done) test.value = done
   } catch (e) {
     failed(e)
   } finally {
+    draft.secrets = {}
     busy.value = ''
   }
 }
@@ -139,93 +154,107 @@ async function save() {
       ? await session.api.updateConnection(props.id, saved.value!.version, draft)
       : await session.api.createConnection(draft)
     forget()
-    await router.push('/connections/' + c.id)
+    workspace.connections = [...(workspace.connections ?? []).filter((x) => x.id !== c.id), c].sort(
+      (a, b) => a.id - b.id,
+    )
+    void workspace.loadConnections()
+    if (alive) await router.replace('/connections/' + c.id)
   } catch (e) {
     failed(e)
   } finally {
+    draft.secrets = {}
     busy.value = ''
   }
 }
 </script>
 <template>
-  <RouterLink :to="id ? '/connections/' + id : '/connections'">← 返回</RouterLink>
-  <h1>{{ id ? '编辑连接' : '新增连接' }}</h1>
-  <p v-if="!session.catalog">正在加载插件…</p>
-  <p v-else-if="!choices.length">没有安装需要连接的插件</p>
-  <form v-else class="panel" autocomplete="off" @submit.prevent="save">
-    <div class="field">
-      <strong>类型 *</strong>
-      <select v-model="plugin" aria-label="类型" :disabled="!!id">
-        <option value="" disabled>请选择</option>
-        <option v-for="p in choices" :key="p.id" :value="p.id">{{ p.name }}</option>
-      </select>
-    </div>
-    <template v-if="parts && value !== undefined">
-      <div class="field" data-path="/name">
-        <strong>名称 *</strong>
-        <small>执行危险操作时需要输入此名称确认，请使用容易区分的名称</small>
-        <input v-model="name" aria-label="名称" maxlength="100" />
-        <small class="error">{{ errors['/name'] }}</small>
+  <dialog
+    ref="dialog"
+    class="connection-form"
+    aria-labelledby="connection-title"
+    @cancel.prevent="cancel"
+  >
+    <h2 id="connection-title">{{ id ? '编辑连接' : '新连接' }}</h2>
+    <p v-if="!session.catalog" class="loading">正在加载插件…</p>
+    <p v-else-if="!choices.length">没有安装需要连接的插件</p>
+    <form v-else class="compact" autocomplete="off" @submit.prevent="save">
+      <div class="field">
+        <strong>类型 *</strong>
+        <select v-model="plugin" aria-label="类型" :disabled="!!id">
+          <option value="" disabled>请选择</option>
+          <option v-for="p in choices" :key="p.id" :value="p.id">{{ p.name }}</option>
+        </select>
       </div>
-      <template v-if="raw">
-        <p>请以 JSON 填写参数</p>
-        <textarea
-          rows="12"
-          aria-label="JSON 参数"
-          :value="String(value)"
-          @input="value = ($event.target as HTMLTextAreaElement).value"
+      <template v-if="parts && value !== undefined">
+        <div class="field" data-path="/name">
+          <strong>名称 *</strong>
+
+          <input v-model="name" aria-label="名称" maxlength="100" />
+          <small class="error">{{ errors['/name'] }}</small>
+        </div>
+        <div class="field">
+          <strong>环境 *</strong
+          ><select aria-label="环境" required v-model="environment">
+            <option value="production">生产环境</option>
+            <option value="test">测试环境</option>
+          </select>
+        </div>
+        <template v-if="raw">
+          <p>请以 JSON 填写参数</p>
+          <textarea
+            rows="12"
+            aria-label="JSON 参数"
+            :value="String(value)"
+            @input="value = ($event.target as HTMLTextAreaElement).value"
+          />
+        </template>
+        <Field
+          v-else
+          v-model="value"
+          :schema="{ ...parts.plain, title: undefined }"
+          path="/config"
+          name=""
+          required
+          :errors="errors"
+        />
+        <div v-for="s in parts.secrets" :key="s.key" class="field" :data-path="'/secrets/' + s.key">
+          <strong>{{ s.title }}{{ s.required ? ' *' : '' }}</strong>
+
+          <input
+            v-model="secrets[s.key]"
+            :title="s.description"
+            type="password"
+            autocomplete="new-password"
+            spellcheck="false"
+            :aria-label="s.title"
+            :disabled="cleared[s.key]"
+            :placeholder="isSet(s.key) ? '已设置，留空表示不修改' : ''"
+          />
+          <label v-if="isSet(s.key) && !s.required" class="check"
+            ><input v-model="cleared[s.key]" type="checkbox" /> 清除已保存的内容</label
+          >
+          <small class="error">{{ errors['/secrets/' + s.key] }}</small>
+        </div>
+        <Outcome
+          v-if="test"
+          :task="test"
+          :view="spec?.actions.find((a) => a.id === spec?.connection?.test)?.result_view"
         />
       </template>
-      <Field
-        v-else
-        v-model="value"
-        :schema="{ ...parts.plain, title: undefined }"
-        path="/config"
-        name=""
-        required
-        :errors="errors"
-      />
-      <div
-        v-for="s in parts.secrets"
-        :key="s.key"
-        class="field"
-        :data-path="'/secrets/' + s.key"
-      >
-        <strong>{{ s.title }}{{ s.required ? ' *' : '' }}</strong>
-        <small v-if="s.description">{{ s.description }}</small>
-        <input
-          v-model="secrets[s.key]"
-          type="password"
-          autocomplete="new-password"
-          spellcheck="false"
-          :aria-label="s.title"
-          :disabled="cleared[s.key]"
-          :placeholder="isSet(s.key) ? '已设置，留空表示不修改' : ''"
-        />
-        <label v-if="isSet(s.key) && !s.required" class="check"
-          ><input v-model="cleared[s.key]" type="checkbox" /> 清除已保存的内容</label
-        >
-        <small class="error">{{ errors['/secrets/' + s.key] }}</small>
-      </div>
       <p class="error" role="alert">
         {{ message }}
         <button v-if="conflict" type="button" @click="load">载入最新内容</button>
       </p>
       <div class="buttons">
-        <button type="submit" class="primary" :disabled="!!busy">
-          {{ busy === 'save' ? '正在保存…' : '保存' }}
-        </button>
-        <button type="button" :disabled="!!busy" @click="tryOut">
+        <button type="button" :disabled="!!busy || !parts" @click="tryOut">
           {{ busy === 'test' ? '正在测试…' : '测试连接' }}
         </button>
+        <button class="push" type="button" @click="cancel">取消</button>
+        <button type="submit" class="primary" :disabled="!!busy || !parts">
+          {{ busy === 'save' ? '正在保存…' : '保存' }}
+        </button>
       </div>
-      <Outcome
-        v-if="test"
-        :task="test"
-        :view="
-          spec?.actions.find((a) => a.id === spec?.connection?.test)?.result_view
-        "
-      />
-    </template>
-  </form>
+    </form>
+    <button v-if="!choices.length" @click="cancel">取消</button>
+  </dialog>
 </template>

@@ -83,9 +83,9 @@ async fn exercise(data: &Path) -> Result {
         .await;
     let child = daemon(data).stdout(log.try_clone()?).stderr(log).spawn()?;
     let mut s = Server::wait_ready(data, child).await?;
-    let new = json!({"plugin":"custos.echo","name":"local","config":{"host":"first"},"secrets":{"password":PASSWORD,"token":TOKEN}});
+    let new = json!({"environment":"production","plugin":"custos.echo","name":"local","config":{"host":"first"},"secrets":{"password":PASSWORD,"token":TOKEN}});
     let task = |mode: &str| json!({"plugin":"custos.echo","action":"test_connection","connection_id":1,"input":{"mode":mode}});
-    let edit = |version: i64, secrets: Value| json!({"version":version,"name":"updated","config":{"host":"second"},"secrets":secrets});
+    let edit = |version: i64, secrets: Value| json!({"environment":"test","version":version,"name":"updated","config":{"host":"second"},"secrets":secrets});
     let plugin = s.checked("GET", "plugins", Value::Null, 200).await?;
     assert_eq!(
         plugin["plugins"][0]["connection"]["schema"]["properties"]["password"]["writeOnly"],
@@ -98,13 +98,22 @@ async fn exercise(data: &Path) -> Result {
         ("secrets", json!({"password":[PASSWORD]}), 422),
         ("secrets", json!({}), 422),
         ("plugin", json!("absent"), 404),
+        ("environment", json!("staging"), 422),
     ] {
         let mut invalid = new.clone();
         invalid[field] = value;
         s.checked("POST", "connections", invalid, status).await?;
     }
-    s.checked("POST", "connections/test", new.clone(), 201)
+    let mut legacy = new.clone();
+    legacy
+        .as_object_mut()
+        .ok_or("object")?
+        .remove("environment");
+    let missing = s
+        .checked("POST", "connections", legacy.clone(), 422)
         .await?;
+    assert_eq!(missing["error"]["path"], "/environment");
+    s.checked("POST", "connections/test", legacy, 201).await?;
     assert_eq!(s.wait_task(1, "succeeded").await?["input"], json!({}));
     assert!(!data.join("master.key").exists());
     let saved = s.checked("POST", "connections", new.clone(), 201).await?;
@@ -123,7 +132,15 @@ async fn exercise(data: &Path) -> Result {
     s.checked("DELETE", "connections/2?version=1", Value::Null, 204)
         .await?;
     assert_eq!(saved["secrets"], json!(["password", "token"]));
-    s.checked("GET", "connections", Value::Null, 200).await?;
+    let list = s.checked("GET", "connections", Value::Null, 200).await?;
+    assert_eq!(list["items"][0]["environment"], "production");
+    let mut legacy = edit(1, json!({}));
+    legacy
+        .as_object_mut()
+        .ok_or("object")?
+        .remove("environment");
+    let missing = s.checked("PUT", "connections/1", legacy, 422).await?;
+    assert_eq!(missing["error"]["path"], "/environment");
     s.checked(
         "PUT",
         "connections/1",
@@ -139,6 +156,7 @@ async fn exercise(data: &Path) -> Result {
         .await?;
     let c = s.checked("GET", "connections/1", Value::Null, 200).await?;
     assert_eq!(c["secrets"], json!(["password"]));
+    assert_eq!(c["environment"], "test");
     s.checked(
         "PUT",
         "connections/1",
@@ -438,7 +456,7 @@ async fn exercise_numbers(data: &Path) -> Result {
     let input: Value = serde_json::from_str(r#"{"text":"ok","a/b":[{"~n":1e400}]}"#)?;
     let invalid = json!({"name":"saved","plugin":"custos.echo","action":"echo","input":input});
     let draft: Value = serde_json::from_str(
-        r#"{"name":"test","plugin":"custos.echo","config":{"host":"ok","ports":[-1e400]}}"#,
+        r#"{"environment":"test","name":"test","plugin":"custos.echo","config":{"host":"ok","ports":[-1e400]}}"#,
     )?;
     for (route, body, path) in [
         ("tasks", &invalid, "/a~1b/0/~0n"),

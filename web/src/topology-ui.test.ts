@@ -184,3 +184,14 @@ it('编辑：添加目标、连线、改端口、拖动与删除', async () => {
   expect(model.value.edges.map((e) => e.id)).toEqual(['e3'])
   expect(submit).not.toHaveBeenCalled()
 })
+
+it('网络图结果表用方向键切换连线并同步详情', async () => {
+  show(() => h(TopologyView, { graph, logs }))
+  const buttons = root.querySelectorAll<HTMLButtonElement>('.edge-table button')
+  buttons[0].focus()
+  buttons[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+  await tick()
+  expect(document.activeElement).toBe(buttons[1])
+  expect(buttons[1].closest('tr')?.getAttribute('aria-selected')).toBe('true')
+  expect(root.querySelector('.detail h3')?.textContent).toContain('10.0.0.1')
+})

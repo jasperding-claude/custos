@@ -1,8 +1,11 @@
 <script setup lang="ts">
+import Rows from './Rows.vue'
+import { useTab } from './workspace'
 import { ref, shallowRef, watch } from 'vue'
 import type { AuditEntry, AuditFilter, Saved } from './api'
 import { labels, useSession } from './session'
-const session = useSession()
+const session = useSession(),
+  tab = useTab()
 const events: Record<string, string> = {
   'task.created': '创建任务',
   'task.finished': '任务结束',
@@ -18,16 +21,17 @@ const events: Record<string, string> = {
   'service.stopped': '服务停止',
   'audit.cleanup': '清理审计',
 }
-const connection = ref<number>(),
-  event = ref(''),
-  action = ref(''),
-  from = ref(''),
-  to = ref(''),
-  before = ref<number>(),
+const connection = ref<number | undefined>(tab.audit?.connection),
+  event = ref(tab.audit?.event ?? ''),
+  action = ref(tab.audit?.action ?? ''),
+  from = ref(tab.audit?.from ?? ''),
+  to = ref(tab.audit?.to ?? ''),
+  before = ref<number | undefined>(tab.before),
   next = ref<number | null>(),
   rows = shallowRef<AuditEntry[]>([]),
   connections = shallowRef<Saved[]>([]),
   error = ref('')
+watch(before, (v) => (tab.before = v))
 let version = 0
 const time = (text: string) => {
   const n = text ? new Date(text).getTime() : NaN
@@ -56,6 +60,13 @@ async function load() {
   }
 }
 watch([connection, event, action, from, to], () => {
+  tab.audit = {
+    connection: connection.value,
+    event: event.value,
+    action: action.value,
+    from: from.value,
+    to: to.value,
+  }
   if (before.value) before.value = undefined
   else void load()
 })
@@ -92,12 +103,12 @@ function detail(r: AuditEntry) {
       <option value="">全部事件</option>
       <option v-for="(label, id) in events" :key="id" :value="id">{{ label }}</option>
     </select>
-    <input v-model.lazy="action" aria-label="动作标识" placeholder="动作标识，例如 kill_session" />
+    <input v-model="action" aria-label="动作标识" placeholder="动作标识，例如 kill_session" />
     <label>从 <input v-model="from" type="datetime-local" /></label>
     <label>到 <input v-model="to" type="datetime-local" /></label>
   </div>
   <p class="error">{{ error }}</p>
-  <div class="panel table-scroll">
+  <Rows name="list">
     <table>
       <thead>
         <tr>
@@ -111,7 +122,7 @@ function detail(r: AuditEntry) {
         </tr>
       </thead>
       <tbody>
-        <tr v-for="r in rows" :key="r.id">
+        <tr v-for="r in rows" :key="r.id" :data-row="r.id">
           <td data-label="时间">{{ new Date(r.created_at).toLocaleString() }}</td>
           <td data-label="事件">{{ events[r.event] ?? r.event }}</td>
           <td data-label="动作">{{ title(r) }}</td>
@@ -126,7 +137,7 @@ function detail(r: AuditEntry) {
       </tbody>
     </table>
     <p v-if="!rows.length">没有符合条件的记录</p>
-  </div>
+  </Rows>
   <p>
     <button v-if="before" @click="before = undefined">最新记录</button>
     <button v-if="next" @click="before = next">更早记录</button>

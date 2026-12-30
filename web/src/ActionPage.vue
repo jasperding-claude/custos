@@ -1,30 +1,100 @@
 <script setup lang="ts">
-import { computed, ref, nextTick, onUnmounted, shallowRef, watch } from 'vue'
-import { useRouter } from 'vue-router'
-import { ApiError, decode, type Action, type Confirm, type Saved, type Task } from './api'
-import { brief, explain } from './connections'
+import TaskOutput from './TaskOutput.vue'
+import {
+  computed,
+  ref,
+  nextTick,
+  onActivated,
+  onDeactivated,
+  onUnmounted,
+  shallowRef,
+  watch,
+} from 'vue'
+import Detail from './Detail.vue'
+import { ApiError, decode, pretty, type Action, type Confirm, type Saved, type Task } from './api'
+import { address, environments, brief, explain } from './connections'
+import { isGraph } from './topology'
 import { prepare, validate } from './schema'
 import { useSession } from './session'
 import Field from './Field.vue'
 import Presets from './Presets.vue'
 import Outcome from './Outcome.vue'
-import ElButton from 'element-plus/es/components/button/index'
-import 'element-plus/theme-chalk/el-button.css'
-const props = defineProps<{ plugin: string; action: Action; connection?: number }>()
-const session = useSession(),
-  router = useRouter()
+import { useTab, useWorkspace } from './workspace'
+
+const tab = useTab(),
+  workspace = useWorkspace()
+const confirmDialog = ref<HTMLDialogElement>()
+const confirmInput = ref<HTMLInputElement>()
+
+const props = defineProps<{
+  plugin: string
+  action: Action
+  connection?: number
+  preset?: number
+}>()
+const session = useSession()
+const editing = ref(!tab.output)
+const result = shallowRef<Task>()
+const running = computed(
+  () => !!tab.output && (!result.value || ['queued', 'running'].includes(result.value.state)),
+)
 const schema = props.action.input_schema
+function summarize(value: unknown) {
+  if (isGraph(value)) return value.nodes.length + ' 个节点'
+  if (Array.isArray(value)) return value.length + ' 项'
+  if (typeof value === 'boolean') return value ? '是' : '否'
+  return typeof value === 'object' ? '…' : String(value)
+}
+const summary = computed(() => {
+  const input = result.value?.input
+  if (!input || typeof input !== 'object') return ''
+  return Object.entries(input)
+    .filter(([key]) => !schema.properties?.[key]?.writeOnly)
+    .slice(0, 3)
+    .map(([key, v]) => (schema.properties?.[key]?.title || key) + ' ' + summarize(v))
+    .join(' · ')
+})
+function missing() {
+  tab.output = undefined
+  tab.progress = undefined
+  result.value = undefined
+  editing.value = true
+}
+function loadedTask(t: Task) {
+  if (
+    t.plugin !== props.plugin ||
+    t.action !== props.action.id ||
+    (t.connection_id != null && t.connection_id !== chosen.value)
+  )
+    return missing()
+  if (!result.value && !editing.value) load(t.input, t.connection_id ?? undefined)
+  result.value = t
+  if (['failed', 'interrupted'].includes(t.state)) editing.value = true
+}
+let alive = true
+onUnmounted(() => (alive = false))
 const repeat =
-  session.repeat?.plugin === props.plugin &&
-  session.repeat.action === props.action.id
+  session.repeat?.plugin === props.plugin && session.repeat.action === props.action.id
     ? session.repeat
     : undefined
 const seed = repeat?.input
-session.repeat = undefined
+if (repeat) {
+  session.repeat = undefined
+  missing()
+}
 
 const connections = shallowRef<Saved[]>(),
   chosen = ref(repeat?.connection_id ?? props.connection),
   problem = ref('')
+const loaded = ref(!props.preset)
+const missingPreset = computed(
+  () =>
+    props.preset &&
+    workspace.presets &&
+    !workspace.presets.some(
+      (p) => p.id === props.preset && p.action === props.action.id && p.plugin === props.plugin,
+    ),
+)
 const target = computed(() => connections.value?.find((c) => c.id === chosen.value))
 async function list() {
   try {
@@ -39,13 +109,45 @@ async function list() {
     problem.value = explain(e)
   }
 }
-if (props.action.connection) void list()
+if (props.action.connection) {
+  watch(
+    chosen,
+    (id, old) => {
+      tab.connection = id
+      if (old !== undefined && old !== id) missing()
+    },
+    { immediate: true },
+  )
+  watch(
+    () => workspace.connections,
+    (items) => {
+      if (!items) return
+      connections.value = items.filter((c) => c.plugin === props.plugin)
+      if (chosen.value && !target.value) problem.value = '原来的连接已删除，请重新选择'
+    },
+  )
+  const auto = tab.auto
+  tab.auto = false
+  void list().then(() => {
+    if (
+      auto &&
+      alive &&
+      !tab.background &&
+      !tab.output &&
+      target.value &&
+      props.action.risk === 'safe' &&
+      !schema.required?.length
+    )
+      submit()
+  })
+}
 const prepared = prepare(schema, seed)
 const raw = ref(prepared.raw)
 const value = ref(prepared.value)
 function load(input: unknown, connection?: number) {
   if (props.action.connection && connection) chosen.value = connection
   const next = prepare(schema, input)
+  loaded.value = true
   raw.value = next.raw
   value.value = next.value
   errors.value = {}
@@ -57,9 +159,7 @@ function read(): unknown {
   errors.value = {}
   let input: unknown
   try {
-    input = raw.value
-      ? decode(String(value.value))
-      : validate(schema, value.value, errors.value)
+    input = raw.value ? decode(String(value.value)) : validate(schema, value.value, errors.value)
   } catch {
     message.value = '请输入有效的 JSON'
     return
@@ -80,10 +180,19 @@ interface Preview {
   input: unknown
   connection?: number
   name: string
+  id?: number
+  version?: number
   task?: Task
 }
 const preview = shallowRef<Preview>(),
   typed = ref('')
+watch(
+  [editing, preview, result, busy],
+  () => {
+    tab.cachedResult = !editing.value && !preview.value && !busy.value && !!result.value?.ended_at
+  },
+  { immediate: true },
+)
 let round = 0
 const previewAction = computed(() =>
   session.catalog?.plugins
@@ -91,38 +200,92 @@ const previewAction = computed(() =>
     ?.actions.find((a) => a.id === props.action.preview),
 )
 const ready = computed(
-  () =>
-    preview.value?.task?.state === 'succeeded' &&
-    typed.value === preview.value.name,
+  () => preview.value?.task?.state === 'succeeded' && typed.value === preview.value.name,
 )
 function discard() {
+  confirmDialog.value?.close()
   round++
   preview.value = undefined
   typed.value = ''
 }
 if (dangerous) watch([value, raw, chosen], discard, { deep: true, flush: 'sync' })
+watch(
+  () => target.value?.version,
+  () => {
+    if (preview.value) discard()
+  },
+)
 onUnmounted(discard)
 async function startPreview(input: unknown) {
   discard()
+  input = decode(pretty(input))
   const n = round
-  const connection = chosen.value
+  const connection = props.action.connection ? chosen.value : undefined
   const name = target.value?.name ?? props.action.title
-  preview.value = { input, connection, name }
+  preview.value = { input, connection, name, version: target.value?.version }
   try {
-    const { id } = await session.api.create(
-      props.plugin,
-      props.action.preview!,
-      input,
-      connection,
-    )
-    const task = await session.settled(id, () => n === round)
-    if (task) preview.value = { input, connection, name, task }
+    const { id } = await session.api.create(props.plugin, props.action.preview!, input, connection)
+    if (n !== round) return
+    preview.value = { ...preview.value, id }
+    await resumePreview()
   } catch (e) {
     if (n !== round) return
     discard()
     fail(e)
   }
 }
+let generation = 0
+async function resumePreview() {
+  const p = preview.value
+  if (!p?.id || tab.background) return
+  const n = ++generation
+  try {
+    const task =
+      p.task ??
+      (await session.settled(
+        p.id,
+        () => alive && generation === n && preview.value === p && !tab.background,
+      ))
+    if (!task || generation !== n || preview.value !== p || tab.background) return
+    preview.value = { ...p, task }
+    await nextTick()
+    if (!tab.background && preview.value?.task === task && !confirmDialog.value?.open) {
+      confirmDialog.value?.showModal()
+      confirmInput.value?.focus()
+    }
+  } catch (e) {
+    if (generation === n && preview.value === p) {
+      discard()
+      void fail(e)
+    }
+  }
+}
+onDeactivated(() => {
+  generation++
+  confirmDialog.value?.close()
+  prompt.value?.close()
+})
+onActivated(async () => {
+  const next = session.repeat
+  if (next?.plugin === props.plugin && next.action === props.action.id) {
+    session.repeat = undefined
+    discard()
+    missing()
+    load(next.input, next.connection_id ?? undefined)
+    return
+  }
+  if (preview.value) {
+    if (props.action.connection) {
+      await list()
+      if (problem.value) {
+        discard()
+        return
+      }
+    }
+    if (preview.value?.version !== target.value?.version) discard()
+    else await resumePreview()
+  }
+})
 async function confirmed() {
   const p = preview.value
   if (!ready.value || !p?.task) return
@@ -147,14 +310,19 @@ function accept() {
   void execute(input)
 }
 function submit() {
-  if (busy.value) return
+  if (tab.background) return
+  if (running.value || busy.value || !loaded.value || missingPreset.value) return
   problem.value = ''
   const input = read()
   if (props.action.connection && !target.value) {
+    editing.value = true
     problem.value = '请选择连接'
     return
   }
-  if (input === undefined) return
+  if (input === undefined) {
+    editing.value = true
+    return
+  }
   if (dangerous) return void startPreview(input)
   if (props.action.risk === 'caution') {
     pending = input
@@ -173,15 +341,22 @@ async function execute(
   if (busy.value) return
   busy.value = true
   try {
-    const task = await session.api.create(
-      props.plugin,
-      props.action.id,
-      input,
-      connection,
-      confirm,
-    )
-    await router.push('/tasks/' + task.id)
+    const task = await session.api.create(props.plugin, props.action.id, input, connection, confirm)
+    if (!alive) return
+    discard()
+    tab.output = task.id
+    tab.progress = undefined
+    tab.graph = undefined
+    tab.selected = undefined
+    result.value = task
+    editing.value = ['failed', 'interrupted'].includes(task.state)
+    if (!tab.background) {
+      await nextTick()
+      const main = document.querySelector('main')
+      if (main) main.scrollTop = 0
+    }
   } catch (e) {
+    editing.value = true
     if (confirm) discard()
     fail(e)
   } finally {
@@ -195,6 +370,7 @@ async function fail(e: unknown) {
     message.value = e.path + ' ' + detail
     errors.value[e.path] = detail
     await nextTick()
+    if (tab.background) return
     document
       .querySelector('[data-path="' + CSS.escape(e.path) + '"]')
       ?.scrollIntoView?.({ block: 'center' })
@@ -202,13 +378,17 @@ async function fail(e: unknown) {
 }
 </script>
 <template>
-  <RouterLink to="/">← 全部动作</RouterLink>
-  <h1>{{ action.title }}</h1>
-  <form class="panel" @submit.prevent="submit">
-    <small
-      >{{ plugin }} / {{ action.id }} ·
-      输入会保存，请勿填写密码等敏感信息</small
-    >
+  <div v-if="!editing && !missingPreset" class="run-summary">
+    <strong>{{ action.title }}</strong>
+    <small class="truncate mono">{{ summary }}</small>
+    <button class="push" :disabled="running" @click="editing = true">修改参数</button>
+    <button :disabled="running || busy" @click="submit">重新执行</button>
+  </div>
+  <h1 v-else>{{ action.title }}</h1>
+  <p v-if="missingPreset" role="alert" class="error">
+    已存配置不存在或已删除，请从左侧选择其他网络图或关闭此标签。
+  </p>
+  <form v-if="editing && !missingPreset" class="panel" @submit.prevent="submit">
     <p v-if="schema?.title">{{ schema.title }}</p>
     <p v-if="raw && schema?.description">{{ schema.description }}</p>
     <p v-if="dangerous">此操作有风险，需先预览影响，再输入名称确认。</p>
@@ -217,7 +397,12 @@ async function fail(e: unknown) {
       <select v-model="chosen" aria-label="连接">
         <option :value="undefined" disabled>请选择</option>
         <option v-for="c in connections" :key="c.id" :value="c.id">
-          {{ c.name }}（{{ brief(c, session.catalog?.plugins.find((p) => p.id === plugin)) }}）
+          {{ c.name }}（{{
+            brief(
+              c,
+              session.catalog?.plugins.find((p) => p.id === plugin),
+            )
+          }}）
         </option>
       </select>
       <small v-if="connections && !connections.length"
@@ -235,49 +420,58 @@ async function fail(e: unknown) {
         @input="value = ($event.target as HTMLTextAreaElement).value"
       />
     </template>
-    <Field
-      v-else
-      v-model="value"
-      :schema="schema"
-      path=""
-      name=""
-      required
-      :errors="errors"
-    />
+    <Field v-else v-model="value" :schema="schema" path="" name="" required :errors="errors" />
     <p class="error" role="alert">{{ message }}</p>
-    <ElButton
-      type="primary"
-      size="large"
-      native-type="submit"
-      :loading="busy || (!!preview && !preview.task)"
-      :disabled="busy || (!!preview && !preview.task)"
-      >{{ dangerous ? '预览影响' : '执行动作' }}</ElButton
+    <button
+      class="primary"
+      type="submit"
+      :disabled="busy || !loaded || (!!preview && !preview.task)"
+    >
+      {{ dangerous ? '预览影响' : '执行动作' }}
+    </button>
+    <small class="action-note"
+      >{{ plugin }} / {{ action.id }} · 输入会保存，请勿填写密码等敏感信息</small
     >
   </form>
-  <section v-if="preview?.task" class="panel">
-    <h2>预览结果</h2>
+  <dialog
+    v-if="preview?.task"
+    class="confirm"
+    ref="confirmDialog"
+    aria-labelledby="danger-title"
+    @cancel.prevent="discard"
+  >
+    <h2 class="spread" id="danger-title">
+      <span>{{ target ? environments[target.environment] + ' · ' : '' }}{{ preview.name }}</span
+      ><code v-if="target">{{ address(target) }}</code>
+    </h2>
+    <h3>{{ action.title }}</h3>
+
     <Outcome :task="preview.task" :view="previewAction?.result_view" />
-    <form
-      v-if="preview.task.state === 'succeeded'"
-      class="field"
-      @submit.prevent="confirmed"
-    >
+    <form v-if="preview.task.state === 'succeeded'" class="field" @submit.prevent="confirmed">
       <strong>请输入「{{ preview.name }}」以确认执行</strong>
       <small>预览 10 分钟内有效，修改参数或连接后须重新预览</small>
       <input
+        ref="confirmInput"
         v-model="typed"
         aria-label="确认名称"
         autocomplete="off"
         spellcheck="false"
       />
       <div class="buttons">
+        <button class="push" type="button" @click="discard">取消</button>
         <button type="submit" class="danger" :disabled="!ready || busy">
           {{ action.title }}
         </button>
       </div>
     </form>
-  </section>
-  <dialog v-if="action.risk === 'caution'" ref="prompt" aria-labelledby="confirm-title" @cancel.prevent="dismiss">
+    <button v-else @click="discard">取消</button>
+  </dialog>
+  <dialog
+    v-if="action.risk === 'caution'"
+    ref="prompt"
+    aria-labelledby="confirm-title"
+    @cancel.prevent="dismiss"
+  >
     <h2 id="confirm-title">确认执行「{{ action.title }}」？</h2>
     <p>此操作需谨慎，请确认已核对输入参数。</p>
     <div class="spread">
@@ -285,11 +479,29 @@ async function fail(e: unknown) {
       <button @click="accept">确认执行</button>
     </div>
   </dialog>
+  <Detail
+    v-if="tab.output && !missingPreset"
+    :key="tab.output"
+    :hide-result="editing"
+    inline
+    :id="tab.output"
+    @loaded="loadedTask"
+    @missing="missing"
+  />
   <Presets
+    v-if="!missingPreset"
+    v-show="editing"
+    :key="tab.output && !loaded ? 'restore' : 'edit'"
+    :preset="tab.output || loaded ? undefined : preset"
     :plugin="plugin"
     :action="action.id"
     :read="read"
     :connection="action.connection ? chosen : undefined"
     @load="load"
+  />
+  <TaskOutput
+    v-if="preview?.id && !tab.background && !tab.output"
+    :key="preview.id"
+    :id="preview.id"
   />
 </template>

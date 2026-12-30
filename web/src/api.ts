@@ -81,7 +81,9 @@ export interface Preset extends PresetSummary {
 /** 导入导出的内容，不含编号和版本。 */
 export type PresetContent = Pick<Preset, 'name' | 'plugin' | 'action' | 'input'>
 /** 已保存的连接。secrets 只有已设置的字段名，内容从不返回。 */
+export type Environment = 'production' | 'test'
 export interface Saved {
+  environment: Environment
   id: number
   name: string
   plugin: string
@@ -97,6 +99,7 @@ export interface Saved {
   } | null
 }
 export interface Draft {
+  environment: Environment
   name: string
   plugin: string
   config: unknown
@@ -158,7 +161,7 @@ export interface Observer {
 }
 export interface Transport {
   plugins(): Promise<Catalog>
-  tasks(before?: number, connection?: number): Promise<Page<Summary>>
+  tasks(before?: number, connection?: number): Promise<Page<Summary> & {running?: number; queued?: number}>
   task(id: number): Promise<Task>
   create(
     plugin: string,
@@ -188,7 +191,7 @@ export interface Transport {
   /** 测试已保存的连接。 */
   testConnection(id: number): Promise<Task>
   /** 测试尚未保存的内容。带 id 时，未填写的敏感字段取自该连接。 */
-  testDraft(draft: Draft, id?: number): Promise<Task>
+  testDraft(draft: Omit<Draft, "environment">, id?: number): Promise<Task>
   audit(filter: AuditFilter): Promise<Page<AuditEntry>>
   subscribe(observer: Observer): () => void
 }

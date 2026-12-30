@@ -1,41 +1,51 @@
 <script setup lang="ts">
-import { shallowRef, ref, watch } from 'vue'
-import type { Saved } from './api'
-import { brief } from './connections'
-import { useSession } from './session'
+import { useWorkspace } from './workspace'
+import { marker, environments, address } from './connections'
 import LastTest from './LastTest.vue'
-const session = useSession(),
-  items = shallowRef<Saved[]>(),
-  error = ref('')
-async function load() {
-  try {
-    items.value = (await session.api.connections()).items
-    error.value = ''
-  } catch (e) {
-    error.value = String(e)
-  }
-}
-watch(() => [session.epoch, session.reset], load, { immediate: true })
-const plugin = (id: string) => session.catalog?.plugins.find((p) => p.id === id)
+import Rows from './Rows.vue'
+const workspace = useWorkspace()
 </script>
 <template>
-  <div class="spread">
-    <h1>连接</h1>
-    <RouterLink class="button primary" to="/connections/new">新增连接</RouterLink>
-  </div>
-  <p class="error">{{ error }}</p>
-  <p v-if="items && !items.length">还没有连接。新增后即可执行需要连接的动作。</p>
-  <div class="grid">
-    <RouterLink
-      v-for="c in items"
-      :key="c.id"
-      class="panel card"
-      :to="'/connections/' + c.id"
-    >
-      <strong>{{ c.name }}</strong>
-      <small>{{ plugin(c.plugin)?.name ?? c.plugin + '（未安装）' }}</small>
-      <small>{{ brief(c, plugin(c.plugin)) }}</small>
-      <LastTest :test="c.last_test" />
-    </RouterLink>
-  </div>
+  <h2>连接</h2>
+  <p class="loading" v-if="!workspace.connections">正在加载连接…</p>
+  <p v-else-if="!workspace.connections.length" class="muted">
+    还没有连接。<RouterLink to="/connections/new">新连接</RouterLink> 保存后即可执行需要连接的动作。
+  </p>
+  <Rows name="connections" v-else
+    ><table>
+      <thead>
+        <tr>
+          <th>名称</th>
+          <th>环境</th>
+          <th>地址</th>
+          <th>类型</th>
+          <th>上次测试</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr v-for="c in workspace.connections" :key="c.id" :data-row="c.id">
+          <td data-label="名称">
+            <RouterLink :to="'/connections/' + c.id"
+              ><span :class="marker(c).tone" :aria-label="marker(c).label">{{
+                marker(c).icon
+              }}</span>
+              <strong class="connection-name">{{ c.name }}</strong></RouterLink
+            >
+          </td>
+          <td data-label="环境" :class="{ error: c.environment === 'production' }">
+            {{ environments[c.environment] }}
+          </td>
+          <td data-label="地址">{{ address(c) }}</td>
+          <td data-label="类型">
+            {{ workspace.plugin(c.plugin)?.name ?? c.plugin + '（未安装）' }}
+          </td>
+          <td data-label="上次测试"><LastTest compact :test="c.last_test" /></td>
+          <td>
+            <RouterLink class="button" :to="'/connections/' + c.id + '/edit'">编辑</RouterLink>
+          </td>
+        </tr>
+      </tbody>
+    </table></Rows
+  >
 </template>

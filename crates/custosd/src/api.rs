@@ -156,6 +156,14 @@ impl IntoResponse for ApiError {
             TaskError::Unknown => error(Status::NOT_FOUND, "unknown_action", "插件或动作不存在"),
             TaskError::NotFound => error(Status::NOT_FOUND, "task_not_found", "任务不存在"),
             TaskError::Finished => error(Status::CONFLICT, "task_finished", "任务已结束"),
+            TaskError::InvalidInput { path, rule }
+                if path == "/environment" && rule == "production | test" =>
+            {
+                failure(
+                    Status::UNPROCESSABLE_ENTITY,
+                    json!({"code":"invalid_input","message":"连接环境 environment 必填，请选择 production 或 test。旧客户端请升级后重试","path":path,"rule":rule}),
+                )
+            }
             TaskError::InvalidInput { path, rule } => failure(
                 Status::UNPROCESSABLE_ENTITY,
                 json!({"code":"invalid_input","message":"输入校验失败","path":path,"rule":rule}),
@@ -441,14 +449,14 @@ impl Page {
     }
 }
 
-fn page<T: Serialize>(mut items: Vec<T>, limit: u32, id: impl Fn(&T) -> i64) -> Response {
+fn page<T: Serialize>(mut items: Vec<T>, limit: u32, id: impl Fn(&T) -> i64) -> Value {
     let next = if items.len() > limit as usize {
         items.pop();
         items.last().map(id)
     } else {
         None
     };
-    Json(json!({"items":items,"next":next})).into_response()
+    json!({"items":items,"next":next})
 }
 
 async fn list(State(app): State<Shared>, Query(p): Query<Page>) -> Reply<Response> {
@@ -458,13 +466,17 @@ async fn list(State(app): State<Shared>, Query(p): Query<Page>) -> Reply<Respons
     else {
         return Ok(framework(Status::BAD_REQUEST));
     };
-    Ok(page(
+    let mut result = page(
         app.engine
             .list_for(p.connection_id, p.before, n + 1)
             .await?,
         n,
         |t| t.id,
-    ))
+    );
+    let (running, queued) = app.engine.active_counts().await?;
+    result["running"] = running.into();
+    result["queued"] = queued.into();
+    Ok(Json(result).into_response())
 }
 
 async fn audit(
@@ -480,7 +492,7 @@ async fn audit(
         return Ok(framework(Status::BAD_REQUEST));
     }
     filter.limit = Some(n + 1);
-    Ok(page(app.engine.audit(&filter).await?, n, |a| a.id))
+    Ok(Json(page(app.engine.audit(&filter).await?, n, |a| a.id)).into_response())
 }
 
 async fn history(
@@ -493,9 +505,12 @@ async fn history(
         return Ok(framework(Status::BAD_REQUEST));
     };
     app.engine.get(id).await?;
-    Ok(page(app.engine.events(id, after, n + 1).await?, n, |e| {
-        e.id
-    }))
+    Ok(
+        Json(page(app.engine.events(id, after, n + 1).await?, n, |e| {
+            e.id
+        }))
+        .into_response(),
+    )
 }
 
 async fn events(State(app): State<Shared>, headers: HeaderMap) -> Reply<Response> {
@@ -548,6 +563,7 @@ async fn events(State(app): State<Shared>, headers: HeaderMap) -> Reply<Response
 
 #[derive(Deserialize)]
 struct NewConnection {
+    environment: Option<String>,
     id: Option<i64>,
     name: String,
     plugin: String,
@@ -560,6 +576,7 @@ impl NewConnection {
         (
             self.plugin,
             ConnectionInput {
+                environment: self.environment,
                 name: self.name,
                 config: self.config,
                 secrets: self.secrets,
@@ -571,6 +588,7 @@ impl NewConnection {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EditConnection {
+    environment: Option<String>,
     version: i64,
     name: String,
     config: Value,
@@ -600,6 +618,7 @@ async fn update_connection(
     Json(c): Json<EditConnection>,
 ) -> Reply<impl IntoResponse> {
     let input = ConnectionInput {
+        environment: c.environment,
         name: c.name,
         config: c.config,
         secrets: c.secrets,

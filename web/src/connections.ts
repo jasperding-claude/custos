@@ -43,8 +43,7 @@ export function explain(e: unknown): string {
     const parts = []
     if (e.data.tasks?.length)
       parts.push('未结束的任务 ' + e.data.tasks.map((id) => '#' + id).join('、'))
-    if (e.data.presets?.length)
-      parts.push(e.data.presets.length + ' 个已存配置')
+    if (e.data.presets?.length) parts.push(e.data.presets.length + ' 个已存配置')
     return '不能删除，仍在使用此连接：' + parts.join('，')
   }
   if (e.code === 'confirmation_required')
@@ -57,4 +56,20 @@ export function explain(e: unknown): string {
       }[e.data.detail ?? ''] ?? '预览已失效，请重新预览'
     )
   return e.message + (e.rule ? '（' + e.rule + '）' : '')
+}
+
+export const environments = { production: '生产环境', test: '测试环境' }
+
+export function address(c: Saved) {
+  const { host, port, user } = c.config
+  if (!host) return c.name
+  return (user ? user + '@' : '') + host + (port ? ':' + port : '')
+}
+
+export function marker(c: Saved) {
+  const state = c.last_test?.current && c.last_test.state
+  if (state === 'succeeded') return { icon: '●', label: '测试成功', tone: 'ok' }
+  if (state === 'failed') return { icon: '■', label: '测试失败', tone: 'error' }
+  if (state) return { icon: '◆', label: '测试未成功', tone: 'warn' }
+  return { icon: '○', label: '尚未测试', tone: 'muted' }
 }

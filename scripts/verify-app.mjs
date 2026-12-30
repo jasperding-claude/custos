@@ -43,6 +43,7 @@ export async function appInterface(tools) {
     if (request.headers.authorization !== 'Bearer ' + token) return response.writeHead(401).end()
     if (request.url === '/api/info') return json({ version: '0.0.1' })
     if (request.url === '/api/plugins') return json({ plugins: [], errors: [] })
+    if (['/api/connections','/api/presets'].includes(request.url)) return json({items:[]})
     if (request.url.startsWith('/api/tasks')) return json({ items: [], next: null })
     if (request.url === '/api/events')
       return response.writeHead(200, { 'content-type': 'text/event-stream' }).write(': \n\n')
@@ -102,8 +103,8 @@ export async function appInterface(tools) {
   }
   const open = async (title) => {
     await evaluate(`(location.hash = '#/', true)`)
-    await click(title, '.card')
-    await until(() => evaluate(`!!document.querySelector('form')`), 15, '打开表单')
+    await click(title, 'nav button')
+    await until(() => evaluate(`!!document.querySelector('main form')`), 15, '打开表单')
   }
 
   running.push(async () => {
@@ -146,14 +147,15 @@ export async function appInterface(tools) {
     // 服务重启后重新加载，取得新服务的插件列表。
     await evaluate(`(location.reload(), true)`)
     await see('网络诊断', 30)
-    const count = await evaluate(`document.querySelectorAll('.card').length`)
+    const count = await evaluate(`document.querySelectorAll('nav button[aria-level="2"]').length`)
     if (count < 13) throw new Error(`只显示了 ${count} 个动作`)
     return count + ' 个动作'
   })
   await step('App 界面：重新加载不残留连接', async () => {
     for (let i = 0; i < 3; i++) {
+      const oldTime = await evaluate('performance.timeOrigin')
       await evaluate(`(location.reload(), true)`)
-      await sleep(800)
+      await until(() => evaluate(`performance.timeOrigin !== ${oldTime}`).catch(() => false), 30, '重新加载页面')
       await see('● 已连接')
     }
     // 事件流一条，另可能有一条空闲的可复用连接。
@@ -181,11 +183,60 @@ export async function appInterface(tools) {
     )
     if (direct !== 'blocked') throw new Error('页面可以直接访问服务')
   })
+  const shortcut = (key) =>
+      evaluate(`(document.activeElement || window).dispatchEvent(new KeyboardEvent('keydown',
+      {key:${JSON.stringify(key)}, ${process.platform === 'darwin' ? 'metaKey' : 'ctrlKey'}:true, bubbles:true, cancelable:true}))`)
+  await step('App 界面：查找、标签与标题栏', async () => {
+    if (
+      process.platform === 'darwin' &&
+      !(await evaluate(`!!document.querySelector('header[data-tauri-drag-region]') &&
+        !document.querySelector('header :is(button,input,a,select)[data-tauri-drag-region]')`))
+    )
+      throw new Error('标题栏拖动区域不正确')
+    await shortcut('k')
+    await until(
+      () =>
+        evaluate(
+          "document.activeElement?.role === 'combobox' || document.activeElement?.getAttribute('role') === 'combobox'",
+        ),
+      15,
+      '聚焦查找框',
+    )
+    if (await shortcut('w') || await shortcut('r')) throw new Error('弹窗没有拦截关闭或重载')
+    await click('关闭')
+    await click('审计', 'nav button')
+    await until(() => evaluate(`!!document.querySelector('main .filters')`), 15, '打开审计')
+    await evaluate("document.querySelector('main').dataset.beforeRefresh = 'yes'")
+    await shortcut('r')
+    await until(
+      () =>
+        evaluate(
+          "!!document.querySelector('main .filters') && !document.querySelector('main').dataset.beforeRefresh",
+        ),
+      15,
+      '刷新审计视图',
+    )
+    await shortcut('1')
+    await until(() => evaluate("location.hash === '#/'"), 15, '切换到总览')
+    await shortcut('2')
+    await until(() => evaluate("location.hash === '#/audit'"), 15, '切换到审计')
+    await evaluate("document.querySelector('main .filters input').focus()")
+    if (await shortcut('w')) throw new Error('输入框未拦截关闭窗口')
+    await until(
+      () => evaluate("location.hash === '#/' && document.querySelectorAll('[role=tab]').length === 1"),
+      15,
+      '关闭审计标签',
+    )
+  })
   await step('App 界面：执行端口检测', async () => {
     await open('端口检测')
     await fill('/targets/0/host', '127.0.0.1')
     await fill('/targets/0/port', 1)
     await fill('/count', 2)
+    await evaluate(`document.querySelector('[data-path="/targets/0/host"] input').focus()`)
+    const origin = await evaluate('performance.timeOrigin')
+    if (await shortcut('r')) throw new Error('未拦截页面重载')
+    await until(() => evaluate(`document.activeElement.value === '127.0.0.1' && performance.timeOrigin === ${origin}`), 15, '保留参数和焦点')
     await click('执行动作')
     await see('执行结果', 40)
     const table = await evaluate(`document.querySelector('table')?.innerText ?? ''`)
