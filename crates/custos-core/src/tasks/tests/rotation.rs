@@ -45,7 +45,7 @@ async fn upgrade(path: &Path, key: &MasterKey) -> Test<Store> {
         sqlx::query_scalar::<_, i64>("PRAGMA user_version")
             .fetch_one(&mut store.db)
             .await?,
-        9
+        10
     );
     check(&mut store, key, OLD, None).await?;
     Ok(store)

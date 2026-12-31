@@ -25,25 +25,28 @@ struct Key {
 type Shared = watch::Sender<Option<Result<ViewResult>>>;
 type Flights = Arc<Mutex<HashMap<Arc<Key>, Shared>>>;
 
+#[derive(Default)]
+pub(super) struct Gates<T = tokio::sync::RwLock<()>>(Mutex<HashMap<i64, std::sync::Weak<T>>>);
 pub(super) struct Queries {
-    gates: Mutex<HashMap<i64, std::sync::Weak<tokio::sync::RwLock<()>>>>,
+    pub gates: Gates,
     flights: Flights,
     slots: Arc<Semaphore>,
 }
 
-impl Queries {
+impl<T: Default> Gates<T> {
     // 视图从取快照到结束持读锁；改密入队到暂存提交持写锁，防止旧快照跨越改密。
-    pub(super) fn gate(&self, id: i64) -> Result<Arc<tokio::sync::RwLock<()>>> {
-        let mut gates = self.gates.lock().map_err(|_| TaskError::Closed)?;
+    pub(super) fn gate(&self, id: i64) -> Result<Arc<T>> {
+        let mut gates = self.0.lock().map_err(|_| TaskError::Closed)?;
         gates.retain(|_, v| v.strong_count() > 0);
         if let Some(gate) = gates.get(&id).and_then(std::sync::Weak::upgrade) {
             return Ok(gate);
         }
-        let gate = Arc::new(tokio::sync::RwLock::new(()));
+        let gate = Arc::new(T::default());
         gates.insert(id, Arc::downgrade(&gate));
         Ok(gate)
     }
-
+}
+impl Queries {
     #[cfg(test)]
     pub(super) fn waiters(&self) -> usize {
         self.flights
@@ -53,7 +56,7 @@ impl Queries {
     }
     pub fn new() -> Self {
         Self {
-            gates: Mutex::default(),
+            gates: Gates::default(),
             flights: Flights::default(),
             slots: Arc::new(Semaphore::new(4)),
         }
@@ -91,6 +94,7 @@ impl TaskEngine {
             let (_, params) = self.validate(plugin, &action.id, input).await?;
             let guard = self
                 .views
+                .gates
                 .gate(connection)?
                 .try_read_owned()
                 .map_err(|_| TaskError::Pending)?;

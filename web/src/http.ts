@@ -242,15 +242,17 @@ export function createTransport(send: Fetcher): Transport {
       request(send, 'presets/' + id + '?version=' + version, {
         method: 'DELETE',
       }),
+    metrics: (id, hours, signal) =>
+      request(send, 'connections/' + id + '/metrics?hours=' + hours, { signal }),
     connections: () => request(send, 'connections'),
     connection: (id) => request(send, 'connections/' + id),
     createConnection: (draft) =>
       request(send, 'connections', json('POST', draft)),
-    updateConnection: (id, version, { environment, name, config, secrets }) =>
+    updateConnection: (id, version, { environment, name, config, secrets, metrics_enabled }) =>
       request(
         send,
         'connections/' + id,
-        json('PUT', { version, environment, name, config, secrets }),
+        json('PUT', { version, environment, name, config, secrets, metrics_enabled }),
       ),
     deleteConnection: (id, version) =>
       request(send, 'connections/' + id + '?version=' + version, {

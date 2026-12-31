@@ -1,6 +1,7 @@
 //! 仅供测试：在临时目录中启动 MySQL 服务端，只监听本机随机端口。
 //!
-//! 服务端程序依次取自环境变量 `CUSTOS_TEST_MYSQLD`、`PATH` 和常见安装位置。
+//! 服务端程序依次取自环境变量 `CUSTOS_TEST_MYSQLD`、`PATH`、常见安装位置和 mise 的安装目录，
+//! 跳过不能运行的程序，例如没有选定版本的 mise 垫片。
 //! 未随程序安装在标准位置时，用 `CUSTOS_TEST_MYSQL_SHARE` 指定消息文件目录。
 use std::{
     error::Error,
@@ -22,6 +23,13 @@ const LIMIT: Duration = Duration::from_secs(120);
 pub fn find(skipped: usize) -> Option<PathBuf> {
     let explicit = std::env::var_os("CUSTOS_TEST_MYSQLD").map(PathBuf::from);
     let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut installed = vec![];
+    if let Some(home) = std::env::var_os("HOME") {
+        let root = Path::new(&home).join(".local/share/mise/installs/mysql");
+        for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+            installed.push(entry.path().join("bin"));
+        }
+    }
     let found = explicit.or_else(|| {
         std::env::split_paths(&path)
             .chain(
@@ -30,11 +38,14 @@ pub fn find(skipped: usize) -> Option<PathBuf> {
                     "/usr/local/mysql/bin",
                     "/opt/homebrew/opt/mysql/bin",
                     "/usr/local/opt/mysql/bin",
+                    "/opt/homebrew/opt/mysql@8.4/bin",
+                    "/usr/local/opt/mysql@8.4/bin",
                 ]
                 .map(PathBuf::from),
             )
+            .chain(installed)
             .map(|dir| dir.join(format!("mysqld{}", std::env::consts::EXE_SUFFIX)))
-            .find(|p| p.is_file())
+            .find(|p| p.is_file() && runs(p))
     });
     if found.is_none() {
         // 直接写标准错误，不受测试输出捕获影响。
@@ -45,6 +56,16 @@ pub fn find(skipped: usize) -> Option<PathBuf> {
         );
     }
     found
+}
+
+fn runs(program: &Path) -> bool {
+    Command::new(program)
+        .args(["--no-defaults", "--version"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// 已初始化但未启动的数据目录，root 没有密码。可用于启动多个实例。

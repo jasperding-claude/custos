@@ -25,6 +25,7 @@ const session = useSession(),
 const saved = shallowRef<Saved>(),
   plugin = ref(''),
   name = ref(''),
+  collect = ref(true),
   raw = ref(false),
   value = ref<unknown>(),
   // 敏感值只存在于此处，保存成功或离开页面时清除。
@@ -67,6 +68,7 @@ async function load() {
     const c = await session.api.connection(props.id!)
     saved.value = c
     name.value = c.name
+    collect.value = c.metrics_enabled !== false
     environment.value = c.environment
     plugin.value = c.plugin
     reset(c.config)
@@ -113,6 +115,7 @@ function read(needName: boolean): Draft | undefined {
     return
   }
   return {
+    metrics_enabled: spec.value?.metrics ? collect.value : undefined,
     environment: environment.value,
     name: name.value.trim() || '未保存的连接',
     plugin: plugin.value,
@@ -199,6 +202,10 @@ async function save() {
             <option value="test">测试环境</option>
           </select>
         </div>
+        <label v-if="spec?.metrics" class="field">
+          <strong>指标采集</strong>
+          <span><input type="checkbox" v-model="collect" /> 每 30 秒采集，保留 7 天</span>
+        </label>
         <template v-if="raw">
           <p>请以 JSON 填写参数</p>
           <textarea

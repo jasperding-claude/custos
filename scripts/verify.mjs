@@ -20,6 +20,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   rmSync,
 } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -60,6 +61,27 @@ async function until(check, seconds, what) {
   }
 }
 const output = createWriteStream(file, { mode: 0o600 })
+// 与测试服务端的查找位置一致。跳过不能运行的程序，例如没有选定版本的 mise 垫片。
+let foundClient
+function mysqlClient() {
+  if (process.env.CUSTOS_TEST_MYSQL_TOOLS)
+    return path.join(process.env.CUSTOS_TEST_MYSQL_TOOLS, 'mysql')
+  if (foundClient) return foundClient
+  const root = path.join(os.homedir(), '.local/share/mise/installs/mysql')
+  const dirs = [
+    '',
+    ...['mysql-client@8.4', 'mysql-client', 'mysql@8.4', 'mysql'].flatMap((name) =>
+      ['/opt/homebrew/opt', '/usr/local/opt'].map((prefix) => path.join(prefix, name, 'bin')),
+    ),
+    '/usr/local/mysql/bin',
+    ...(existsSync(root) ? readdirSync(root).map((v) => path.join(root, v, 'bin')) : []),
+  ]
+  foundClient = dirs
+    .map((dir) => path.join(dir, 'mysql'))
+    .find((p) => spawnSync(p, ['--no-defaults', '--version'], { timeout: 30000 }).status === 0)
+  return foundClient ?? 'mysql'
+}
+
 // 遮盖用户名、主机名和 MAC 地址。内网 IP 是判断结果是否正确的依据，予以保留。
 const secrets = [
   [os.homedir(), '~'],
@@ -587,7 +609,7 @@ async function connections(port) {
 
 // 两端各启动一份独立的临时实例，只核对测试表，不记录凭据或数据。
 function checkCopy(port) {
-  const client = path.join(process.env.CUSTOS_TEST_MYSQL_TOOLS || '', 'mysql')
+  const client = mysqlClient()
   const result = spawnSync(
     client,
     [
@@ -732,11 +754,16 @@ async function ui() {
       await shot('9-总览浅色')
       await page.goto(detail)
       await page.getByRole('link', { name: '编辑', exact: true }).click()
+      const collect = page.getByRole('checkbox', { name: /指标采集/ })
+      await collect.uncheck()
       await page.getByLabel('环境', { exact: true }).selectOption('test')
       await page.getByRole('button', { name: '保存', exact: true }).click()
       await page.waitForURL(detail)
       await page.locator('.production').waitFor({ state: 'hidden' })
       await page.getByRole('link', { name: '编辑', exact: true }).click()
+      await collect.waitFor()
+      if (await collect.isChecked()) throw new Error('关闭指标采集后没有保存')
+      await collect.check()
       await page.getByLabel('环境', { exact: true }).selectOption('production')
       await page.getByRole('button', { name: '保存', exact: true }).click()
       await page.waitForURL(detail)
@@ -761,6 +788,35 @@ async function ui() {
           'SELECT (SELECT count(*) FROM tasks) t,(SELECT count(*) FROM events) e,(SELECT count(*) FROM audit) a',
         ).get())
         const before = counts()
+        const overview = page.url()
+        const theme = page.getByLabel('主题')
+        const ranges = page.locator('.ranges')
+        const curve = page.locator('.plots svg').first()
+        await ranges.getByText('1 小时', { exact: true }).click({ timeout: 60000 })
+        await page.locator('.strip > div').nth(1).locator('strong:not(:has-text("不可用"))').waitFor({ timeout: 105000 })
+        await curve.focus()
+        await page.keyboard.press('Home')
+        await page.locator('.plots .reading').first().waitFor()
+        await page.keyboard.press('ArrowRight')
+        if (Number(await curve.getAttribute('aria-valuenow')) !== 1) throw new Error('指标键盘导航失败')
+        await curve.hover()
+        await shot('26-概况深色')
+        await ranges.getByText('7 天', { exact: true }).click()
+        await curve.waitFor()
+        await theme.selectOption('light')
+        await shot('26-概况浅色')
+        await page.setViewportSize({width:375,height:812})
+        await shot('26-概况窄屏')
+        await page.goto(base + '#/')
+        await page.locator('.trend svg').first().waitFor()
+        await shot('26-总览窄屏')
+        await page.setViewportSize({width:1440,height:900})
+        await shot('26-总览浅色')
+        await theme.selectOption('dark')
+        await shot('26-总览深色')
+        if (counts() !== before) throw new Error('采集或查询指标产生了任务、事件或审计')
+        await page.goto(overview)
+        await page.locator('.instance').getByText('缓冲池命中率').waitFor()
         const connections = page.locator('.metrics strong').first()
         const baseline = await connections.innerText()
         if (flags.has('--soak')) {
@@ -812,7 +868,7 @@ async function ui() {
       await page.goto(home)
       // 仅锁定临时实例中的测试账号，模拟预览后无法登录。
       const restrict = (enabled) => {
-        const client = path.join(process.env.CUSTOS_TEST_MYSQL_TOOLS || '', 'mysql')
+        const client = mysqlClient()
         const result = spawnSync(client, ['--no-defaults', '-h127.0.0.1', '-P' + info.port, '-uroot'], {
           input: enabled ? "ALTER USER ops@'%' ACCOUNT LOCK" : "ALTER USER ops@'%' ACCOUNT UNLOCK",
           timeout: 30000,
@@ -853,7 +909,7 @@ async function ui() {
       await shot('11-改密手机确认')
       await page.setViewportSize({ width: 1440, height: 900 })
       tested.push(await generatePassword())
-      const client = path.join(process.env.CUSTOS_TEST_MYSQL_TOOLS || '', 'mysql')
+      const client = mysqlClient()
       if (spawnSync(client, ['--version']).status === 0) {
         restrict(true)
         try {
@@ -1067,7 +1123,7 @@ async function ui() {
       for (const label of ['删除', '确认删除'])
         await page.getByRole('button', { name: label, exact: true }).click()
       await page.waitForURL(/#\/connections$/)
-      for (const file of ['tasks.db', 'tasks.db-wal'])
+      for (const file of ['tasks.db', 'tasks.db-wal', 'tasks.db.metrics', 'tasks.db.metrics-wal'])
         if (existsSync(path.join(data, file)) && tested.some(value => readFileSync(path.join(data, file)).includes(value)))
           throw new Error('数据库中存在明文密码')
       return 'MySQL ' + info.version

@@ -17,7 +17,9 @@ use custos_protocol::Connection as Credentials;
 mod presets;
 mod schedules;
 pub use schedules::{Problem, Schedule, ScheduleInput, SchedulePreview, ScheduleRun};
+mod metrics;
 mod store;
+pub use metrics::History;
 mod views;
 use super::{Error, Event, PluginHost};
 use custos_protocol::{InvokeParams, InvokeResult, code};
@@ -122,6 +124,8 @@ pub enum TaskError {
     PresetName,
     #[error("任务存储失败，请检查磁盘空间和数据目录权限")]
     Storage,
+    #[error("指标不可用")]
+    MetricsUnavailable,
     #[error("任务引擎正在关闭")]
     Closed,
     #[error("并发数必须大于零")]
@@ -144,6 +148,7 @@ impl TaskError {
             Self::ConnectionConflict => "connection_conflict",
             Self::Referenced { .. } => "connection_referenced",
             Self::Storage => "storage",
+            Self::MetricsUnavailable => "metrics_unavailable",
             _ => "invalid_connection",
         }
     }
@@ -258,7 +263,10 @@ impl Subscription {
 }
 
 pub struct TaskEngine {
-    views: views::Queries,
+    views: Arc<views::Queries>,
+    collection_gates: Arc<views::Gates<metrics::Control>>,
+    history: Option<SqlitePool>,
+    clock: Clock,
     keys: Arc<crypto::Keys>,
     host: Arc<PluginHost>,
     readers: SqlitePool,
@@ -393,7 +401,7 @@ impl TaskEngine {
             return Err(TaskError::InvalidConcurrency);
         }
         let (mut store, readers) = Store::open(path).await?;
-        store.clock = clock;
+        store.clock = clock.clone();
         store.cleanup(days).await?;
         store.recover().await?;
         let internal = backup_dir.is_none();
@@ -404,8 +412,12 @@ impl TaskEngine {
         let (requests, inbox) = mpsc::channel(32);
         let (stop, closing) = watch::channel(false);
 
+        let (writer, history) = metrics::open(path).await.ok().unzip();
         let engine = Self {
-            views: views::Queries::new(),
+            views: Arc::new(views::Queries::new()),
+            clock,
+            history,
+            collection_gates: Arc::default(),
             keys: keys.clone(),
             host: host.clone(),
             readers,
@@ -413,6 +425,7 @@ impl TaskEngine {
             requests: requests.clone(),
             stop,
         };
+        let collector = writer.map(|db| metrics::start(&engine, db));
         tokio::spawn(async move {
             let mut runner = Runner {
                 requests,
@@ -427,6 +440,12 @@ impl TaskEngine {
             };
             let mut result = runner.run(inbox, closing, limit, days).await;
             // 写失败时先释放事件接收端，再等插件退出。遗留 running 由下次启动恢复。
+            if let Some(collector) = collector {
+                if result.is_err() {
+                    collector.abort();
+                }
+                let _ = collector.await;
+            }
             runner.host.shutdown().await;
             if result.is_ok() {
                 result = runner.persist(async |db| db.stopped().await).await;
@@ -586,6 +605,9 @@ impl TaskEngine {
         self.stop.send_replace(true);
         let result = self.wait_stopped().await;
         self.readers.close().await;
+        if let Some(pool) = &self.history {
+            pool.close().await;
+        }
         result
     }
 

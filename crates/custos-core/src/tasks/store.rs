@@ -45,6 +45,7 @@ impl Store {
             include_str!("007.sql"),
             include_str!("008.sql"),
             include_str!("009.sql"),
+            include_str!("010.sql"),
         ];
         // 数据库由更新的版本创建时拒绝打开，避免破坏数据。
         let pending = usize::try_from(applied)

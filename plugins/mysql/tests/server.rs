@@ -89,6 +89,23 @@ async fn real_server() -> Result {
         version,
     };
     login(&mut env)?;
+    for user in ["ops", "limited"] {
+        let c = connection(env.secure.port, user, PASSWORD, "required");
+        env.plugin.begin("metrics", json!({}), &c)?;
+        let (result, logs) = env.plugin.end()?;
+        let result = result.map_err(|_| "metrics")?;
+        let values = result["metrics"].as_array().ok_or("metrics")?;
+        assert_eq!(values.len(), 5);
+        assert!(values[0]["value"].is_number() && values[0]["max"].is_number());
+        assert!(values[1]["value"].is_null() && values[4]["value"].is_null());
+        assert!(values[2]["value"].is_number() && values[3]["value"].is_number());
+        eprintln!(
+            "metrics {user} {:?}",
+            logs.lines()
+                .filter(|l| l.contains(" 行，"))
+                .collect::<Vec<_>>()
+        );
+    }
     failures(&mut env).await?;
     overview(&mut env).await?;
     sessions(&mut env).await?;
