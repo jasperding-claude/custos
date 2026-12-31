@@ -286,7 +286,6 @@ async fn second_signal_forces_exit() -> Result {
         let mut server = Server::start(tmp.path()).await?;
         let pid = server.child.id().ok_or("missing pid")?.to_string();
         let mut events = server.open("events", None, None, 200).await?;
-        // 收到 100 后保留半个请求，让服务停在排空连接的阶段。
         let mut pending = BufReader::new(TcpStream::connect(("127.0.0.1", server.port)).await?);
         let headers = format!(
             "POST /api/tasks HTTP/1.1\r\nHost: localhost:{}\r\nAuthorization: Bearer {}\r\nExpect: 100-continue\r\nContent-Length: 100\r\n\r\n",

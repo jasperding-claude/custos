@@ -8,7 +8,6 @@ publish.workspace = true
 name = "custos_desktop"
 
 [features]
-# 自动操作界面的测试接口，只能用于调试版。
 e2e = []
 
 [dependencies]
@@ -21,7 +20,6 @@ sha2 = { version = "0.10", default-features = false }
 tempfile = "3"
 time = { version = "0.3", default-features = false }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-# 只访问本机 HTTP，不启用 TLS、代理和压缩。
 reqwest = { version = "0.13", default-features = false, features = ["stream"] }
 tauri = { version = "2", default-features = false, features = ["wry", "compression", "x11"] }
 

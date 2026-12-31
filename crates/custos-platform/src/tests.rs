@@ -14,7 +14,6 @@ fn helper() -> Result {
         return Ok(());
     };
     if env::var_os("CUSTOS_GRANDCHILD").is_some() {
-        // 只有孙进程持有这个连接。对端 EOF 证明进程已被终止。
         let _socket = TcpStream::connect(addr)?;
         std::thread::park_timeout(Duration::from_secs(30));
     } else {
@@ -47,7 +46,6 @@ async fn check(crash: bool) -> Result {
     } else {
         drop(tree);
     }
-    // 必须早于孙进程自行退出，才能证明进程树已被清理。
     match timeout(Duration::from_secs(8), socket.read(&mut [0])).await? {
         Ok(0) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::ConnectionReset => Ok(()),

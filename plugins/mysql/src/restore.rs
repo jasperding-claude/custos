@@ -1,4 +1,3 @@
-//! 恢复、导入与恢复验证。
 use super::{Result, duration, item};
 use crate::{
     client::{Db, Fault, QUERY, count, numbers, text},
@@ -21,17 +20,14 @@ use std::{
 use tokio::time::{Duration, Instant};
 
 const CATALOG: Duration = Duration::from_secs(60);
-/// 逐表计数的单表时限。
 const COUNT: Duration = Duration::from_secs(4 * 3600);
 const ACCOUNTS: &str = "mysql";
 
-/// 目标服务端上某个库的现状。
 #[derive(Default)]
 struct State {
     exists: bool,
     tables: BTreeSet<String>,
     bytes: u64,
-    /// 存储过程、函数与事件的数量。
     others: u64,
 }
 
@@ -54,7 +50,6 @@ impl State {
                 CATALOG,
             )
             .await?;
-        // 库名是否区分大小写取决于服务端，以服务端的匹配结果为准。
         let find =
             |all: &mut BTreeMap<String, Self>, name: Option<String>, f: &dyn Fn(&mut Self)| {
                 let Some(name) = name else { return };
@@ -101,13 +96,10 @@ impl State {
     }
 }
 
-/// 创建备份时记录的内容。
 struct Source {
     path: PathBuf,
     summary: Value,
-    /// 不含存放账号的系统库。
     databases: Vec<Value>,
-    /// 输出不含库名，可以恢复到其他库。
     single: bool,
     skipped: bool,
     label: String,
@@ -179,7 +171,6 @@ fn age(seconds: u64) -> String {
     duration(now.saturating_sub(seconds))
 }
 
-/// 用户填写的目标库名。
 fn target(input: &Value) -> Result<Option<String>> {
     let Some(name) = input["database"].as_str().filter(|n| !n.is_empty()) else {
         return Ok(None);
@@ -198,7 +189,6 @@ fn target(input: &Value) -> Result<Option<String>> {
     Ok(Some(name.to_owned()))
 }
 
-/// 覆盖已有内容前，须有包含全部目标库的自动备份，或由用户明确跳过。
 fn guard(ctx: &Context, input: &Value, states: &BTreeMap<String, State>) -> Result<()> {
     let needed = occupied(states);
     if needed.is_empty() || input["skip_backup"] == true {
@@ -232,13 +222,11 @@ fn occupied(states: &BTreeMap<String, State>) -> Vec<String> {
     used.map(|(n, _)| n.clone()).collect()
 }
 
-/// 执行前自动备份的编号，需要还原时使用。
 fn saved(ctx: &Context) -> Option<Value> {
     ctx.backup_before()
         .map(|b| item("执行前的自动备份", format!("编号 {}", b.id)))
 }
 
-/// 供核心在执行前创建自动备份。值为空表示用户选择跳过。
 fn before(output: &mut Value, input: &Value, states: &BTreeMap<String, State>) {
     let names = occupied(states);
     if names.is_empty() {
@@ -248,7 +236,6 @@ fn before(output: &mut Value, input: &Value, states: &BTreeMap<String, State>) {
         output["backup_before"] = Value::Null;
         item("自动备份", "已选择跳过，现有内容被覆盖后无法找回")
     } else {
-        // 目标中的非事务表不应阻止恢复，备份结果中会注明。
         output["backup_before"] =
             json!({"action":"backup","input":{"databases":names,"non_transactional":"continue"}});
         item(
@@ -287,7 +274,6 @@ async fn privileges(db: &mut Db, databases: &[(String, bool)]) -> Result<()> {
 
 struct Plan {
     source: Source,
-    /// 备份中的库名到目标库名。
     map: BTreeMap<String, String>,
     states: BTreeMap<String, State>,
 }
@@ -354,14 +340,12 @@ impl Plan {
             databases: self.map.clone(),
             single: self.source.single,
             own: input["definer"] == "current",
-            // 原库的事件仍在运行，副本中的不应再执行一遍。
             pause_events: self.renamed(),
             skip: ACCOUNTS,
         }
     }
 }
 
-/// 备份来自更高版本时的提示。
 fn newer(db: &Db, source: &Source) -> Option<String> {
     let version = source.summary["server_version"].as_str()?;
     let (a, b) = (numbers(version), db.number);
@@ -373,7 +357,6 @@ fn newer(db: &Db, source: &Source) -> Option<String> {
     })
 }
 
-/// 列出目标端不存在的所有者账号。
 async fn definers(db: &mut Db, source: &Source) -> Result<Option<String>> {
     let wanted: Vec<_> = source.summary["definers"]
         .as_array()
@@ -484,7 +467,6 @@ pub async fn preview(ctx: &Context, db: &mut Db, input: &Value) -> Result {
 
 async fn create(db: &mut Db, name: &str, source: Option<&Value>) -> Result<()> {
     let mut sql = format!("CREATE DATABASE {}", quoted(name));
-    // 名称来自摘要，只接受标识符中的安全字符。
     let safe = |key: &str| {
         source
             .and_then(|d| d[key].as_str())
@@ -507,7 +489,6 @@ async fn open(path: PathBuf) -> Result<fs::File> {
         .ok_or_else(|| Fault::new("read_failed", "无法读取备份文件"))
 }
 
-/// 中途失败时说明目标的状态。
 async fn incomplete(ctx: &Context, f: Failure, action: &str, targets: &[String]) -> Fault {
     let state = if f.touched {
         format!(
@@ -517,7 +498,6 @@ async fn incomplete(ctx: &Context, f: Failure, action: &str, targets: &[String])
     } else {
         "没有写入任何内容".into()
     };
-    // 取消时没有错误信息，因此另记日志。
     ctx.log(LogLevel::Error, state.clone()).await;
     if f.fault.reason == "cancelled" {
         return f.fault;
@@ -541,7 +521,6 @@ pub async fn restore(ctx: &Context, input: &Value) -> Result {
         r = prepare => r?,
     };
     let targets: Vec<_> = plan.states.keys().cloned().collect();
-    // 多库备份自带建库语句。
     if plan.source.single {
         let to = &targets[0];
         if !plan.states[to].exists {
@@ -564,7 +543,6 @@ pub async fn restore(ctx: &Context, input: &Value) -> Result {
         item("用时", duration(began.elapsed().as_secs())),
     ];
     items.extend(saved(ctx));
-    // 已经恢复完成，核对时的错误不改变结果。
     match check(ctx, &plan).await {
         Ok(notes) => items.extend(notes.into_iter().map(|n| item("注意", n))),
         Err(e) => items.push(item("注意", format!("未能核对结果：{}", e.message))),
@@ -572,7 +550,6 @@ pub async fn restore(ctx: &Context, input: &Value) -> Result {
     Ok(json!({"items":items}))
 }
 
-/// 核对表是否齐全；恢复到其他库名时，找出仍引用原库的对象。
 async fn check(ctx: &Context, plan: &Plan) -> Result<Vec<String>> {
     let mut db = Db::open(ctx).await?;
     let states = State::read(&mut db, &plan.states.keys().cloned().collect()).await?;
@@ -632,7 +609,6 @@ async fn references(db: &mut Db, database: &str, original: &str) -> Result<Vec<S
     Ok(found)
 }
 
-/// 本进程正在使用的临时库，清理时跳过。
 static ACTIVE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 struct Active(String);
 impl Active {
@@ -655,7 +631,6 @@ impl Drop for Active {
 
 const PREFIX: &str = "custos_verify_";
 
-/// 创建临时库前先记录，崩溃后据此识别并删除自己创建的库。
 struct Record {
     path: PathBuf,
     names: Vec<String>,
@@ -693,7 +668,6 @@ impl Record {
 
     async fn remove(self, db: &mut Db) -> Result<()> {
         for name in &self.names {
-            // 只有名称符合自身格式才删除，记录文件损坏也不会误删。
             if !name.starts_with(PREFIX)
                 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             {
@@ -710,7 +684,6 @@ impl Record {
         Ok(())
     }
 
-    /// 删除同一服务端上以前遗留的临时库。
     async fn leftovers(ctx: &Context, db: &mut Db) -> Result<()> {
         let (dir, endpoint) = (Self::directory(ctx), Self::endpoint(ctx));
         let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -724,7 +697,6 @@ impl Record {
                 }
                 let data = fs::read(&path).unwrap_or_default();
                 let Ok(v) = serde_json::from_slice::<Value>(&data) else {
-                    // 写入中断，此时尚未创建临时库。
                     let _ = fs::remove_file(path);
                     continue;
                 };
@@ -807,7 +779,6 @@ pub async fn verify(ctx: &Context) -> Result {
         .collect();
     let result = trial(ctx, &mut db, &tool, &source, &map, file).await;
     db.close().await;
-    // 无论结果如何都删除临时库，取消后也要等它完成。
     let removed = async {
         let mut db = Db::open(ctx).await?;
         record.remove(&mut db).await?;
@@ -854,7 +825,6 @@ async fn trial(
         filter: Some(Filter::new(Rules {
             databases: map.clone(),
             single: source.single,
-            // 所有者账号可能不在此服务端，不影响数据是否可用。
             own: true,
             pause_events: true,
             skip: ACCOUNTS,
@@ -871,7 +841,6 @@ async fn trial(
     }
 }
 
-/// 对象数量与各表行数须与备份时一致。
 async fn compare(
     ctx: &Context,
     source: &Source,
@@ -975,7 +944,6 @@ async fn compare(
     Ok(items)
 }
 
-/// 检查文件的时限，超过时只依据已检查的部分。
 const INSPECT: Duration = Duration::from_secs(90);
 
 struct Import {
@@ -992,7 +960,6 @@ impl Import {
         if !path.is_absolute() {
             return Err(invalid("请填写运行 Custos 服务的机器上的绝对路径"));
         }
-        // 预览会显示开头几行，限制扩展名以免用来查看其他文件。
         let lower = path.to_string_lossy().to_lowercase();
         if ![".sql", ".sql.gz"].iter().any(|e| lower.ends_with(e)) {
             return Err(invalid("只能导入扩展名为 .sql 或 .sql.gz 的文件"));
@@ -1035,7 +1002,6 @@ impl Import {
     }
 }
 
-/// 离开作用域时通知阻塞线程停止。
 struct Stop(Arc<std::sync::atomic::AtomicBool>);
 impl Drop for Stop {
     fn drop(&mut self) {

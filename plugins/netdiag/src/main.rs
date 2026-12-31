@@ -51,7 +51,6 @@ fn number(v: &Value, key: &str, min: f64, max: f64) -> Result<Option<f64>> {
 
 const LIMIT: Duration = Duration::from_secs(660);
 fn rounded(x: f64) -> f64 {
-    // 加零使 -0.0 变为 0.0。
     (x * 1000.).round() / 1000. + 0.
 }
 fn table(columns: &[(&str, &str)], mut rows: Vec<Value>) -> Value {
@@ -77,7 +76,6 @@ fn item(label: &str, value: impl Into<Value>) -> Value {
 struct Summary {
     done: Count,
     success: Count,
-    // 供取消或超时时输出的阶段性发现，一次输出一条日志，避免清理期内队列满而丢失。
     findings: std::sync::Mutex<String>,
 }
 
@@ -93,7 +91,6 @@ impl Task {
             .await
     }
 
-    /// 记录一次探测。info 计为成功，批量扫描中的关闭端口使用 debug。
     async fn probe(&self, level: LogLevel, message: String) {
         self.summary.done.inc();
         if level == LogLevel::Info {
@@ -102,7 +99,6 @@ impl Task {
         self.ctx.log(level, message).await
     }
 
-    /// 追加一条阶段性发现。
     fn note(&self, finding: &str) {
         let mut all = self
             .summary
@@ -175,7 +171,6 @@ async fn run(ctx: Context, name: &str, input: Value) -> Result {
     let findings = if findings.is_empty() {
         findings
     } else {
-        // 取消后队列满时日志会被放弃，先让写入端排空已入队的探测日志。
         tokio::time::sleep(Duration::from_millis(100)).await;
         format!("。已有发现：{findings}")
     };
@@ -193,7 +188,6 @@ async fn run(ctx: Context, name: &str, input: Value) -> Result {
 }
 
 fn main() -> std::result::Result<(), custos_protocol::Error> {
-    // SDK 仅启用了计时器。所有调用共用插件自己的 I/O 驱动。
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

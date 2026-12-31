@@ -3,12 +3,9 @@ use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
 
 const HOUR: i64 = 3_600_000;
 const DAY: i64 = 24 * HOUR;
-/// 2026-01-01 00:00 UTC，即上海 08:00。
 const START: i64 = 1_767_225_600_000;
-/// 当天之后的首个上海 02:00。
 const FIRST: i64 = START + 18 * HOUR;
 
-/// 墙钟与单调钟分开推进，以模拟系统时间被调整。
 #[derive(Clone)]
 struct Times(Arc<AtomicI64>, Arc<AtomicI64>);
 impl Times {
@@ -56,7 +53,6 @@ fn plan(name: &str, cron: &str) -> ScheduleInput {
     }
 }
 
-/// 促使引擎立即检查时钟，并等到没有到期的计划。
 async fn settle(e: &TaskEngine, times: &Times) -> Test {
     for _ in 0..200 {
         assert_eq!(
@@ -79,18 +75,15 @@ async fn runs(e: &TaskEngine, id: i64) -> Test<Vec<(String, String, i64)>> {
     Ok(items.map(|r| (r.kind, r.outcome, r.scheduled_at)).collect())
 }
 
-/// 模拟的插件须先释放命令通道，引擎才能停止。
 async fn stop(e: TaskEngine, rx: Inbox) -> Test {
     drop(rx);
     Ok(e.shutdown().await?)
 }
 
-/// 应答并释放日志通道，任务才会结束。
 fn reply(c: Call, outcome: Outcome) -> Test {
     c.reply.send(outcome).map_err(|_| "reply".into())
 }
 
-/// 完成最近一次执行。
 async fn answer(e: &TaskEngine, rx: &mut Inbox, id: i64, outcome: Outcome) -> Test<i64> {
     let run = e.schedule(id).await?.last_run.ok_or("no run")?;
     let task = run.task_id.ok_or("no task")?;
@@ -120,7 +113,6 @@ async fn on_time_and_overlap() -> Test {
     );
     settle(&e, &times).await?;
     assert!(runs(&e, s.id).await?.is_empty());
-    // 每 20 秒检查一次，稍晚触发仍算准时。
     times.pass(FIRST + 20_000);
     settle(&e, &times).await?;
     let task = answer(&e, &mut rx, s.id, success()).await?;
@@ -132,7 +124,6 @@ async fn on_time_and_overlap() -> Test {
     let expect = |event: &str| ("schedule".to_owned(), event.to_owned());
     assert_eq!(source, [expect("task.created"), expect("task.finished")]);
     assert_eq!(e.list(None, 1).await?[0].schedule_id, Some(s.id));
-    // 连续失败累计，用户取消不计，成功清零。
     let mut at = FIRST;
     for (outcome, failures) in [
         (Err(Error::Exited), 1),
@@ -146,7 +137,6 @@ async fn on_time_and_overlap() -> Test {
         answer(&e, &mut rx, s.id, outcome).await?;
         assert_eq!(e.schedule(s.id).await?.failures, failures);
     }
-    // 上一次未结束时跳过，也不能手工执行；结束后可以，且不影响下次时间。
     at += DAY;
     times.pass(at);
     settle(&e, &times).await?;
@@ -186,7 +176,6 @@ async fn on_time_and_overlap() -> Test {
         .fetch_one(&e.readers)
         .await?;
     assert_eq!(source, "local");
-    // 手工执行尚未结束，定时触发跳过。
     times.pass(at + DAY);
     settle(&e, &times).await?;
     let last = e.schedule(s.id).await?.last_run.ok_or("run")?;
@@ -214,7 +203,6 @@ async fn missed_and_adjusted() -> Test {
     let weekly = e.create_schedule("test", "run", weekly).await?.id;
     let saturday = FIRST + DAY;
     stop(e, rx).await?;
-    // 停机约三天，周六的一次已超过 24 小时。
     times.pass(FIRST + 2 * DAY + 5 * HOUR);
     let (host, mut rx) = fake()?;
     let e = open(&path, host, &times).await?;
@@ -225,7 +213,6 @@ async fn missed_and_adjusted() -> Test {
     );
     let run = &e.schedule_runs(strict, None, 9).await?[0];
     assert_eq!(run.until_at, Some(FIRST + 2 * DAY));
-    // 多次错过只补一次。
     assert_eq!(
         runs(&e, lenient).await?,
         [entry("catch_up", "started", FIRST + 2 * DAY)]
@@ -235,7 +222,6 @@ async fn missed_and_adjusted() -> Test {
         [entry("scheduled", "missed", saturday)]
     );
     answer(&e, &mut rx, lenient, success()).await?;
-    // 时间向前跳过一次、恰好落在下一次：准时的照常执行，跳过的另记。
     times.adjust(FIRST + 4 * DAY);
     settle(&e, &times).await?;
     assert_eq!(
@@ -256,7 +242,6 @@ async fn missed_and_adjusted() -> Test {
         reply(c, success())?;
         finished(&e, task).await?;
     }
-    // 回拨一小时后再次经过 02:00，不重复执行。
     times.adjust(FIRST + 4 * DAY - HOUR);
     settle(&e, &times).await?;
     settle(&e, &times).await?;
@@ -265,7 +250,6 @@ async fn missed_and_adjusted() -> Test {
     settle(&e, &times).await?;
     assert_eq!(runs(&e, strict).await?.len(), count);
     assert_eq!(e.schedule(strict).await?.next_at, Some(FIRST + 5 * DAY));
-    // 时间误调到多年之后再改回，不能停摆。
     times.adjust(START + 1500 * DAY);
     settle(&e, &times).await?;
     assert!(e.schedule(strict).await?.next_at > Some(START + 1500 * DAY));
@@ -275,7 +259,6 @@ async fn missed_and_adjusted() -> Test {
         settle(&e, &times).await?;
     }
     assert_eq!(e.schedule(strict).await?.next_at, Some(FIRST + 5 * DAY));
-    // 没有到期时不写库。
     let version = async || -> Test<i64> {
         Ok(sqlx::query_scalar("SELECT max(id) FROM events")
             .fetch_one(&e.readers)
@@ -296,7 +279,6 @@ async fn missed_and_adjusted() -> Test {
     Ok(())
 }
 
-/// 触发过程中任何一步写入失败都不留下痕迹，之后恰好执行一次。
 #[tokio::test]
 async fn interrupted_steps() -> Test {
     for table in ["tasks", "audit", "events", "schedule_runs", "schedules"] {
@@ -315,13 +297,12 @@ async fn interrupted_steps() -> Test {
         } else {
             "INSERT"
         };
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE TRIGGER fail BEFORE {event} ON {table} BEGIN SELECT RAISE(ABORT,'full'); END"
-        ))
+        )))
         .execute(&mut control.db)
         .await?;
         times.pass(FIRST);
-        // 重试超时后引擎停止，如同磁盘写满或崩溃。
         let _ = e.delete_schedule(999, 1).await;
         drop(rx);
         assert_eq!(e.wait_stopped().await, Err(TaskError::Storage), "{table}");
@@ -363,46 +344,7 @@ async fn problems_and_edits() -> Test {
     let s = e
         .create_schedule("test", "run", plan("p", "0 2 * * *"))
         .await?;
-    let create = |v| e.create_schedule("test", "run", v);
-    assert_eq!(
-        create(plan("p", "0 2 * * *")).await.err(),
-        Some(TaskError::ScheduleExists)
-    );
-    assert_eq!(
-        create(plan(" ", "0 2 * * *")).await.err(),
-        Some(TaskError::PresetName)
-    );
-    for cron in ["bad", "0 0 31 2 *"] {
-        assert!(matches!(
-            create(plan("q", cron)).await,
-            Err(TaskError::InvalidSchedule(_))
-        ));
-    }
-    let mut v = plan("q", "0 2 * * *");
-    v.zone = Some("Mars/Base".into());
-    assert!(matches!(
-        create(v).await,
-        Err(TaskError::InvalidSchedule(_))
-    ));
-    let mut v = plan("q", "0 2 * * *");
-    v.input = json!(1);
-    assert!(matches!(
-        create(v).await,
-        Err(TaskError::InvalidInput { .. })
-    ));
-    // 只有备份才有保留规则。
-    let mut v = plan("q", "0 2 * * *");
-    v.keep_count = Some(3);
-    assert!(
-        matches!(create(v).await, Err(TaskError::InvalidInput { path, .. }) if path == "/keep_count")
-    );
-    assert_eq!(
-        e.create_schedule("test", "crash", plan("q", "0 2 * * *"))
-            .await
-            .err(),
-        Some(TaskError::NotSchedulable)
-    );
-    // 修改须带正确版本；停用后不触发。
+    reject_invalid_schedules(&e).await?;
     assert_eq!(
         e.update_schedule(s.id, 9, plan("p", "0 3 * * *"))
             .await
@@ -416,13 +358,11 @@ async fn problems_and_edits() -> Test {
     times.pass(FIRST + 5 * HOUR);
     settle(&e, &times).await?;
     assert!(runs(&e, s.id).await?.is_empty());
-    // 重新启用从当前时间算起，不补停用期间的。
     let s = e
         .update_schedule(s.id, s.version, plan("p", "0 2 * * *"))
         .await?;
     assert_eq!(s.next_at, Some(FIRST + DAY));
     stop(e, rx).await?;
-    // 插件缺失、参数失效时标记并停止，恢复后自动继续。
     let (host, rx) = fake()?;
     let mut missing = Arc::try_unwrap(host).map_err(|_| "host")?;
     missing.clients.clear();
@@ -452,7 +392,6 @@ async fn problems_and_edits() -> Test {
     settle(&e, &times).await?;
     let now = e.schedule(s.id).await?;
     assert!(now.problem.is_none() && now.next_at == Some(FIRST + DAY));
-    // 删除后历史仍在。
     times.pass(FIRST + DAY);
     settle(&e, &times).await?;
     e.delete_schedule(s.id, now.version).await?;
@@ -484,7 +423,6 @@ async fn problems_and_edits() -> Test {
     Ok(())
 }
 
-/// 只清理同一计划中过期、未锁定且有效的备份，最近一份始终保留。
 #[tokio::test]
 async fn retention() -> Test {
     let dir = tempfile::tempdir()?;
@@ -500,7 +438,6 @@ async fn retention() -> Test {
             .execute(&mut store.db)
             .await?;
     }
-    // 编号、计划、几天前、锁定、有效、删除中。
     for (id, schedule, age, locked, verified, deleting) in [
         (1, Some(1), 40, false, true, false),
         (2, Some(1), 30, true, true, false),
@@ -521,7 +458,6 @@ async fn retention() -> Test {
     }
     for (count, days, expected) in [
         (None, None, vec![]),
-        // 满足任一规则即保留；上次删除中断的继续。
         (Some(2), None, vec![8, 7, 6, 1]),
         (None, Some(7), vec![7, 6, 1]),
         (Some(4), Some(7), vec![6, 1]),
@@ -535,7 +471,6 @@ async fn retention() -> Test {
         let found: Vec<_> = store.expired(10).await?.iter().map(|b| b.id).collect();
         assert_eq!(found, expected, "{count:?} {days:?}");
     }
-    // 全部过期时仍保留最近一份。
     times.adjust(START + 999 * DAY);
     let found = store.expired(10).await?;
     assert!(found.iter().all(|b| b.id != 10));
@@ -546,7 +481,6 @@ async fn retention() -> Test {
     );
     assert_eq!(b.retain_until, Some(START - 4 * DAY));
     assert_eq!(Backup::get(&mut store.db, 3).await?.source, "manual");
-    // 手工备份与已删除计划的备份不清理。
     assert!(store.expired(3).await?.is_empty());
     sqlx::query("DELETE FROM schedules")
         .execute(&mut store.db)
@@ -636,7 +570,6 @@ async fn resume_after_rotation() -> Test {
             finished(&e, probe).await?;
             e.resolve_rotation(id, false, None).await?;
         }
-        // 不再发送唤醒调度的请求，在周期检查前就应收到补跑。
         let Some(Command::Invoke(c)) = timeout(Duration::from_secs(8), rx.recv()).await? else {
             return Err("missing catch-up".into());
         };
@@ -652,5 +585,48 @@ async fn resume_after_rotation() -> Test {
         assert_eq!(e.schedule(lenient).await?.next_at, Some(FIRST + DAY));
         stop(e, rx).await?;
     }
+    Ok(())
+}
+
+async fn reject_invalid_schedules(e: &TaskEngine) -> Test {
+    let create = |v| e.create_schedule("test", "run", v);
+    assert_eq!(
+        create(plan("p", "0 2 * * *")).await.err(),
+        Some(TaskError::ScheduleExists)
+    );
+    assert_eq!(
+        create(plan(" ", "0 2 * * *")).await.err(),
+        Some(TaskError::PresetName)
+    );
+    for cron in ["bad", "0 0 31 2 *"] {
+        assert!(matches!(
+            create(plan("q", cron)).await,
+            Err(TaskError::InvalidSchedule(_))
+        ));
+    }
+    let mut v = plan("q", "0 2 * * *");
+    v.zone = Some("Mars/Base".into());
+    assert!(matches!(
+        create(v).await,
+        Err(TaskError::InvalidSchedule(_))
+    ));
+    let mut v = plan("q", "0 2 * * *");
+    v.input = json!(1);
+    assert!(matches!(
+        create(v).await,
+        Err(TaskError::InvalidInput { .. })
+    ));
+    let mut v = plan("q", "0 2 * * *");
+    v.keep_count = Some(3);
+    assert!(
+        matches!(create(v).await, Err(TaskError::InvalidInput { path, .. }) if path == "/keep_count")
+    );
+    assert_eq!(
+        e.create_schedule("test", "crash", plan("q", "0 2 * * *"))
+            .await
+            .err(),
+        Some(TaskError::NotSchedulable)
+    );
+
     Ok(())
 }

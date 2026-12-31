@@ -1,11 +1,9 @@
-//! 5 段 cron 表达式：分 时 日 月 星期。按指定时区计算。
 use jiff::{
     Timestamp,
     civil::{Date, DateTime},
     tz::{AmbiguousOffset, TimeZone},
 };
 
-/// 每天的 0 点等时刻以位表示。日的第 32 位为每月最后一天。
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Cron {
     minutes: u64,
@@ -13,7 +11,6 @@ pub(super) struct Cron {
     days: u64,
     months: u64,
     weekdays: u64,
-    /// 日或星期以 `*` 开头时，两者须同时满足，否则满足任一即可。
     either: bool,
 }
 
@@ -22,7 +19,6 @@ const MONTHS: [&str; 12] = [
     "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
 ];
 const WEEKDAYS: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
-/// 闰年 2 月 29 日最长间隔 8 年。
 const YEARS: i64 = 9;
 
 struct Field {
@@ -72,7 +68,6 @@ impl Field {
                 None => (part, None),
             };
             let (from, to) = if range == "*" {
-                // 星期的 7 与 0 相同，不重复计入。
                 (
                     self.low,
                     self.high
@@ -100,7 +95,6 @@ pub(super) fn zone(name: &str) -> Result<TimeZone, String> {
     TimeZone::get(name).map_err(|_| format!("时区“{name}”不存在"))
 }
 
-/// 本机时区的名称。无法识别时使用 UTC。
 pub(super) fn local_zone() -> String {
     let zone = TimeZone::system();
     let name = zone.iana_name().filter(|n| TimeZone::get(n).is_ok());
@@ -131,7 +125,6 @@ impl Cron {
             weekdays,
             either: !day.starts_with('*') && !weekday.starts_with('*'),
         };
-        // 例如 2 月 30 日。
         let start = Timestamp::UNIX_EPOCH;
         if cron.after(start, &TimeZone::UTC).is_none() {
             return Err("该规则不会有任何执行时间".into());
@@ -153,10 +146,8 @@ impl Cron {
         }
     }
 
-    /// 严格晚于 `from` 的首个执行时间。
     pub fn after(&self, from: Timestamp, zone: &TimeZone) -> Option<Timestamp> {
         let start = zone.to_datetime(from).date();
-        // 时区切换可能使当地日期回退，从前一天开始查找。
         let mut date = start.yesterday().unwrap_or(start);
         let end = start.saturating_add(jiff::Span::new().years(YEARS));
         while date <= end {
@@ -228,7 +219,6 @@ impl Cron {
     fn describe_time(&self) -> String {
         let hours: Vec<_> = (0..24u64).filter(|h| self.hours & 1 << h != 0).collect();
         let minutes: Vec<_> = (0..60u64).filter(|m| self.minutes & 1 << m != 0).collect();
-        // 均匀分布且能整除时，写成每隔多久。
         let step = |values: &[u64], total: u64| {
             let n = values.len() as u64;
             (n > 1
@@ -261,7 +251,6 @@ impl Cron {
     }
 }
 
-/// 当地时间对应的时刻。夏令时跳过的时刻取跳变后的第一个时刻，重复的取第一次。
 fn resolve(at: DateTime, zone: &TimeZone) -> Option<Timestamp> {
     let ambiguous = zone.to_ambiguous_timestamp(at);
     match ambiguous.offset() {
@@ -297,7 +286,6 @@ mod tests {
         let zone = "Asia/Shanghai";
         for (cron, expected) in [
             ("0 2 * * *", ["12-31 02:00", "01-01 02:00", "01-02 02:00"]),
-            // 严格晚于起点。
             ("0 18 * * *", ["12-31 18:00", "01-01 18:00", "01-02 18:00"]),
             (
                 "30 1 * * 1,SUN",
@@ -325,7 +313,6 @@ mod tests {
     #[test]
     fn daylight_saving() -> Test {
         let ny = "America/New_York";
-        // 3 月 8 日 02:00 跳到 03:00，跳过的时刻顺延，且同时落在其中的只执行一次。
         assert_eq!(
             next("30 2 * * *", ny, "2026-03-07T12:00:00Z", 2)?,
             ["03-08 03:00-04:00", "03-09 02:30-04:00"]
@@ -339,17 +326,14 @@ mod tests {
                 "03-09 01:00-04:00"
             ]
         );
-        // 11 月 1 日 01:00 至 02:00 重复，只取第一次。
         assert_eq!(
             next("30 1 * * *", ny, "2026-10-31T12:00:00Z", 2)?,
             ["11-01 01:30-04:00", "11-02 01:30-05:00"]
         );
-        // 起点在第二次重复之内。
         assert_eq!(
             next("*/30 * * * *", ny, "2026-11-01T06:10:00Z", 2)?,
             ["11-01 02:00-05:00", "11-01 02:30-05:00"]
         );
-        // 午夜跳变，以及跨过整天的时区调整。
         assert_eq!(
             next("0 0 * * *", "America/Santiago", "2026-09-05T12:00:00Z", 1)?,
             ["09-06 01:00-03:00"]

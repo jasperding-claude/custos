@@ -1,14 +1,11 @@
-//! 把随 App 分发的插件安装到数据目录。只应在 custosd 未运行时调用。
 use std::{
     fs, io,
     path::{Path, PathBuf},
 };
 
-/// 逐个安装 `source/<id>/<version>`。内容相同的跳过，不触碰其他插件和版本。
 pub fn plugins(source: &Path, data: &Path) -> io::Result<()> {
     let target = data.join("plugins");
     fs::create_dir_all(&target)?;
-    // 放在插件目录之外，避免未完成的内容被当作插件扫描。
     let staging = data.join(format!(".install-{}", std::process::id()));
     for plugin in directories(source)? {
         for version in directories(&plugin)? {
@@ -28,8 +25,6 @@ pub fn plugins(source: &Path, data: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// 先完整复制再改名。二进制始终是新文件：macOS 按文件缓存签名，
-/// 原地覆盖已执行过的程序会导致新程序被系统终止。
 fn replace(source: &Path, destination: &Path, staging: &Path) -> io::Result<()> {
     let (new, old) = (staging.join("new"), staging.join("old"));
     copy(source, &new)?;
@@ -77,7 +72,6 @@ fn copy(source: &Path, destination: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// 文件集合与内容完全一致。
 fn same(a: &Path, b: &Path) -> io::Result<bool> {
     let list = |path: &Path| -> io::Result<Option<Vec<_>>> {
         let entries = match fs::read_dir(path) {
@@ -144,7 +138,6 @@ mod tests {
         plugins(&source, &data)?;
         assert_eq!(modified()?, first);
 
-        // 内容变化或多出文件时整体替换，不影响用户安装的其他版本。
         fs::write(bundled.join("plugin.toml"), "two")?;
         fs::write(installed.join("stale"), "")?;
         plugins(&source, &data)?;

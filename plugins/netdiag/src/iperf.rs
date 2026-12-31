@@ -1,11 +1,8 @@
-//! 对端只有 iperf3 服务时，调用本机的 iperf3 测量带宽。
 use super::*;
 use bandwidth::{Context, DIRECTIONS, Measured, Meter, Nic, Plan, Sample};
 
-/// 解析 `iperf3 -J` 的输出，返回逐秒的数据。
 fn parse(raw: &str) -> Result<Vec<Sample>> {
     let unreadable = || failed("无法解析 iperf3 的输出");
-    // 部分版本会在 JSON 前后输出警告。
     let start = raw.find('{').ok_or_else(unreadable)?;
     let end = raw.rfind('}').ok_or_else(unreadable)?;
     let v: Value = raw
@@ -26,7 +23,6 @@ fn parse(raw: &str) -> Result<Vec<Sample>> {
                 seconds: i["sum"]["seconds"].as_f64()?,
             })
         })
-        // 结束时可能多出极短的一段，不能代表速度。
         .filter(|s| s.seconds > 0.5)
         .collect();
     if samples.is_empty() {
@@ -50,7 +46,6 @@ fn explain(message: &str) -> String {
     reason.into()
 }
 
-/// 测量一个方向，`reverse` 为对端发送、本机接收。
 pub async fn measure(
     task: &Task,
     host: &str,
@@ -60,7 +55,6 @@ pub async fn measure(
 ) -> Result<Vec<Sample>> {
     let (port, seconds) = (port.to_string(), plan.seconds.to_string());
     let streams = plan.streams.to_string();
-    // -b 限制的是每个流的速度。
     let limit = plan
         .limit
         .map(|mbps| format!("{:.0}", mbps * 1e6 / plan.streams as f64));
@@ -98,7 +92,6 @@ pub async fn test(task: &Task, v: &Value) -> Result {
         let done = 5 + i as u64 * plan.seconds;
         let all = 5 + 2 * plan.seconds;
         let percent = (100 * done / all) as u8;
-        // iperf3 在结束时才输出 JSON，逐秒的日志在每个方向结束后给出。
         task.ctx
             .progress(
                 Some(percent),
@@ -135,7 +128,6 @@ pub async fn test(task: &Task, v: &Value) -> Result {
 
 #[test]
 fn parses_output() {
-    // 节选自 iperf3 3.16 的 -J 输出。
     let raw = r#"warning: something
 {"start":{"version":"iperf 3.16"},"intervals":[
  {"streams":[],"sum":{"start":0,"end":1.0,"seconds":1.0,"bytes":12500000,"bits_per_second":1e8,"omitted":false,"sender":true}},

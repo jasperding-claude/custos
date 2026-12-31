@@ -71,9 +71,9 @@ it.each([
     'table',
     {
       columns: [{ key: 'status', title: html }],
-      rows: ['ok', 'failed', 'unstable', 'unverified', null, false, 1].map(
-        (status) => ({ status }),
-      ),
+      rows: ['ok', 'failed', 'unstable', 'unverified', null, false, 1].map((status) => ({
+        status,
+      })),
     },
     { columns: [], rows: [] },
   ],
@@ -120,15 +120,7 @@ it.each([
 it('对象增删、谨慎确认、422 对应行定位', async () => {
   const create = vi
     .fn()
-    .mockRejectedValue(
-      new ApiError(
-        422,
-        'invalid_input',
-        '输入有误',
-        '/targets/0/port',
-        'minimum',
-      ),
-    )
+    .mockRejectedValue(new ApiError(422, 'invalid_input', '输入有误', '/targets/0/port', 'minimum'))
   const root = await mount(
     ActionPage,
     { plugin: 'p', action: { id: 'a', input_schema: tcp, risk: 'caution' } },
@@ -148,11 +140,14 @@ it('对象增删、谨慎确认、422 对应行定位', async () => {
     inputs[i].value = value
     inputs[i].dispatchEvent(new Event('input'))
   }
-  const submit = () =>
-    root.querySelector('form')!.dispatchEvent(new Event('submit'))
+  const submit = () => root.querySelector('form')!.dispatchEvent(new Event('submit'))
   const dialog = root.querySelector('dialog')!
-  dialog.showModal ??= () => { dialog.open = true }
-  dialog.close ??= () => { dialog.open = false }
+  dialog.showModal ??= () => {
+    dialog.open = true
+  }
+  dialog.close ??= () => {
+    dialog.open = false
+  }
   inputs[1].focus()
   submit()
   expect(dialog.open).toBe(true)
@@ -165,22 +160,16 @@ it('对象增删、谨慎确认、422 对应行定位', async () => {
   click('确认执行')
   await nextTick()
   await nextTick()
-  expect(
-    root.querySelector('[data-path="/targets/0/port"]')?.textContent,
-  ).toContain('minimum')
+  expect(root.querySelector('[data-path="/targets/0/port"]')?.textContent).toContain('minimum')
 })
 it('先订阅再合并历史，重连与取消冲突均刷新详情，终态以接口为准', async () => {
   vi.useFakeTimers()
   const detail = vi.fn().mockResolvedValue(task)
-  const history = vi
-    .fn()
-    .mockResolvedValue({
-      items: [{ id: 1, payload: { message: '日志' } }],
-      next: null,
-    })
-  const cancel = vi
-    .fn()
-    .mockRejectedValue(new ApiError(409, 'task_finished', '已完成'))
+  const history = vi.fn().mockResolvedValue({
+    items: [{ id: 1, payload: { message: '日志' } }],
+    next: null,
+  })
+  const cancel = vi.fn().mockRejectedValue(new ApiError(409, 'task_finished', '已完成'))
   const root = await mount(Detail, { id: 1 }, { task: detail, history, cancel })
   expect(history).not.toHaveBeenCalled()
   observer.status('已连接')
@@ -286,8 +275,21 @@ it.each([
   {
     name: 'ping',
     keys: 'host ip resolve_ms raw sent success loss_percent min_ms avg_ms p95_ms max_ms jitter_ms status message',
-    row: { host: 'localhost', ip: '127.0.0.1', resolve_ms: 1, sent: 4, success: 4,
-      loss_percent: 0, min_ms: 1, avg_ms: 1, p95_ms: 1, max_ms: 1, jitter_ms: 0, status: 'ok', message: '' },
+    row: {
+      host: 'localhost',
+      ip: '127.0.0.1',
+      resolve_ms: 1,
+      sent: 4,
+      success: 4,
+      loss_percent: 0,
+      min_ms: 1,
+      avg_ms: 1,
+      p95_ms: 1,
+      max_ms: 1,
+      jitter_ms: 0,
+      status: 'ok',
+      message: '',
+    },
     missing: 1,
   },
   {
@@ -297,38 +299,54 @@ it.each([
     missing: 5,
   },
 ])('$name 缺少列时仍渲染表格', async ({ keys, row, missing }) => {
-  const columns = keys.split(' ').map(key => ({key, title:key}))
-  const root = await mount(Result, {view:'table', data:{columns, rows:[row]}})
-  const cells = Array.from(root.querySelectorAll('td'), td => td.textContent?.trim())
+  const columns = keys.split(' ').map((key) => ({ key, title: key }))
+  const root = await mount(Result, { view: 'table', data: { columns, rows: [row] } })
+  const cells = Array.from(root.querySelectorAll('td'), (td) => td.textContent?.trim())
   expect(cells).toHaveLength(columns.length)
-  expect(cells.filter(v => v === '—')).toHaveLength(missing)
+  expect(cells.filter((v) => v === '—')).toHaveLength(missing)
   expect(cells.at(-1)).toBe(row.message)
 })
-it.each([{value: []}, {value: {nested:1}}])('非标量单元格退回 JSON', async ({value})=>{
-  const root = await mount(Result, {view:'table', data:{
-    columns:[{key:'x', title:'说明'}], rows:[{x:value}]
-  }})
+it.each([{ value: [] }, { value: { nested: 1 } }])('非标量单元格退回 JSON', async ({ value }) => {
+  const root = await mount(Result, {
+    view: 'table',
+    data: {
+      columns: [{ key: 'x', title: '说明' }],
+      rows: [{ x: value }],
+    },
+  })
   expect(root.querySelector('pre')?.textContent).toContain('"x"')
 })
 it('必填优先，组内按定义顺序，自动展开错误选项', async () => {
-  const input_schema = {type:'object', required:['a','z'], properties:{
-    threshold:{type:'number', minimum:0}, z:{type:'integer', default:1}, a:{type:'string', default:'x'}
-  }}
-  const root = await mount(ActionPage, {plugin:'p', action:{id:'a',risk:'safe',input_schema}})
+  const input_schema = {
+    type: 'object',
+    required: ['a', 'z'],
+    properties: {
+      threshold: { type: 'number', minimum: 0 },
+      z: { type: 'integer', default: 1 },
+      a: { type: 'string', default: 'x' },
+    },
+  }
+  const root = await mount(ActionPage, {
+    plugin: 'p',
+    action: { id: 'a', risk: 'safe', input_schema },
+  })
   const inputs = root.querySelectorAll<HTMLInputElement>('form.panel input')
-  expect(Array.from(inputs, i => i.getAttribute('aria-label'))).toEqual(['z','a','threshold'])
+  expect(Array.from(inputs, (i) => i.getAttribute('aria-label'))).toEqual(['z', 'a', 'threshold'])
   expect(inputs[0].inputMode).toBe('numeric')
   expect(inputs[2].inputMode).toBe('decimal')
   const advanced = root.querySelector('details')!
   expect(advanced.open).toBe(false)
-  inputs[2].value='-1'
+  inputs[2].value = '-1'
   inputs[2].dispatchEvent(new Event('input'))
   root.querySelector('form')!.dispatchEvent(new Event('submit'))
   await nextTick()
   expect(advanced.open).toBe(true)
   expect(advanced.textContent).toContain('最小值')
   cleanup()
-  const optional = await mount(ActionPage,{plugin:'p',action:{id:'a',risk:'safe',input_schema:{...input_schema,required:[]}}})
+  const optional = await mount(ActionPage, {
+    plugin: 'p',
+    action: { id: 'a', risk: 'safe', input_schema: { ...input_schema, required: [] } },
+  })
   expect(optional.querySelector('details')?.open).toBe(true)
 })
 
@@ -342,6 +360,8 @@ it('时长列按秒筛选，显示分秒或时分秒，保留原始顺序', asyn
     },
   })
   expect(Array.from(root.querySelectorAll('td'), (td) => td.textContent?.trim())).toEqual([
-    '1:02:03', '18:42', '01:00',
+    '1:02:03',
+    '18:42',
+    '01:00',
   ])
 })

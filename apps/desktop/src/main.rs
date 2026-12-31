@@ -1,9 +1,7 @@
-// 发布版在 Windows 上不显示控制台窗口。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(feature = "e2e")]
 mod e2e;
-// 测试接口可以执行任意页面脚本，在编译期阻止其进入正式版。
 #[cfg(all(feature = "e2e", not(debug_assertions)))]
 compile_error!("feature `e2e` must not be enabled in release builds");
 
@@ -20,7 +18,6 @@ use tauri::{
     webview::{NewWindowResponse, PageLoadEvent},
 };
 
-// 首次执行随包程序时 macOS 的安全扫描可能耗时数秒。
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[tauri::command]
@@ -62,7 +59,6 @@ async fn cancellable_api(
     path: String,
     body: Option<String>,
 ) -> Result<Response> {
-    // 仅转发可取消的 HTTP 请求。复用事件流的页面生命周期和关闭入口。
     let page = streams.page();
     let task =
         tokio::spawn(async move { app.state::<Service>().request(&method, &path, body).await });
@@ -116,12 +112,10 @@ async fn download_backup(
 #[derive(Serialize)]
 struct Opened {
     status: u16,
-    /// 状态码不是 200 时的错误内容。
     body: String,
     id: Option<u32>,
 }
 
-/// 数据块按序发往 `channel`，空数据块表示流已结束。
 #[tauri::command]
 async fn open_events(
     service: State<'_, Service>,
@@ -165,7 +159,6 @@ fn directory(variable: &str) -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-/// 随 App 分发的程序所在目录会被执行，因此只有调试版允许改变。
 fn development_runtime() -> Option<PathBuf> {
     cfg!(debug_assertions)
         .then(|| directory("CUSTOS_RUNTIME_DIR"))
@@ -173,7 +166,6 @@ fn development_runtime() -> Option<PathBuf> {
 }
 
 fn internal(url: &tauri::Url) -> bool {
-    // macOS、Linux 使用 tauri://localhost，Windows 使用 http://tauri.localhost。
     matches!(
         (url.scheme(), url.host_str()),
         ("tauri", Some("localhost")) | ("http" | "https", Some("tauri.localhost"))
@@ -184,8 +176,6 @@ fn main() -> std::process::ExitCode {
     let result = tauri::Builder::default()
         .manage(Streams::default())
         .setup(|app| {
-            // Tauri 默认在 macOS 的 File 和 Window 菜单都绑定了 ⌘W。
-            // 让 WebView 处理标签关闭，保留系统编辑、退出和窗口缩放等菜单。
             if let Some(menu) = app.menu() {
                 use tauri::menu::{MenuItemKind, WINDOW_SUBMENU_ID};
                 for item in menu.items()? {
@@ -193,7 +183,6 @@ fn main() -> std::process::ExitCode {
                         if sub.text()? == "File" {
                             menu.remove(&sub)?;
                         } else if sub.id().as_ref() == WINDOW_SUBMENU_ID {
-                            // 默认窗口菜单依次为最小化、缩放、分隔符、关闭。
                             for entry in sub.items()?.into_iter().skip(2) {
                                 sub.remove(&entry)?;
                             }
@@ -201,7 +190,6 @@ fn main() -> std::process::ExitCode {
                     }
                 }
             }
-            // 可指定独立的数据目录，用于验证时不影响日常数据。
             let data = match directory("CUSTOS_DATA_DIR") {
                 Some(path) => path,
                 None => custos_platform::default_data_dir()?,
@@ -220,7 +208,6 @@ fn main() -> std::process::ExitCode {
                 .first()
                 .ok_or("Missing window configuration")?;
             let window = WebviewWindowBuilder::from_config(app, config)?
-                // 界面验证使用临时 WebView 存储，不读写日常标签和筛选。
                 .incognito(cfg!(feature = "e2e"))
                 .on_navigation(internal)
                 .on_new_window(|_, _| NewWindowResponse::Deny)

@@ -54,7 +54,6 @@ impl Plugin {
         input: impl AsyncRead + Unpin,
         output: impl AsyncWrite + Unpin,
     ) -> Result<(), Error> {
-        // 控制响应与任务消息分开排队，日志背压不能阻塞读取取消通知。
         let (control, controls) = mpsc::channel(16);
         let (events, messages) = mpsc::channel(16);
         let running = Arc::new(Running::default());
@@ -67,7 +66,6 @@ impl Plugin {
                 return result;
             },
         };
-        // 停止读取，清理期间继续驱动写入。即使核心已关闭读端，也给调用清理时间。
         let (shutdown, read_result) = match dispatch {
             Ok(id) => (id, Ok(())),
             Err(error) => (None, Err(error)),
@@ -82,12 +80,10 @@ impl Plugin {
             result
         };
         let write_result = if eof {
-            // 核心可能已停止读取，不能无限等待剩余输出。
             timeout(GRACE, finish).await.unwrap_or(Ok(()))
         } else {
             finish.await
         };
-        // 读取失败时保留原始错误，即使清理期间写端也已断开。
         read_result.and(write_result)
     }
 
@@ -102,7 +98,6 @@ impl Plugin {
 
         loop {
             let (id, name, params) = match reader.read().await {
-                // 完整坏行无法可靠区分请求和通知，也无法信任 id。丢弃且不回显。
                 Err(Error::InvalidMessage) => continue,
                 Err(error) => return Err(error),
                 Ok(None) => return Ok(None),
@@ -193,7 +188,6 @@ impl Plugin {
     }
 }
 
-// 在处理函数返回或展开栈时立即封闭上下文，包括已经派生给其他任务的副本。
 struct Close(Arc<Mutex<bool>>);
 impl Drop for Close {
     fn drop(&mut self) {
@@ -275,7 +269,6 @@ async fn write_loop(
             Some(control) = controls.recv() => match control {
                 Control::Reply(message) => message,
                 Control::Stop(id) => {
-                    // 禁止超时的调用继续入队，先写完已入队的清理日志和响应。
                     messages.close();
                     while let Some(message) = messages.recv().await {
                         write_one(&mut output, message).await?;
@@ -296,7 +289,6 @@ async fn write_loop(
 async fn write_one(output: &mut (impl AsyncWrite + Unpin), message: Message) -> Result<(), Error> {
     match write_message(output, &message).await {
         Err(Error::TooLong) => {
-            // 编码失败时尚未写入任何字节。超长通知丢弃，响应改写为短错误。
             if let Message::Response { id, .. } = message {
                 write_message(
                     output,

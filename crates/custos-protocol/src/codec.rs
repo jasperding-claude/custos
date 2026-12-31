@@ -17,10 +17,8 @@ impl<R: AsyncRead + Unpin> MessageReader<R> {
         }
     }
 
-    /// 可在 select! 中取消。完整行之间的 EOF 返回 None，超长后须关闭连接。
     pub async fn read(&mut self) -> Result<Option<Message>, Error> {
         loop {
-            // 唯一挂起点。消费前将分片存入实例，取消不会丢失前缀。
             let buf = self.reader.fill_buf().await?;
             if buf.is_empty() {
                 return if self.line.is_empty() {
@@ -45,7 +43,6 @@ impl<R: AsyncRead + Unpin> MessageReader<R> {
     }
 }
 
-// 在序列化过程中限制缓冲区，避免为超大结果再分配完整副本。
 struct Line(Zeroizing<Vec<u8>>);
 
 impl std::io::Write for Line {
@@ -62,8 +59,6 @@ impl std::io::Write for Line {
     }
 }
 
-/// 完成编码与长度检查后才写入，调用方负责串行写入。
-/// 此操作不具备取消安全性。中途取消可能留下半行，之后不得继续使用该写入端。
 pub async fn write_message(
     writer: &mut (impl AsyncWrite + Unpin),
     message: &Message,

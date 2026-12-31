@@ -1,4 +1,3 @@
-// 自动操作桌面 App 窗口内的界面。由 verify.mjs 调用，使用含测试接口的调试版。
 import { spawn } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -16,54 +15,19 @@ export async function appInterface(tools) {
     await command('pnpm', ['--dir', 'web', 'build'], { limit: 300, show })
     await command('bash', ['scripts/runtime.sh', 'debug', runtimeDir], { limit: 3600, show })
     const features = 'e2e,tauri/custom-protocol'
-    await command(
-      'cargo',
-      ['build', '--locked', '-p', 'custos-desktop', '--features', features],
-      { limit: 3600, show },
-    )
+    await command('cargo', ['build', '--locked', '-p', 'custos-desktop', '--features', features], {
+      limit: 3600,
+      show,
+    })
     built = true
   })
   if (!built) return
 
-  mkdirSync(data, { recursive: true, mode: 0o700 })
-  const token = 'ab'.repeat(32)
-  const tokenFile = path.join(data, 'token')
-  writeFileSync(tokenFile, token, { mode: 0o600 })
-  const runtimeFile = path.join(data, 'runtime.json')
-  const runtime = () =>
-    existsSync(runtimeFile) ? JSON.parse(readFileSync(runtimeFile, 'utf8')) : undefined
-
-  // 模拟仍在运行的旧版本服务，用于触发版本不一致的提示。
-  const received = []
-  const old = createServer((request, response) => {
-    received.push(request.method + ' ' + request.url)
-    const json = (value) =>
-      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(value))
-    if (request.url === '/api/health') return json({ status: 'ok' })
-    if (request.headers.authorization !== 'Bearer ' + token) return response.writeHead(401).end()
-    if (request.url === '/api/info') return json({ version: '0.0.1' })
-    if (request.url === '/api/plugins') return json({ plugins: [], errors: [] })
-    if (['/api/connections','/api/presets','/api/schedules','/api/backups'].includes(request.url)) return json({items:[]})
-    if (request.url.startsWith('/api/tasks')) return json({ items: [], next: null })
-    if (request.url === '/api/events')
-      return response.writeHead(200, { 'content-type': 'text/event-stream' }).write(': \n\n')
-    if (request.url === '/api/shutdown') {
-      response.writeHead(202).end()
-      rmSync(runtimeFile, { force: true })
-      setTimeout(closeOld, 100)
-    }
-  })
-  function closeOld() {
-    old.close()
-    old.closeAllConnections()
-  }
-  await new Promise((resolve) => old.listen(0, '127.0.0.1', resolve))
-  writeFileSync(runtimeFile, JSON.stringify({ port: old.address().port, pid: 0 }), { mode: 0o600 })
+  const { runtime, received, tokenFile, closeOld } = await simulateOldService({ data })
 
   let child
   const waiting = new Map()
   let next = 0
-  /** 在 App 页面中求值。页面跳转期间没有结果，超时后由调用方重试。 */
   const evaluate = (script) =>
     new Promise((resolve, reject) => {
       const id = ++next
@@ -73,7 +37,8 @@ export async function appInterface(tools) {
       }, 5000)
       waiting.set(id, ({ ok, value }) => {
         clearTimeout(timer)
-        ok ? resolve(value) : reject(new Error(value))
+        if (ok) resolve(value)
+        else reject(new Error(value))
       })
       child.stdin.write(JSON.stringify({ id, script }) + '\n')
     })
@@ -87,12 +52,15 @@ export async function appInterface(tools) {
       log('  页面内容：\n' + (await text().catch(() => '（无法读取）')))
       throw error
     })
-  // 只操作真正可见、可用的元素；对话框打开时，页面其余部分不可操作。
   const find = (selector, label) => `[...(document.querySelector('dialog[open]') ?? document)
     .querySelectorAll(${JSON.stringify(selector)})].find((e) => e.getClientRects().length &&
     !e.disabled && e.textContent.trim().includes(${JSON.stringify(label)}))`
   const click = async (label, selector = 'button') => {
-    await until(() => evaluate(`!!(${find(selector, label)})`).catch(() => false), 15, `可点击的“${label}”`)
+    await until(
+      () => evaluate(`!!(${find(selector, label)})`).catch(() => false),
+      15,
+      `可点击的“${label}”`,
+    )
     await evaluate(`(${find(selector, label)}).click()`)
   }
   const fill = async (field, value) => {
@@ -127,7 +95,12 @@ export async function appInterface(tools) {
   await step('App 界面：版本不一致时提示并重启服务', async () => {
     child = spawn(path.join(target, 'debug/custos-desktop'), {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, CUSTOS_DATA_DIR: data, CUSTOS_KEY_STORE: 'file', CUSTOS_RUNTIME_DIR: runtimeDir },
+      env: {
+        ...process.env,
+        CUSTOS_DATA_DIR: data,
+        CUSTOS_KEY_STORE: 'file',
+        CUSTOS_RUNTIME_DIR: runtimeDir,
+      },
     })
     child.stdin.on('error', () => {})
     createInterface({ input: child.stderr }).on('line', (line) => log('  app: ' + line))
@@ -143,8 +116,55 @@ export async function appInterface(tools) {
     await until(async () => !(await text().catch(() => '不同')).includes('不同'), 20, '提示消失')
     await see('● 已连接')
   })
+  const ui = { step, evaluate, until, see, runtime, sleep, open, click, fill }
+  await checkAppReload({ ...ui, connections })
+  await checkAppShortcuts(ui)
+  await checkAppTopology(ui)
+  await checkAppBackups({ ...ui, tools, tokenFile, find })
+  await checkAppShutdown({ ...ui, tokenFile, child })
+}
+
+async function simulateOldService({ data }) {
+  mkdirSync(data, { recursive: true, mode: 0o700 })
+  const token = 'ab'.repeat(32)
+  const tokenFile = path.join(data, 'token')
+  writeFileSync(tokenFile, token, { mode: 0o600 })
+  const runtimeFile = path.join(data, 'runtime.json')
+  const runtime = () =>
+    existsSync(runtimeFile) ? JSON.parse(readFileSync(runtimeFile, 'utf8')) : undefined
+
+  const received = []
+  const old = createServer((request, response) => {
+    received.push(request.method + ' ' + request.url)
+    const json = (value) =>
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(value))
+    if (request.url === '/api/health') return json({ status: 'ok' })
+    if (request.headers.authorization !== 'Bearer ' + token) return response.writeHead(401).end()
+    if (request.url === '/api/info') return json({ version: '0.0.1' })
+    if (request.url === '/api/plugins') return json({ plugins: [], errors: [] })
+    if (
+      ['/api/connections', '/api/presets', '/api/schedules', '/api/backups'].includes(request.url)
+    )
+      return json({ items: [] })
+    if (request.url.startsWith('/api/tasks')) return json({ items: [], next: null })
+    if (request.url === '/api/events')
+      return response.writeHead(200, { 'content-type': 'text/event-stream' }).write(': \n\n')
+    if (request.url === '/api/shutdown') {
+      response.writeHead(202).end()
+      rmSync(runtimeFile, { force: true })
+      setTimeout(closeOld, 100)
+    }
+  })
+  function closeOld() {
+    old.close()
+    old.closeAllConnections()
+  }
+  await new Promise((resolve) => old.listen(0, '127.0.0.1', resolve))
+  writeFileSync(runtimeFile, JSON.stringify({ port: old.address().port, pid: 0 }), { mode: 0o600 })
+  return { runtime, received, tokenFile, closeOld }
+}
+async function checkAppReload({ step, evaluate, until, see, connections, runtime, sleep }) {
   await step('App 界面：首页与网络诊断插件', async () => {
-    // 等新页面加载后再查插件，避免匹配到刷新前的旧页面。
     const previous = await evaluate('performance.timeOrigin')
     await evaluate(`(location.reload(), true)`)
     await until(
@@ -161,21 +181,23 @@ export async function appInterface(tools) {
     for (let i = 0; i < 3; i++) {
       const oldTime = await evaluate('performance.timeOrigin')
       await evaluate(`(location.reload(), true)`)
-      await until(() => evaluate(`performance.timeOrigin !== ${oldTime}`).catch(() => false), 30, '重新加载页面')
+      await until(
+        () => evaluate(`performance.timeOrigin !== ${oldTime}`).catch(() => false),
+        30,
+        '重新加载页面',
+      )
       await see('● 已连接')
     }
-    // 事件流一条，另可能有一条空闲的可复用连接。
     let count
     await until(async () => (count = await connections(runtime().port)) <= 2, 20, '释放旧连接')
     if (!count) throw new Error('没有找到 App 到服务的连接')
-    return `重新加载 3 次后有 ${count} 条连接`
+    return `重新加载 3 次后有 ${String(count)} 条连接`
   })
   await step('App 界面：安全限制', async () => {
     await evaluate(`(location.href = 'https://example.com/', true)`)
     await sleep(1000)
     const url = await evaluate('location.href')
     if (url.includes('example.com')) throw new Error('可以跳转到外部网站')
-    // 内容安全策略应禁止页面绕过转发直接访问服务。
     await evaluate(`(window.__direct = 'pending', fetch('http://127.0.0.1:${runtime().port}/api/health',
       { mode: 'no-cors' }).then(() => (window.__direct = 'allowed'),
       () => (window.__direct = 'blocked')), true)`)
@@ -189,8 +211,10 @@ export async function appInterface(tools) {
     )
     if (direct !== 'blocked') throw new Error('页面可以直接访问服务')
   })
+}
+async function checkAppShortcuts({ evaluate, step, until, click, open, fill, see }) {
   const shortcut = (key) =>
-      evaluate(`(document.activeElement || window).dispatchEvent(new KeyboardEvent('keydown',
+    evaluate(`(document.activeElement || window).dispatchEvent(new KeyboardEvent('keydown',
       {key:${JSON.stringify(key)}, ${process.platform === 'darwin' ? 'metaKey' : 'ctrlKey'}:true, bubbles:true, cancelable:true}))`)
   await step('App 界面：查找、标签与标题栏', async () => {
     if (
@@ -208,7 +232,7 @@ export async function appInterface(tools) {
       15,
       '聚焦查找框',
     )
-    if (await shortcut('w') || await shortcut('r')) throw new Error('弹窗没有拦截关闭或重载')
+    if ((await shortcut('w')) || (await shortcut('r'))) throw new Error('弹窗没有拦截关闭或重载')
     await click('关闭')
     await click('审计', 'nav button')
     await until(() => evaluate(`!!document.querySelector('main .filters')`), 15, '打开审计')
@@ -229,7 +253,8 @@ export async function appInterface(tools) {
     await evaluate("document.querySelector('main .filters input').focus()")
     if (await shortcut('w')) throw new Error('输入框未拦截关闭窗口')
     await until(
-      () => evaluate("location.hash === '#/' && document.querySelectorAll('[role=tab]').length === 1"),
+      () =>
+        evaluate("location.hash === '#/' && document.querySelectorAll('[role=tab]').length === 1"),
       15,
       '关闭审计标签',
     )
@@ -242,12 +267,21 @@ export async function appInterface(tools) {
     await evaluate(`document.querySelector('[data-path="/targets/0/host"] input').focus()`)
     const origin = await evaluate('performance.timeOrigin')
     if (await shortcut('r')) throw new Error('未拦截页面重载')
-    await until(() => evaluate(`document.activeElement.value === '127.0.0.1' && performance.timeOrigin === ${origin}`), 15, '保留参数和焦点')
+    await until(
+      () =>
+        evaluate(
+          `document.activeElement.value === '127.0.0.1' && performance.timeOrigin === ${origin}`,
+        ),
+      15,
+      '保留参数和焦点',
+    )
     await click('执行动作')
     await see('执行结果', 40)
     const table = await evaluate(`document.querySelector('table')?.innerText ?? ''`)
     if (!table.includes('拒绝连接')) throw new Error('结果表格不正确：' + table)
   })
+}
+async function checkAppTopology({ step, runtime, open, click, fill, see, evaluate, until }) {
   await step('App 界面：探测、选取、存为网络图并验证', async () => {
     const { port } = runtime()
     await open('探测网段与端口')
@@ -283,6 +317,19 @@ export async function appInterface(tools) {
     await see('执行结果', 40)
     await see('✓ 连通 1')
   })
+}
+async function checkAppBackups({
+  step,
+  tools,
+  runtime,
+  tokenFile,
+  evaluate,
+  find,
+  until,
+  see,
+  click,
+  fill,
+}) {
   await step('App 界面：新增计划、立即备份、恢复验证与恢复新库', () =>
     tools.withDatabase(async (info, password) => {
       const name = '计划验证'
@@ -336,7 +383,20 @@ export async function appInterface(tools) {
       tools.checkCopy(info.port)
     }),
   )
-
+}
+async function checkAppShutdown({
+  step,
+  open,
+  fill,
+  click,
+  see,
+  until,
+  evaluate,
+  sleep,
+  runtime,
+  tokenFile,
+  child,
+}) {
   await step('App 界面：停止服务的确认与取消', async () => {
     await open('网卡流量')
     await fill('/seconds', 120)
@@ -359,7 +419,6 @@ export async function appInterface(tools) {
   })
   await step('App 界面：启动失败的提示与重试', async () => {
     if (process.platform === 'win32') return ['跳过', '仅适用于 macOS 和 Linux']
-    // 令牌文件权限过宽时服务拒绝启动。
     chmodSync(tokenFile, 0o644)
     await click('启动服务')
     await see('服务未能启动', 40)

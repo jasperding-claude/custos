@@ -1,4 +1,3 @@
-//! 只操作本次登录实际匹配的账号。预览和执行均重新检查实例与认证方式。
 use super::{
     Db, Fault, Result,
     client::{QUERY, text},
@@ -24,24 +23,7 @@ async fn policy(db: &mut Db) -> Result<String> {
 }
 
 pub async fn run(ctx: &Context, db: &mut Db, name: &str, input: &Value) -> Result {
-    if db.maria || db.number < (5, 7, 6) {
-        return Err(Fault::new("unsupported", "仅支持 MySQL 5.7.6 及以上版本"));
-    }
-    let dual = db.number >= (8, 0, 14);
-    let discard = name.starts_with("discard_");
-    let retain = input["retain"] == true;
-    if (discard || retain) && !dual {
-        return Err(Fault::new(
-            "unsupported",
-            "双密码需要 MySQL 8.0.14 或更高版本",
-        ));
-    }
-    if db.one("SELECT @@GLOBAL.read_only").await?.as_deref() != Some("0") {
-        return Err(Fault::new(
-            "read_only",
-            "实例只读，请在可写主库修改，勿在只读从库执行",
-        ));
-    }
+    let (discard, retain, dual) = check_support(db, name, input).await?;
     let account = db
         .one("SELECT CURRENT_USER()")
         .await?
@@ -50,60 +32,12 @@ pub async fn run(ctx: &Context, db: &mut Db, name: &str, input: &Value) -> Resul
         .connection()
         .and_then(|c| c.config["user"].as_str())
         .ok_or_else(|| Fault::new("invalid_input", "缺少用户名"))?;
-    let mut accounts = vec![];
-    let mut auth = None;
-    match db
-        .rows(
-            "SELECT CONCAT(User,'@',Host),plugin FROM mysql.user WHERE BINARY User=? ORDER BY Host",
-            (user,),
-            QUERY,
-        )
-        .await
-    {
-        Ok(rows) => {
-            for row in rows {
-                if let Some(id) = text(&row, 0) {
-                    if id == account {
-                        auth = text(&row, 1)
-                    }
-                    accounts.push(id);
-                }
-            }
-        }
-        Err(e) if e.denied() => {
-            accounts.push("无权查看".to_owned());
-            // 返回值可能包含认证哈希，只提取认证插件名。跟踪仅记录固定查询。
-            let rows = db
-                .rows("SHOW CREATE USER CURRENT_USER()", (), QUERY)
-                .await?;
-            auth = rows.first().and_then(|r| text(r, 0)).and_then(|ddl| {
-                let (_, tail) = ddl.rsplit_once(" IDENTIFIED WITH ")?;
-                Some(
-                    tail.split_ascii_whitespace()
-                        .next()?
-                        .trim_matches(['\'', '`'])
-                        .to_owned(),
-                )
-            });
-        }
-        Err(e) => return Err(e),
-    }
-    let plugin = match auth.as_deref() {
-        Some("mysql_native_password") => "mysql_native_password",
-        Some("caching_sha2_password") => "caching_sha2_password",
-        _ => {
-            return Err(Fault::new(
-                "account",
-                "无法核实当前账号或认证方式不受支持，已停止",
-            ));
-        }
-    };
+    let (accounts, plugin) = account_plugin(db, user, &account).await?;
     let suffix = if retain {
         " RETAIN CURRENT PASSWORD"
     } else {
         ""
     };
-    // 显式 WITH 即使指定原插件也要求 CREATE USER。省略时沿用账号原认证方式。
     let prefix = "ALTER USER CURRENT_USER() IDENTIFIED BY ";
     const DISCARD: &str = "ALTER USER CURRENT_USER() DISCARD OLD PASSWORD";
     let rules = policy(db).await?;
@@ -167,7 +101,6 @@ pub async fn run(ctx: &Context, db: &mut Db, name: &str, input: &Value) -> Resul
         .map(|v| v.expose().as_str())
         .filter(|p| !p.is_empty() && !p.contains('\0'))
         .ok_or_else(|| Fault::new("invalid_input", "缺少有效的暂存密码"))?;
-    // 固定字面量规则，反斜杠保持原样，单引号加倍。密码语句不经查询跟踪。
     db.rows("SET SESSION sql_mode='NO_BACKSLASH_ESCAPES'", (), QUERY)
         .await?;
     let statement = |current: Option<&str>| {
@@ -205,4 +138,83 @@ fn literal(sql: &mut String, value: &str) {
         sql.push(ch);
     }
     sql.push('\'');
+}
+
+async fn account_plugin(
+    db: &mut Db,
+    user: &str,
+    account: &str,
+) -> Result<(Vec<String>, &'static str)> {
+    let mut accounts = vec![];
+    let mut auth = None;
+    match db
+        .rows(
+            "SELECT CONCAT(User,'@',Host),plugin FROM mysql.user WHERE BINARY User=? ORDER BY Host",
+            (user,),
+            QUERY,
+        )
+        .await
+    {
+        Ok(rows) => {
+            for row in rows {
+                if let Some(id) = text(&row, 0) {
+                    if id == account {
+                        auth = text(&row, 1)
+                    }
+                    accounts.push(id);
+                }
+            }
+        }
+        Err(e) if e.denied() => {
+            accounts.push("无权查看".to_owned());
+            let rows = db
+                .rows("SHOW CREATE USER CURRENT_USER()", (), QUERY)
+                .await?;
+            auth = rows.first().and_then(|r| text(r, 0)).and_then(|ddl| {
+                let (_, tail) = ddl.rsplit_once(" IDENTIFIED WITH ")?;
+                Some(
+                    tail.split_ascii_whitespace()
+                        .next()?
+                        .trim_matches(['\'', '`'])
+                        .to_owned(),
+                )
+            });
+        }
+        Err(e) => return Err(e),
+    }
+    let plugin = match auth.as_deref() {
+        Some("mysql_native_password") => "mysql_native_password",
+        Some("caching_sha2_password") => "caching_sha2_password",
+        _ => {
+            return Err(Fault::new(
+                "account",
+                "无法核实当前账号或认证方式不受支持，已停止",
+            ));
+        }
+    };
+
+    Ok((accounts, plugin))
+}
+
+async fn check_support(db: &mut Db, name: &str, input: &Value) -> Result<(bool, bool, bool)> {
+    if db.maria || db.number < (5, 7, 6) {
+        return Err(Fault::new("unsupported", "仅支持 MySQL 5.7.6 及以上版本"));
+    }
+    let dual = db.number >= (8, 0, 14);
+    let discard = name.starts_with("discard_");
+    let retain = input["retain"] == true;
+    if (discard || retain) && !dual {
+        return Err(Fault::new(
+            "unsupported",
+            "双密码需要 MySQL 8.0.14 或更高版本",
+        ));
+    }
+    if db.one("SELECT @@GLOBAL.read_only").await?.as_deref() != Some("0") {
+        return Err(Fault::new(
+            "read_only",
+            "实例只读，请在可写主库修改，勿在只读从库执行",
+        ));
+    }
+
+    Ok((discard, retain, dual))
 }

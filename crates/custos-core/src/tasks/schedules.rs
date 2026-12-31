@@ -1,17 +1,12 @@
-//! 定时任务。触发记录、任务与下次执行时间在同一事务中写入，中断后不重复也不遗漏。
 use super::*;
 use cron::Cron;
 use jiff::{Timestamp, tz::TimeZone};
 use sqlx::{Connection as _, Row, SqliteConnection, sqlite::SqliteRow};
 
 const MINUTE: i64 = 60_000;
-/// 晚于计划时刻不超过此值，视为准时。
 const GRACE: i64 = 2 * MINUTE;
-/// 只补最近一天内错过的执行。
 const CATCH_UP: i64 = 24 * 60 * MINUTE;
-/// 墙钟与单调钟的差值变化超过此值，视为系统时间被调整或刚从睡眠恢复。
 const DRIFT: i64 = 30_000;
-/// 最长检查间隔。没有到期的计划时只读取时钟。
 const CHECK: Duration = Duration::from_secs(20);
 
 #[derive(serde::Deserialize)]
@@ -21,7 +16,6 @@ pub struct ScheduleInput {
     pub connection_id: Option<i64>,
     pub input: Value,
     pub cron: String,
-    /// 缺省为本机时区。
     pub zone: Option<String>,
     pub enabled: bool,
     #[serde(default)]
@@ -53,9 +47,7 @@ pub struct Schedule {
     pub keep_count: Option<i64>,
     pub keep_days: Option<i64>,
     pub next_at: Option<i64>,
-    /// 需要用户处理，处理前不再执行。
     pub problem: Option<Problem>,
-    /// 连续失败的次数。
     pub failures: i64,
     pub version: i64,
     pub created_at: i64,
@@ -72,7 +64,6 @@ pub struct ScheduleRun {
     pub until_at: Option<i64>,
     pub created_at: i64,
     pub task_id: Option<i64>,
-    /// 任务的状态。
     pub state: Option<String>,
     pub detail: Option<String>,
 }
@@ -101,7 +92,6 @@ pub(super) struct Values {
     keep_days: Option<i64>,
 }
 
-/// 可由用户修正的问题。以枚举表示，存储与接口使用其标识。
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Code {
     PluginMissing,
@@ -138,7 +128,6 @@ impl Code {
         let found = Self::ALL.iter().map(|c| c.describe()).find(|d| d.0 == id);
         found.map_or("该计划需要处理", |d| d.1)
     }
-    /// 其余错误与计划本身无关。
     fn of(e: &TaskError) -> Option<Self> {
         Some(match e {
             TaskError::Unknown => Self::PluginMissing,
@@ -221,14 +210,13 @@ fn read(r: &SqliteRow) -> Result<Schedule> {
 }
 
 async fn load(db: &mut SqliteConnection, id: i64) -> Result<Schedule> {
-    let row = sqlx::query(&format!("{SELECT} WHERE s.id=?"))
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT} WHERE s.id=?")))
         .bind(id)
         .fetch_optional(db)
         .await?;
     read(&row.ok_or(TaskError::ScheduleNotFound)?)
 }
 
-/// 时间规则与时区。
 struct Rule(Cron, TimeZone);
 impl Rule {
     fn new(cron: &str, zone: &str) -> Result<Self> {
@@ -243,7 +231,6 @@ impl Rule {
         self.0.after(from, &self.1).map(|t| t.as_millisecond())
     }
 
-    /// 晚于 `from` 且尚无记录的首个时刻。
     async fn free(&self, db: &mut SqliteConnection, id: i64, from: i64) -> Result<Option<i64>> {
         let mut from = from;
         while let Some(at) = self.after(from) {
@@ -262,10 +249,8 @@ impl Rule {
         Ok(None)
     }
 
-    /// 从已到期的时刻 `first` 起，不晚于 `now` 的最后一次及其前一次。
     fn latest(&self, first: i64, now: i64) -> (i64, Option<i64>) {
         let (mut last, mut previous) = (first, None);
-        // 更早的不会补跑，跳过以免逐个计算。
         let mut from = first.max(now - CATCH_UP - 60 * MINUTE);
         while let Some(at) = self.after(from).filter(|t| *t <= now) {
             previous = Some(last);
@@ -418,9 +403,9 @@ impl Store {
     }
 
     async fn enabled(&mut self) -> Result<Vec<Schedule>> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "{SELECT} WHERE s.enabled AND c.rotation_task IS NULL ORDER BY s.id"
-        ))
+        )))
         .fetch_all(&mut self.db)
         .await?;
         rows.iter().map(read).collect()
@@ -430,7 +415,10 @@ impl Store {
         let sql = format!(
             "{SELECT} WHERE c.rotation_task IS NULL AND s.next_at<=? ORDER BY s.next_at,s.id"
         );
-        let rows = sqlx::query(&sql).bind(now).fetch_all(&mut self.db).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(now)
+            .fetch_all(&mut self.db)
+            .await?;
         rows.iter().map(read).collect()
     }
 
@@ -440,7 +428,6 @@ impl Store {
             .await?)
     }
 
-    /// 更新问题标记。没有变化时不写入。
     async fn mark(&mut self, s: &Schedule, code: Option<Code>, now: i64) -> Result<()> {
         if s.problem.as_ref().map(|p| p.code.as_str()) == code.map(|c| c.describe().0)
             && (code.is_some() || s.next_at.is_some())
@@ -466,7 +453,6 @@ impl Store {
         Ok(())
     }
 
-    /// 系统时间回拨后，原来的下次执行时间可能过晚，重新计算。
     async fn realign(&mut self, now: i64) -> Result<()> {
         for s in self.enabled().await? {
             let Some(next) = s.next_at.filter(|t| *t > now) else {
@@ -489,7 +475,6 @@ impl Store {
         Ok(())
     }
 
-    /// 处理一个到期的计划，返回是否新建了任务。
     async fn fire(
         &mut self,
         s: &Schedule,
@@ -517,7 +502,6 @@ impl Store {
             "catch_up"
         };
         let runs = late <= GRACE || (s.catch_up && late <= CATCH_UP);
-        // 错过的合并为一条记录。补跑时一并说明，不另记。
         let missed = |until: i64| Entry {
             kind: "scheduled",
             outcome: "missed",
@@ -548,7 +532,6 @@ impl Store {
             } else {
                 let placed = match ready {
                     Ok(submission) => {
-                        // 嵌套事务，核对失败时只撤销任务。
                         let mut inner = tx.begin().await?;
                         match Self::place(&mut inner, clock, submission, None).await {
                             Ok(task) => {
@@ -596,7 +579,6 @@ impl Store {
         Ok(started)
     }
 
-    /// 由用户立即执行一次，不影响下次执行时间。
     async fn fire_now(&mut self, id: i64, submission: &Submission) -> Result<Task> {
         let clock = self.clock.clone();
         let now = clock().0;
@@ -620,7 +602,6 @@ impl Store {
         Ok(task)
     }
 
-    /// 任务结束时更新连续失败的次数。用户取消的不计入。
     pub(super) async fn tally(db: &mut SqliteConnection, task: i64, state: &str) -> Result<()> {
         if state == "cancelled" {
             return Ok(());
@@ -636,7 +617,6 @@ impl Store {
         Ok(())
     }
 
-    /// 该任务所属计划中已过期的备份。最近一次有效的备份始终保留。
     pub(super) async fn expired(&mut self, task: i64) -> Result<Vec<Backup>> {
         let now = (self.clock)().0;
         let rule: Option<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
@@ -648,7 +628,6 @@ impl Store {
         let Some((schedule, count, days)) = rule.filter(|r| r.1.is_some() || r.2.is_some()) else {
             return Ok(vec![]);
         };
-        // 校验失败的不计入份数，也不自动删除，留待用户处理。
         let rows: Vec<(i64, i64, bool, bool)> = sqlx::query_as(
             "SELECT b.id,b.created_at,b.locked,b.deleting FROM backups b JOIN tasks t ON t.id=b.id
              WHERE t.schedule_id=? AND b.verified ORDER BY b.id DESC",
@@ -667,14 +646,12 @@ impl Store {
                     continue;
                 }
             }
-            // 上次删除中断的继续完成。
             result.push(Backup::get(&mut self.db, id).await?);
         }
         Ok(result)
     }
 }
 
-/// 按清单与输入定义生成任务，不涉及数据库。
 async fn prepare(host: &PluginHost, s: &Schedule) -> Result<Submission> {
     let action = permitted(host, &s.plugin, &s.action, s.connection_id)?;
     let (version, params) = checked(host, &s.plugin, &s.action, s.input.clone()).await?;
@@ -698,7 +675,6 @@ async fn prepare(host: &PluginHost, s: &Schedule) -> Result<Submission> {
     })
 }
 
-/// 危险动作须由人预览并确认，不能定时执行。
 fn permitted<'a>(
     host: &'a PluginHost,
     plugin: &str,
@@ -718,7 +694,6 @@ fn permitted<'a>(
     Ok(found)
 }
 
-/// 调度的进度，仅由写入者使用。
 pub(super) struct Timer {
     last: (i64, i64),
     pub at: tokio::time::Instant,
@@ -726,7 +701,6 @@ pub(super) struct Timer {
 
 type Step<'a, T> = std::pin::Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
-/// 装箱以固定生命周期，否则编译器无法推断整个写入循环为 Send。
 impl Runner {
     pub(super) fn begin_schedules(&mut self) -> Step<'_, Timer> {
         Box::pin(self.begin_schedules_inner())
@@ -745,7 +719,6 @@ impl Runner {
 impl Runner {
     async fn begin_schedules_inner(&mut self) -> Result<Timer> {
         let (now, mono) = (self.store.clock)();
-        // 插件可能在停机期间升级、移除或恢复。
         for s in self.persist(async move |db| db.enabled().await).await? {
             let code = match prepare(&self.host, &s).await {
                 Ok(sub) => {
@@ -770,7 +743,6 @@ impl Runner {
         })
     }
 
-    /// 执行到期的计划，返回是否新建了任务。
     async fn tick_inner(&mut self, timer: &mut Timer) -> Result<bool> {
         let (now, mono) = (self.store.clock)();
         let shift = (now - timer.last.0) - (mono - timer.last.1);
@@ -793,7 +765,6 @@ impl Runner {
         Ok(started)
     }
 
-    /// 确定下次检查的时间。
     async fn reset(&mut self, timer: &mut Timer) -> Result<()> {
         let next = self.persist(async move |db| db.next_due().await).await?;
         let now = (self.store.clock)().0;
@@ -813,7 +784,6 @@ impl Runner {
         self.store.fire_now(id, &submission).await
     }
 
-    /// 新备份成功后清理同一计划的旧备份。失败时留待下次，不影响备份的结果。
     async fn expire_inner(&mut self, task: i64) -> Result<()> {
         let old = self.persist(async move |db| db.expired(task).await).await?;
         if !old.is_empty() {
@@ -830,7 +800,7 @@ impl Runner {
 
 impl TaskEngine {
     pub async fn schedules(&self) -> Result<Vec<Schedule>> {
-        let rows = sqlx::query(&format!("{SELECT} ORDER BY s.name"))
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT} ORDER BY s.name")))
             .fetch_all(&self.readers)
             .await?;
         rows.iter().map(read).collect()
@@ -870,7 +840,6 @@ impl TaskEngine {
         }))
     }
 
-    /// 输入以明文持久化，请勿传入敏感值。
     pub async fn create_schedule(
         &self,
         plugin: &str,
@@ -882,7 +851,6 @@ impl TaskEngine {
             .await
     }
 
-    /// 插件与动作不可更改，以免清理规则作用于不同性质的备份。
     pub async fn update_schedule(
         &self,
         id: i64,
@@ -911,7 +879,6 @@ impl TaskEngine {
         self.submit(Request::RunSchedule(id, tx), rx).await?
     }
 
-    /// 按编号倒序。计划删除后仍可查看。
     pub async fn schedule_runs(
         &self,
         id: i64,
@@ -929,7 +896,6 @@ impl TaskEngine {
         .fetch_all(&self.readers)
         .await?;
         if rows.is_empty() && before.is_none() {
-            // 区分没有执行过与不存在。
             self.schedule(id).await?;
         }
         rows.iter().map(run).collect()

@@ -1,4 +1,3 @@
-//! 按用户画好的网络图逐条验证连通性，并对不通的连线给出断点推测。
 use super::*;
 use discover::Progress;
 use futures_util::{StreamExt, stream};
@@ -11,16 +10,12 @@ use std::{
 
 const MAX_CHECKS: usize = 256;
 const CONCURRENCY: usize = 64;
-/// 最多对多少个不通的地址做路由追踪。同一处断点通常影响多条连线。
 const MAX_TRACES: usize = 5;
-// 为诊断和汇总预留时间，保证总时限前给出结果。
-/// 带宽测试依次进行，避免互相影响，因此限制数量。
 const MAX_BANDWIDTH: usize = 10;
 const BANDWIDTH_SECONDS: u64 = 5;
 const PROBE_LIMIT: Duration = Duration::from_secs(600);
 const TRACE_END: Duration = Duration::from_secs(640);
 
-/// 一条需要实测的连线。`port` 为空时只检查 ICMP。
 #[derive(Debug, PartialEq)]
 struct Check {
     index: usize,
@@ -30,7 +25,6 @@ struct Check {
     bandwidth: Option<Bandwidth>,
 }
 
-/// 对端 iperf3 服务的端口，以及上下行均须达到的速度。
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Bandwidth {
     port: u16,
@@ -49,7 +43,6 @@ impl Bandwidth {
         }))
     }
 
-    /// 低于要求的原因，达到要求时为空。
     fn shortfall(self, up: f64, down: f64) -> Option<String> {
         let min = self.min?;
         let slow: Vec<_> = [("上行", up), ("下行", down)]
@@ -65,7 +58,6 @@ fn reject(message: impl AsRef<str>) -> RpcError {
     error(code::INVALID_PARAMS, message.as_ref())
 }
 
-/// 检查网络图是否自洽，返回源端为本机、可以实测的连线。
 fn plan(graph: &Value, own: &HashSet<IpAddr>) -> Result<Vec<Check>> {
     let nodes = graph["nodes"].as_array().ok_or_else(invalid)?;
     let edges = graph["edges"].as_array().ok_or_else(invalid)?;
@@ -158,7 +150,6 @@ fn plan(graph: &Value, own: &HashSet<IpAddr>) -> Result<Vec<Check>> {
     Ok(checks)
 }
 
-/// 用户标为本机，或地址就是本机地址。
 fn is_local(node: &Value, own: &HashSet<IpAddr>) -> bool {
     node["kind"] == "local"
         || node["address"]
@@ -187,31 +178,11 @@ pub async fn topology(task: &Task, v: &Value) -> Result {
     let mut graph = v["topology"].clone();
     let checks = plan(&graph, &own)?;
     let planned = checks.len();
-    let waves = checks.len().div_ceil(CONCURRENCY) as u32;
-    let each = match duration {
-        Some(duration) => {
-            if opt.interval < Duration::from_millis(100) {
-                return Err(reject("按时长探测时，间隔不能小于 100 毫秒"));
-            }
-            opt.count = u64::MAX;
-            duration + limit
-        }
-        None => (limit + opt.interval) * opt.count as u32,
-    } + Duration::from_secs(5);
-    let measured = checks.iter().filter(|c| c.bandwidth.is_some()).count() as u64;
-    let longest = each * waves + Duration::from_secs(measured * (2 * BANDWIDTH_SECONDS + 2));
-    if longest > PROBE_LIMIT {
-        return Err(reject(format!(
-            "最长可能需要 {} 秒，超过 {} 秒的上限，请减少连线、次数、时长或单次超时",
-            longest.as_secs(),
-            PROBE_LIMIT.as_secs()
-        )));
-    }
+    check_duration(&checks, &mut opt, duration, limit)?;
 
     let total = graph["edges"].as_array().map_or(0, Vec::len);
     let mut notes = vec![];
     for node in graph["nodes"].as_array().into_iter().flatten() {
-        // 图可能是在另一台机器上画的，此时结果代表当前机器，须提醒用户。
         if node["kind"] == "local"
             && let Some(address) = node["address"].as_str().filter(|a| !a.is_empty())
             && address.parse().is_ok_and(|ip| !own.contains(&ip))
@@ -321,7 +292,6 @@ fn describe(status: &str) -> &'static str {
     }
 }
 
-/// 把结果写回原图，保留节点位置等其他字段，返回各状态的数量。
 fn apply(graph: &mut Value, results: &BTreeMap<usize, (Check, Value)>) -> Value {
     let mut summary = json!({"ok":0,"unstable":0,"failed":0,"unverified":0});
     let edges = graph["edges"].as_array_mut();
@@ -343,13 +313,11 @@ fn apply(graph: &mut Value, results: &BTreeMap<usize, (Check, Value)>) -> Value 
         }
         edge["status"] = json!(status);
         edge["message"] = message;
-        // 覆盖上一次的指标，未探测时不能留下旧数据。
         edge["metrics"] = metrics;
     }
     summary
 }
 
-/// 用对端的 iperf3 服务测量带宽，结果合并到该连线。
 async fn measure(task: &Task, check: &Check, wanted: Bandwidth, row: &mut Value) {
     let label = &check.label;
     let plan = bandwidth::Plan {
@@ -388,7 +356,6 @@ async fn measure(task: &Task, check: &Check, wanted: Bandwidth, row: &mut Value)
         }
     }
     let message = match problem {
-        // 有带宽要求却没有测到，不能当作满足要求。
         Some(why) => {
             row["status"] = json!("unverified");
             Some(format!("已连通，但带宽未能测量：{why}"))
@@ -414,7 +381,6 @@ async fn measure(task: &Task, check: &Check, wanted: Bandwidth, row: &mut Value)
     }
 }
 
-/// 没有端口的连线只能检查 ICMP。无响应不能断定不通，标为未验证。
 async fn echo(
     task: &Task,
     limiter: &Limiter,
@@ -462,7 +428,6 @@ async fn echo(
     opt.counted(sent).metrics(&samples)
 }
 
-/// 推测不通的原因。同一地址只诊断一次。
 struct Doctor<'a> {
     task: &'a Task,
     limiter: &'a Limiter,
@@ -529,7 +494,6 @@ impl Doctor<'_> {
         } else {
             None
         };
-        // 设备常对路由追踪限速或不回应，没有任何一跳响应时单独检查网关。
         let silent = hops
             .as_ref()
             .is_some_and(|hops| hops.iter().all(|h| h.address.is_none()));
@@ -537,7 +501,6 @@ impl Doctor<'_> {
         breakpoint(ip, reason, hops.as_deref(), gateway)
     }
 
-    /// 本机网关及其是否有响应。
     async fn gateway(&self) -> Option<(std::net::Ipv4Addr, bool)> {
         let routes = platform::routing(&self.task.commands).await.ok()?;
         let gateway = routes
@@ -557,7 +520,6 @@ impl Doctor<'_> {
         Some((gateway, answered))
     }
 
-    /// 主机存在的证据：ICMP、其他常用端口或邻居表。
     async fn alive(&self, ip: std::net::Ipv4Addr) -> Option<String> {
         let wait = Duration::from_secs(1);
         let reply = scan::sweep(self.limiter, &[ip], wait, |_, _, _| async {}).await;
@@ -579,7 +541,6 @@ impl Doctor<'_> {
     }
 }
 
-/// 由路由追踪推测断点。
 fn breakpoint(
     ip: IpAddr,
     reason: &str,
@@ -613,6 +574,36 @@ fn breakpoint(
     }
 }
 
+fn check_duration(
+    checks: &[Check],
+    opt: &mut probe::Options,
+    duration: Option<Duration>,
+    limit: Duration,
+) -> Result<()> {
+    let waves = checks.len().div_ceil(CONCURRENCY) as u32;
+    let each = match duration {
+        Some(duration) => {
+            if opt.interval < Duration::from_millis(100) {
+                return Err(reject("按时长探测时，间隔不能小于 100 毫秒"));
+            }
+            opt.count = u64::MAX;
+            duration + limit
+        }
+        None => (limit + opt.interval) * opt.count as u32,
+    } + Duration::from_secs(5);
+    let measured = checks.iter().filter(|c| c.bandwidth.is_some()).count() as u64;
+    let longest = each * waves + Duration::from_secs(measured * (2 * BANDWIDTH_SECONDS + 2));
+    if longest > PROBE_LIMIT {
+        return Err(reject(format!(
+            "最长可能需要 {} 秒，超过 {} 秒的上限，请减少连线、次数、时长或单次超时",
+            longest.as_secs(),
+            PROBE_LIMIT.as_secs()
+        )));
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,7 +633,6 @@ mod tests {
         let labels: Vec<_> = checks.iter().map(|c| c.label.as_str()).collect();
         assert_eq!(labels, ["本机 → 数据库:5432", "本机 → mq"]);
         assert_eq!((checks[1].index, checks[1].port), (2, None));
-        // 地址就是本机的节点也视为本机。
         let own = [IpAddr::from([10, 0, 0, 8])].into();
         assert_eq!(plan(&graph(), &own).map(|c| c.len()).ok(), Some(3));
     }
@@ -713,7 +703,6 @@ mod tests {
             g["edges"][0]["metrics"],
             json!({"loss_percent":25.0,"avg_ms":2.0})
         );
-        // 其他机器之间的连线不能沿用旧结果。
         assert_eq!(g["edges"][1]["status"], "unverified");
         assert_eq!(g["edges"][1]["metrics"], json!({}));
         assert!(

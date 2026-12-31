@@ -5,9 +5,7 @@ import { overlay, mac } from './workspace'
 import App from './App.vue'
 const status = shallowRef<Status>(),
   error = shallowRef<Failure>(),
-  // 停止由用户主动发起，此后不自动启动。
   phase = ref<'starting' | 'running' | 'stopped' | 'failed'>('starting'),
-  // 停止或重启期间保留当前页面，取消时不丢失正在填写的内容。
   busy = ref(false)
 const outdated = computed(
   () => status.value?.running && status.value.version !== status.value.expected,
@@ -24,7 +22,6 @@ async function start() {
   }
 }
 void start()
-// 服务页尚未挂载工作区，仍需阻止窗口关闭与页面重载。
 function protect(e: KeyboardEvent) {
   if (
     phase.value !== 'running' &&
@@ -56,7 +53,6 @@ async function change(kind: 'stop' | 'restart', confirmed = false) {
       await nextTick()
       prompt.value?.showModal()
     } else {
-      // 以实际状态为准：停止失败时服务可能仍在运行。
       status.value = await service.status().catch(() => undefined)
       phase.value = status.value?.running ? 'running' : 'failed'
     }

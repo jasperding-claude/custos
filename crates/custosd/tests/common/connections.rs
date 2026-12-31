@@ -17,7 +17,6 @@ fn scan(bytes: &[u8]) -> Result {
 }
 
 impl Server {
-    // 直接读取 HTTP/1.0 的完整响应，先扫描原始字节，再解析 JSON。
     async fn checked(&self, method: &str, path: &str, body: Value, status: u16) -> Result<Value> {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).await?;
         let data = if body.is_null() {
@@ -88,7 +87,6 @@ impl Server {
 
 #[tokio::test]
 async fn credentials_through_http() -> Result {
-    // 正对照：若故意泄漏，明文和带转义的 JSON 都必须触发扫描器。
     assert!(scan(PASSWORD.as_bytes()).is_err());
     assert!(scan(&serde_json::to_vec(&json!({"message":PASSWORD}))?).is_err());
     let tmp = tempfile::tempdir()?;
@@ -120,213 +118,13 @@ async fn exercise(data: &Path) -> Result {
     let new = json!({"environment":"production","plugin":"custos.echo","name":"local","config":{"host":"first"},"secrets":{"password":PASSWORD,"token":TOKEN}});
     let task = |mode: &str| json!({"plugin":"custos.echo","action":"test_connection","connection_id":1,"input":{"mode":mode}});
     let edit = |version: i64, secrets: Value| json!({"environment":"test","version":version,"name":"updated","config":{"host":"second"},"secrets":secrets});
-    let plugin = s.checked("GET", "plugins", Value::Null, 200).await?;
-    assert_eq!(
-        plugin["plugins"][0]["connection"]["schema"]["properties"]["password"]["writeOnly"],
-        true
-    );
-    for (field, value, status) in [
-        ("config", json!({"host":"ok","password":PASSWORD}), 422),
-        ("config", json!({}), 422),
-        ("secrets", json!({"host":PASSWORD,"password":PASSWORD}), 422),
-        ("secrets", json!({"password":[PASSWORD]}), 422),
-        ("secrets", json!({}), 422),
-        ("plugin", json!("absent"), 404),
-        ("environment", json!("staging"), 422),
-    ] {
-        let mut invalid = new.clone();
-        invalid[field] = value;
-        s.checked("POST", "connections", invalid, status).await?;
-    }
-    let mut legacy = new.clone();
-    legacy
-        .as_object_mut()
-        .ok_or("object")?
-        .remove("environment");
-    let missing = s
-        .checked("POST", "connections", legacy.clone(), 422)
-        .await?;
-    assert_eq!(missing["error"]["path"], "/environment");
-    s.checked("POST", "connections/test", legacy, 201).await?;
-    assert_eq!(s.wait_task(1, "succeeded").await?["input"], json!({}));
-    assert!(!data.join("master.key").exists());
-    let saved = s.checked("POST", "connections", new.clone(), 201).await?;
-    assert_eq!(plugin["plugins"][0]["views"][0]["refresh"], 5);
-    for (view, input, status) in [
-        ("live", json!({}), 200),
-        ("live", json!({"mode":"fail"}), 502),
-        ("live", json!({"mode":"invalid"}), 422),
-        ("test_connection", json!({}), 404),
-        ("hang", json!({}), 404),
-    ] {
-        let reply = s
-            .checked(
-                "POST",
-                &format!("views/custos.echo/{view}"),
-                json!({"connection_id":1,"input":input}),
-                status,
-            )
-            .await?;
-        if status == 200 {
-            assert_eq!(reply["output"]["text"], "first");
-            assert_eq!(reply["events"][0]["kind"], "log");
-            assert_eq!(reply["events"][1]["payload"]["message"], "Connected");
-        }
-    }
-    let mut another = new.clone();
-    another["name"] = json!("  local  ");
-    let conflict = s
-        .checked("POST", "connections", another.clone(), 409)
-        .await?;
-    assert_eq!(conflict["error"]["code"], "connection_exists");
-    another["name"] = json!("updated");
-    s.checked("POST", "connections", another, 201).await?;
-    let conflict = s
-        .checked("PUT", "connections/1", edit(1, json!({})), 409)
-        .await?;
-    assert_eq!(conflict["error"]["code"], "connection_exists");
-    s.checked("DELETE", "connections/2?version=1", Value::Null, 204)
-        .await?;
-    assert_eq!(saved["secrets"], json!(["password", "token"]));
-    let list = s.checked("GET", "connections", Value::Null, 200).await?;
-    assert_eq!(list["items"][0]["environment"], "production");
-    let mut legacy = edit(1, json!({}));
-    legacy
-        .as_object_mut()
-        .ok_or("object")?
-        .remove("environment");
-    let missing = s.checked("PUT", "connections/1", legacy, 422).await?;
-    assert_eq!(missing["error"]["path"], "/environment");
-    s.checked(
-        "PUT",
-        "connections/1",
-        edit(1, json!({"password":null})),
-        422,
-    )
-    .await?;
-    s.checked("PUT", "connections/1", edit(1, json!({"token":null})), 200)
-        .await?;
-    s.checked("PUT", "connections/1", edit(1, json!({})), 409)
-        .await?;
-    s.checked("DELETE", "connections/1?version=1", Value::Null, 409)
-        .await?;
-    let c = s.checked("GET", "connections/1", Value::Null, 200).await?;
-    assert_eq!(c["secrets"], json!(["password"]));
-    assert_eq!(c["environment"], "test");
-    s.checked(
-        "PUT",
-        "connections/1",
-        edit(2, json!({"password":REPLACEMENT})),
-        200,
-    )
-    .await?;
-    s.checked("POST", "connections/1/test", json!({}), 201)
-        .await?;
-    assert_eq!(
-        s.wait_task(2, "succeeded").await?["result"]["text"],
-        "second"
-    );
-    s.checked("POST", "tasks", task("fail"), 201).await?;
-    assert_eq!(s.wait_task(3, "failed").await?["error_code"], "-32003");
-    s.checked("POST", "tasks", task("wait"), 201).await?;
-    loop {
-        let events = s.checked("GET", "tasks/4/events", Value::Null, 200).await?;
-        if events["items"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|v| v["kind"] == "progress"))
-        {
-            break;
-        }
-    }
-    let blocked = s
-        .checked("DELETE", "connections/1?version=3", Value::Null, 409)
-        .await?;
-    assert_eq!(blocked["error"]["tasks"], json!([4]));
-    s.checked("POST", "tasks/4/cancel", json!({}), 202).await?;
-    s.wait_task(4, "cancelled").await?;
-    s.checked("GET", "tasks", Value::Null, 200).await?;
-    // 首个任务测试的是未保存的连接，不属于连接 1。
-    let mine = s
-        .checked("GET", "tasks?connection_id=1", Value::Null, 200)
-        .await?;
-    let ids: Vec<_> = mine["items"]
-        .as_array()
-        .ok_or("items")?
-        .iter()
-        .map(|t| t["id"].clone())
-        .collect();
-    assert_eq!(ids, [4, 3, 2]);
-    let c = s.checked("GET", "connections/1", Value::Null, 200).await?;
-    assert_eq!(c["last_test"]["task_id"], 4);
-    assert_eq!(c["last_test"]["state"], "cancelled");
-    assert_eq!(c["last_test"]["current"], true);
-    let mut preset =
-        json!({"name":"p","plugin":"custos.echo","action":"test_connection","input":{}});
-    s.checked("POST", "presets", preset.clone(), 201).await?;
-    s.checked("POST", "presets/1/run", json!({}), 422).await?;
-    preset["connection_id"] = json!(1);
-    preset["version"] = json!(1);
-    s.checked("PUT", "presets/1", preset, 200).await?;
-    let mut change = json!({"version":2,"name":"renamed","input":{}});
-    let kept = s.checked("PUT", "presets/1", change.clone(), 200).await?;
-    assert_eq!(kept["connection_id"], 1);
-    s.checked("GET", "presets", Value::Null, 200).await?;
-    s.checked("GET", "presets/1", Value::Null, 200).await?;
-    s.checked("POST", "presets/1/run", json!({}), 201).await?;
-    assert_eq!(s.wait_task(5, "succeeded").await?["connection_id"], 1);
-    let blocked = s
-        .checked("DELETE", "connections/1?version=3", Value::Null, 409)
-        .await?;
-    assert_eq!(blocked["error"]["presets"], json!([1]));
-    change["connection_id"] = Value::Null;
-    change["version"] = json!(3);
-    let unbound = s.checked("PUT", "presets/1", change, 200).await?;
-    assert!(unbound["connection_id"].is_null());
-    s.checked("POST", "presets/1/run", json!({}), 422).await?;
-    let mut draft = json!({"id":1,"name":"draft","plugin":"custos.echo","config":{"host":"preview"},"secrets":{"token":TOKEN}});
-    s.checked("POST", "connections/test", draft.clone(), 201)
-        .await?;
-    let result = s.wait_task(6, "succeeded").await?;
-    assert_eq!(result["result"]["text"], "preview");
-    assert!(result["connection_id"].is_null());
-    draft["secrets"]["password"] = Value::Null;
-    s.checked("POST", "connections/test", draft, 422).await?;
-    let unchanged = s.checked("GET", "connections/1", Value::Null, 200).await?;
-    assert_eq!(unchanged["config"]["host"], "second");
-    assert_eq!(unchanged["secrets"], json!(["password"]));
-    s.checked("DELETE", "presets/1?version=4", Value::Null, 204)
-        .await?;
-    s.checked("DELETE", "connections/1?version=3", Value::Null, 204)
-        .await?;
-    s.checked("GET", "connections/1", Value::Null, 404).await?;
-    let audit = s
-        .checked("GET", "audit?connection_id=1", Value::Null, 200)
-        .await?;
-    let entries = audit["items"].as_array().ok_or("audit")?;
-    for event in [
-        "connection.created",
-        "connection.updated",
-        "secret.changed",
-        "connection.test",
-        "connection.deleted",
-    ] {
-        assert!(entries.iter().any(|r| r["event"] == event));
-    }
-    assert!(entries.iter().all(|r| r["connection_id"] == 1));
-    assert!(
-        entries
-            .iter()
-            .filter(|r| r["event"] == "secret.changed")
-            .all(|r| r["detail"] == "password" || r["detail"] == "token")
-    );
-    let audit = s.checked("GET", "audit", Value::Null, 200).await?;
-    let entries = audit["items"].as_array().ok_or("audit")?;
-    assert!(entries.iter().any(|r| r["event"] == "preset.deleted"));
-    assert!(
-        entries
-            .iter()
-            .any(|r| r["event"] == "connection.test" && r["task_id"] == 6)
-    );
+    let plugin = invalid_connections(&s, data, &new).await?;
+    let saved = connection_views(&s, &new, plugin).await?;
+    edit_connection(&s, new, saved, edit).await?;
+    test_connection(&s, task).await?;
+    bound_presets(&s).await?;
+    draft_connection(&s).await?;
+    connection_audit(&s).await?;
     let mut socket = TcpStream::connect(("127.0.0.1", s.port)).await?;
     let req = format!(
         "GET /api/events HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nLast-Event-ID: 0\r\n\r\n",
@@ -481,7 +279,6 @@ async fn out_of_range_numbers_do_not_interrupt_sibling() -> Result {
     let plugins = data.join("plugins");
     tokio::task::spawn_blocking(move || -> Result {
         common::install(&plugins, &build_echo()?)?;
-        // 测试清单允许任意扩展字段，确保拒绝来自核心的数字检查。
         fs::write(
             plugins.join("custos.echo/0.1.0/schemas/echo.json"),
             r#"{"type":"object"}"#,
@@ -584,49 +381,14 @@ async fn exercise_rotation(data: &Path) -> Result {
     let read = "connections/1";
     let mut version = 1;
     for mode in ["wait", "cancel", "fail", "ok"] {
-        let input = match mode {
-            "cancel" | "wait" => json!({"mode":"wait"}),
-            "fail" => json!({"mode":"fail"}),
-            _ => json!({}),
-        };
-        let preview=s.checked("POST","tasks",json!({"plugin":"custos.echo","action":"rotate_preview","input":input,"connection_id":1}),201).await?["id"].as_i64().ok_or("preview")?;
-        s.wait_task(preview, "succeeded").await?;
-        let confirm = json!({"name":"db","preview_task":preview});
-        let body = json!({"confirm":confirm,"secrets":{"password":REPLACEMENT},"input":input});
-        s.checked("POST","tasks",json!({"plugin":"custos.echo","action":"rotate","input":input,"connection_id":1,"confirm":confirm}),422).await?;
-        s.checked(
-            "POST",
-            route,
-            json!({"secrets":{"password":REPLACEMENT},"input":input}),
-            428,
-        )
-        .await?;
-        let t = s.checked("POST", route, body.clone(), 201).await?;
-        assert_eq!(t["input"], input);
-        let id = t["id"].as_i64().ok_or("task")?;
+        let (body, id) = start_rotation(&s, mode, route).await?;
         if mode == "ok" {
             s.wait_task(id, "succeeded").await?;
         } else {
             if mode == "fail" {
                 s.wait_task(id, "failed").await?;
             } else {
-                loop {
-                    let history = s
-                        .checked("GET", &format!("tasks/{id}/events"), Value::Null, 200)
-                        .await?;
-                    if history["items"]
-                        .as_array()
-                        .ok_or("events")?
-                        .iter()
-                        .any(|v| v["kind"] == "progress")
-                    {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
-                s.checked("POST", resolve, json!({"use":"current"}), 409)
-                    .await?;
-                s.rotation_conflicts(version, body.clone()).await?;
+                pending_rotation(&s, id, resolve, version, &body).await?;
                 if mode == "cancel" {
                     s.checked("POST", &format!("tasks/{id}/cancel"), Value::Null, 202)
                         .await?;
@@ -637,58 +399,377 @@ async fn exercise_rotation(data: &Path) -> Result {
                     s.wait_task(id, "interrupted").await?;
                 }
             }
-            assert_eq!(
-                s.checked("GET", read, Value::Null, 200).await?["rotation_task"],
-                id
-            );
-            s.rotation_conflicts(version, body).await?;
-            s.checked("POST", "connections/1/test", Value::Null, 409)
-                .await?;
-            s.checked(
-                "POST",
-                "connections/test",
-                json!({"id":1,"plugin":"custos.echo","name":"db","config":{"host":"local"}}),
-                409,
-            )
-            .await?;
-            s.checked(
-                "POST",
-                "views/custos.echo/live",
-                json!({"connection_id":1,"input":{}}),
-                409,
-            )
-            .await?;
-            s.checked("POST", "schedules/1/run", Value::Null, 409)
-                .await?;
-            assert_eq!(
-                s.checked("GET", "schedules/1", Value::Null, 200).await?["problem"]["code"],
-                "credential_pending"
-            );
-            s.checked("POST", resolve, json!({"use":"staged"}), 409)
-                .await?;
-            for side in ["current", "staged"] {
-                let probe = s
-                    .checked("POST", &format!("{read}/test?use={side}"), Value::Null, 201)
-                    .await?;
-                s.wait_task(probe["id"].as_i64().ok_or("probe")?, "succeeded")
-                    .await?;
-            }
-            let side = if mode == "fail" { "staged" } else { "current" };
-            s.checked("POST", resolve, json!({"use":side,"version":version}), 200)
-                .await?;
+            resolve_rotation(&s, id, version, body, read, resolve, mode).await?;
         }
         version += 1;
-        let c = s.checked("GET", read, Value::Null, 200).await?;
-        assert!(c["rotation_task"].is_null());
-        assert_eq!(c["version"], version);
-        assert!(s.checked("GET", "schedules/1", Value::Null, 200).await?["problem"].is_null());
-        s.checked("GET", "audit", Value::Null, 200).await?;
-        for file in ["tasks.db", "tasks.db-wal", "tasks.db-shm", "daemon.log"] {
-            scan(&tokio::fs::read(data.join(file)).await?)?;
-        }
+        rotation_completed(&s, read, version, data).await?;
     }
     s.checked("POST", "shutdown", json!({}), 202).await?;
     assert!(s.child.wait().await?.success());
     scan(&tokio::fs::read(data.join("tasks.db")).await?)?;
     scan(&tokio::fs::read(data.join("daemon.log")).await?)
+}
+
+async fn resolve_rotation(
+    s: &Server,
+    id: i64,
+    version: i64,
+    body: Value,
+    read: &str,
+    resolve: &str,
+    mode: &str,
+) -> Result {
+    assert_eq!(
+        s.checked("GET", read, Value::Null, 200).await?["rotation_task"],
+        id
+    );
+    s.rotation_conflicts(version, body).await?;
+    s.checked("POST", "connections/1/test", Value::Null, 409)
+        .await?;
+    s.checked(
+        "POST",
+        "connections/test",
+        json!({"id":1,"plugin":"custos.echo","name":"db","config":{"host":"local"}}),
+        409,
+    )
+    .await?;
+    s.checked(
+        "POST",
+        "views/custos.echo/live",
+        json!({"connection_id":1,"input":{}}),
+        409,
+    )
+    .await?;
+    s.checked("POST", "schedules/1/run", Value::Null, 409)
+        .await?;
+    assert_eq!(
+        s.checked("GET", "schedules/1", Value::Null, 200).await?["problem"]["code"],
+        "credential_pending"
+    );
+    s.checked("POST", resolve, json!({"use":"staged"}), 409)
+        .await?;
+    for side in ["current", "staged"] {
+        let probe = s
+            .checked("POST", &format!("{read}/test?use={side}"), Value::Null, 201)
+            .await?;
+        s.wait_task(probe["id"].as_i64().ok_or("probe")?, "succeeded")
+            .await?;
+    }
+    let side = if mode == "fail" { "staged" } else { "current" };
+    s.checked("POST", resolve, json!({"use":side,"version":version}), 200)
+        .await?;
+
+    Ok(())
+}
+
+async fn start_rotation(s: &Server, mode: &str, route: &str) -> Result<(Value, i64)> {
+    let input = match mode {
+        "cancel" | "wait" => json!({"mode":"wait"}),
+        "fail" => json!({"mode":"fail"}),
+        _ => json!({}),
+    };
+    let preview=s.checked("POST","tasks",json!({"plugin":"custos.echo","action":"rotate_preview","input":input,"connection_id":1}),201).await?["id"].as_i64().ok_or("preview")?;
+    s.wait_task(preview, "succeeded").await?;
+    let confirm = json!({"name":"db","preview_task":preview});
+    let body = json!({"confirm":confirm,"secrets":{"password":REPLACEMENT},"input":input});
+    s.checked("POST","tasks",json!({"plugin":"custos.echo","action":"rotate","input":input,"connection_id":1,"confirm":confirm}),422).await?;
+    s.checked(
+        "POST",
+        route,
+        json!({"secrets":{"password":REPLACEMENT},"input":input}),
+        428,
+    )
+    .await?;
+    let t = s.checked("POST", route, body.clone(), 201).await?;
+    assert_eq!(t["input"], input);
+    let id = t["id"].as_i64().ok_or("task")?;
+
+    Ok((body, id))
+}
+
+async fn connection_audit(s: &Server) -> Result {
+    let audit = s
+        .checked("GET", "audit?connection_id=1", Value::Null, 200)
+        .await?;
+    let entries = audit["items"].as_array().ok_or("audit")?;
+    for event in [
+        "connection.created",
+        "connection.updated",
+        "secret.changed",
+        "connection.test",
+        "connection.deleted",
+    ] {
+        assert!(entries.iter().any(|r| r["event"] == event));
+    }
+    assert!(entries.iter().all(|r| r["connection_id"] == 1));
+    assert!(
+        entries
+            .iter()
+            .filter(|r| r["event"] == "secret.changed")
+            .all(|r| r["detail"] == "password" || r["detail"] == "token")
+    );
+    let audit = s.checked("GET", "audit", Value::Null, 200).await?;
+    let entries = audit["items"].as_array().ok_or("audit")?;
+    assert!(entries.iter().any(|r| r["event"] == "preset.deleted"));
+    assert!(
+        entries
+            .iter()
+            .any(|r| r["event"] == "connection.test" && r["task_id"] == 6)
+    );
+
+    Ok(())
+}
+
+async fn draft_connection(s: &Server) -> Result {
+    let mut draft = json!({"id":1,"name":"draft","plugin":"custos.echo","config":{"host":"preview"},"secrets":{"token":TOKEN}});
+    s.checked("POST", "connections/test", draft.clone(), 201)
+        .await?;
+    let result = s.wait_task(6, "succeeded").await?;
+    assert_eq!(result["result"]["text"], "preview");
+    assert!(result["connection_id"].is_null());
+    draft["secrets"]["password"] = Value::Null;
+    s.checked("POST", "connections/test", draft, 422).await?;
+    let unchanged = s.checked("GET", "connections/1", Value::Null, 200).await?;
+    assert_eq!(unchanged["config"]["host"], "second");
+    assert_eq!(unchanged["secrets"], json!(["password"]));
+    s.checked("DELETE", "presets/1?version=4", Value::Null, 204)
+        .await?;
+    s.checked("DELETE", "connections/1?version=3", Value::Null, 204)
+        .await?;
+    s.checked("GET", "connections/1", Value::Null, 404).await?;
+
+    Ok(())
+}
+
+async fn bound_presets(s: &Server) -> Result {
+    let mut preset =
+        json!({"name":"p","plugin":"custos.echo","action":"test_connection","input":{}});
+    s.checked("POST", "presets", preset.clone(), 201).await?;
+    s.checked("POST", "presets/1/run", json!({}), 422).await?;
+    preset["connection_id"] = json!(1);
+    preset["version"] = json!(1);
+    s.checked("PUT", "presets/1", preset, 200).await?;
+    let mut change = json!({"version":2,"name":"renamed","input":{}});
+    let kept = s.checked("PUT", "presets/1", change.clone(), 200).await?;
+    assert_eq!(kept["connection_id"], 1);
+    s.checked("GET", "presets", Value::Null, 200).await?;
+    s.checked("GET", "presets/1", Value::Null, 200).await?;
+    s.checked("POST", "presets/1/run", json!({}), 201).await?;
+    assert_eq!(s.wait_task(5, "succeeded").await?["connection_id"], 1);
+    let blocked = s
+        .checked("DELETE", "connections/1?version=3", Value::Null, 409)
+        .await?;
+    assert_eq!(blocked["error"]["presets"], json!([1]));
+    change["connection_id"] = Value::Null;
+    change["version"] = json!(3);
+    let unbound = s.checked("PUT", "presets/1", change, 200).await?;
+    assert!(unbound["connection_id"].is_null());
+    s.checked("POST", "presets/1/run", json!({}), 422).await?;
+
+    Ok(())
+}
+
+async fn test_connection(s: &Server, task: impl Fn(&str) -> Value) -> Result {
+    s.checked("POST", "connections/1/test", json!({}), 201)
+        .await?;
+    assert_eq!(
+        s.wait_task(2, "succeeded").await?["result"]["text"],
+        "second"
+    );
+    s.checked("POST", "tasks", task("fail"), 201).await?;
+    assert_eq!(s.wait_task(3, "failed").await?["error_code"], "-32003");
+    s.checked("POST", "tasks", task("wait"), 201).await?;
+    loop {
+        let events = s.checked("GET", "tasks/4/events", Value::Null, 200).await?;
+        if events["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|v| v["kind"] == "progress"))
+        {
+            break;
+        }
+    }
+    let blocked = s
+        .checked("DELETE", "connections/1?version=3", Value::Null, 409)
+        .await?;
+    assert_eq!(blocked["error"]["tasks"], json!([4]));
+    s.checked("POST", "tasks/4/cancel", json!({}), 202).await?;
+    s.wait_task(4, "cancelled").await?;
+    s.checked("GET", "tasks", Value::Null, 200).await?;
+    let mine = s
+        .checked("GET", "tasks?connection_id=1", Value::Null, 200)
+        .await?;
+    let ids: Vec<_> = mine["items"]
+        .as_array()
+        .ok_or("items")?
+        .iter()
+        .map(|t| t["id"].clone())
+        .collect();
+    assert_eq!(ids, [4, 3, 2]);
+    let c = s.checked("GET", "connections/1", Value::Null, 200).await?;
+    assert_eq!(c["last_test"]["task_id"], 4);
+    assert_eq!(c["last_test"]["state"], "cancelled");
+    assert_eq!(c["last_test"]["current"], true);
+
+    Ok(())
+}
+
+async fn edit_connection(
+    s: &Server,
+    new: Value,
+    saved: Value,
+    edit: impl Fn(i64, Value) -> Value,
+) -> Result {
+    let mut another = new.clone();
+    another["name"] = json!("  local  ");
+    let conflict = s
+        .checked("POST", "connections", another.clone(), 409)
+        .await?;
+    assert_eq!(conflict["error"]["code"], "connection_exists");
+    another["name"] = json!("updated");
+    s.checked("POST", "connections", another, 201).await?;
+    let conflict = s
+        .checked("PUT", "connections/1", edit(1, json!({})), 409)
+        .await?;
+    assert_eq!(conflict["error"]["code"], "connection_exists");
+    s.checked("DELETE", "connections/2?version=1", Value::Null, 204)
+        .await?;
+    assert_eq!(saved["secrets"], json!(["password", "token"]));
+    let list = s.checked("GET", "connections", Value::Null, 200).await?;
+    assert_eq!(list["items"][0]["environment"], "production");
+    let mut legacy = edit(1, json!({}));
+    legacy
+        .as_object_mut()
+        .ok_or("object")?
+        .remove("environment");
+    let missing = s.checked("PUT", "connections/1", legacy, 422).await?;
+    assert_eq!(missing["error"]["path"], "/environment");
+    s.checked(
+        "PUT",
+        "connections/1",
+        edit(1, json!({"password":null})),
+        422,
+    )
+    .await?;
+    s.checked("PUT", "connections/1", edit(1, json!({"token":null})), 200)
+        .await?;
+    s.checked("PUT", "connections/1", edit(1, json!({})), 409)
+        .await?;
+    s.checked("DELETE", "connections/1?version=1", Value::Null, 409)
+        .await?;
+    let c = s.checked("GET", "connections/1", Value::Null, 200).await?;
+    assert_eq!(c["secrets"], json!(["password"]));
+    assert_eq!(c["environment"], "test");
+    s.checked(
+        "PUT",
+        "connections/1",
+        edit(2, json!({"password":REPLACEMENT})),
+        200,
+    )
+    .await?;
+
+    Ok(())
+}
+
+async fn connection_views(s: &Server, new: &Value, plugin: Value) -> Result<Value> {
+    let saved = s.checked("POST", "connections", new.clone(), 201).await?;
+    assert_eq!(plugin["plugins"][0]["views"][0]["refresh"], 5);
+    for (view, input, status) in [
+        ("live", json!({}), 200),
+        ("live", json!({"mode":"fail"}), 502),
+        ("live", json!({"mode":"invalid"}), 422),
+        ("test_connection", json!({}), 404),
+        ("hang", json!({}), 404),
+    ] {
+        let reply = s
+            .checked(
+                "POST",
+                &format!("views/custos.echo/{view}"),
+                json!({"connection_id":1,"input":input}),
+                status,
+            )
+            .await?;
+        if status == 200 {
+            assert_eq!(reply["output"]["text"], "first");
+            assert_eq!(reply["events"][0]["kind"], "log");
+            assert_eq!(reply["events"][1]["payload"]["message"], "Connected");
+        }
+    }
+
+    Ok(saved)
+}
+
+async fn invalid_connections(s: &Server, data: &Path, new: &Value) -> Result<Value> {
+    let plugin = s.checked("GET", "plugins", Value::Null, 200).await?;
+    assert_eq!(
+        plugin["plugins"][0]["connection"]["schema"]["properties"]["password"]["writeOnly"],
+        true
+    );
+    for (field, value, status) in [
+        ("config", json!({"host":"ok","password":PASSWORD}), 422),
+        ("config", json!({}), 422),
+        ("secrets", json!({"host":PASSWORD,"password":PASSWORD}), 422),
+        ("secrets", json!({"password":[PASSWORD]}), 422),
+        ("secrets", json!({}), 422),
+        ("plugin", json!("absent"), 404),
+        ("environment", json!("staging"), 422),
+    ] {
+        let mut invalid = new.clone();
+        invalid[field] = value;
+        s.checked("POST", "connections", invalid, status).await?;
+    }
+    let mut legacy = new.clone();
+    legacy
+        .as_object_mut()
+        .ok_or("object")?
+        .remove("environment");
+    let missing = s
+        .checked("POST", "connections", legacy.clone(), 422)
+        .await?;
+    assert_eq!(missing["error"]["path"], "/environment");
+    s.checked("POST", "connections/test", legacy, 201).await?;
+    assert_eq!(s.wait_task(1, "succeeded").await?["input"], json!({}));
+    assert!(!data.join("master.key").exists());
+
+    Ok(plugin)
+}
+
+async fn rotation_completed(s: &Server, read: &str, version: i64, data: &Path) -> Result {
+    let c = s.checked("GET", read, Value::Null, 200).await?;
+    assert!(c["rotation_task"].is_null());
+    assert_eq!(c["version"], version);
+    assert!(s.checked("GET", "schedules/1", Value::Null, 200).await?["problem"].is_null());
+    s.checked("GET", "audit", Value::Null, 200).await?;
+    for file in ["tasks.db", "tasks.db-wal", "tasks.db-shm", "daemon.log"] {
+        scan(&tokio::fs::read(data.join(file)).await?)?;
+    }
+
+    Ok(())
+}
+
+async fn pending_rotation(
+    s: &Server,
+    id: i64,
+    resolve: &str,
+    version: i64,
+    body: &Value,
+) -> Result {
+    loop {
+        let history = s
+            .checked("GET", &format!("tasks/{id}/events"), Value::Null, 200)
+            .await?;
+        if history["items"]
+            .as_array()
+            .ok_or("events")?
+            .iter()
+            .any(|v| v["kind"] == "progress")
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    s.checked("POST", resolve, json!({"use":"current"}), 409)
+        .await?;
+    s.rotation_conflicts(version, body.clone()).await?;
+
+    Ok(())
 }

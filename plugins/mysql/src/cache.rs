@@ -1,4 +1,3 @@
-//! 每个已保存连接串行借用一个会话。借出后槽位为空，取消时直接丢弃套接字。
 use super::{Db, Result, item, overview, sessions};
 use custos_plugin_sdk::Context;
 use serde_json::Value;
@@ -69,7 +68,6 @@ impl Cache {
             .collect()
     }
 
-    // 统计使用独立套接字，不占用串行视图槽。成功和失败从完成时起缓存十分钟。
     fn sizes(self: &Arc<Self>, id: i64, ctx: &Context) -> Vec<Value> {
         let mut entries = self.sizes.lock().unwrap_or_else(|e| e.into_inner());
         entries.retain(|_, entry| entry.strong_count() > 0);
@@ -159,7 +157,6 @@ impl Cache {
                 }
                 _ => sessions::locks(&mut db).await,
             };
-            // 概况和锁信息允许因权限不足返回部分结果，超时则让界面保留上一次快照。
             if db.timed_out() {
                 return Err(super::Fault::timeout());
             }

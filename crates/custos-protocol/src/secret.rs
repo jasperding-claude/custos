@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize, Serializer};
 use zeroize::Zeroize;
 
-/// 仅在调用驱动、加解密和构造专用协议消息时显式取值。
 #[derive(Clone, Deserialize)]
 #[serde(transparent)]
 pub struct Secret<T: Zeroize = String>(T);
@@ -35,7 +34,6 @@ impl<T: Zeroize> Serialize for Secret<T> {
 
 pub type Secrets = std::collections::BTreeMap<String, Secret>;
 
-/// 连接没有通用序列化实现，只有核心可以显式构造调用消息。
 #[derive(Deserialize)]
 pub struct Connection {
     pub id: Option<i64>,

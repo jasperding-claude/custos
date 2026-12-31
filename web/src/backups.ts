@@ -59,39 +59,13 @@ export function health(files: Backup[], tasks: Summary[], plans: Schedule[], now
     attempt = tasks[0]
   const errors: string[] = [],
     warnings: string[] = []
-  const last =
-    attempt && (!latest || attempt.id > latest.id)
-      ? stamp(attempt.created_at) + ' ' + labels[attempt.state]
-      : latest
-        ? stamp(latest.created_at) + ' 成功'
-        : ''
-  if (!latest)
-    errors.push(
-      !attempt
-        ? '从未备份，尚无成功备份'
-        : tasks.some((t) => t.state === 'succeeded')
-          ? '没有留存备份'
-          : '尚无成功备份',
-    )
-  if (latest && attempt?.state === 'succeeded' && attempt.id > latest.id)
-    warnings.push('最近成功的备份已不在列表中')
-  if (
-    attempt &&
-    (!latest || attempt.id > latest.id) &&
-    ['failed', 'cancelled', 'interrupted'].includes(attempt.state)
-  )
-    errors.push('最近一次备份' + labels[attempt.state])
-  if (latest && !usable(latest)) errors.push('最新备份' + status(latest))
-  else if (latest && !latest.tested_at) warnings.push('尚未恢复验证（仅校验文件）')
-  else if (latest?.tested_at && now - latest.tested_at > 30 * day)
-    warnings.push('已超过 30 天未恢复验证')
+  const last = backupStatus(latest, attempt, tasks, now, errors, warnings)
   const enabled = plans.filter((s) => s.enabled)
   if (!enabled.length) warnings.push('没有自动备份计划')
   const success = tasks.find((t) => t.state === 'succeeded')
   const savedAt =
     success && (!latest || success.id > latest.id) ? success.created_at : latest?.created_at
   const age = savedAt == null ? 0 : Math.max(0, now - savedAt)
-  // 只有当前规则确实按时成功过，且下一次尚未到期，才能解释较长的间隔。
   const onTime = enabled.some((s) => {
     const r = s.last_run
     return (
@@ -139,7 +113,6 @@ export function health(files: Backup[], tasks: Summary[], plans: Schedule[], now
   }
 }
 
-// 首页和各连接标签共享同一份分页快照，仅前台页面驱动刷新。
 const useSnapshot = defineStore('backupSnapshot', () => {
   const workspace = useWorkspace(),
     session = useSession(),
@@ -154,7 +127,6 @@ const useSnapshot = defineStore('backupSnapshot', () => {
     workspace.plugin(t.plugin)?.actions.some((a) => a.id === t.action && a.implements === create)
   let generation = 0,
     busy = false
-  // 任务按编号倒序。刷新只回读到上次尚未结束的任务，避免每次扫描全部任务历史。
   let cursor: number | undefined
   async function history(n: number) {
     const known = cursor
@@ -167,20 +139,7 @@ const useSnapshot = defineStore('backupSnapshot', () => {
       before = page.next ?? undefined
     } while (n === generation && before && (!known || before > known))
     const merged = fresh.concat(before ? tasks.value.filter((t) => t.id < before!) : [])
-    // 保留近两周、未完成的任务及每个连接最后一次尝试和最后一次成功。
-    const seen = new Set<number | null | undefined>(),
-      saved = new Set<number | null | undefined>()
-    const items = merged.filter((t) => {
-      const key = t.connection_id
-      const keep =
-        !seen.has(key) ||
-        !t.ended_at ||
-        t.created_at >= Date.now() - 14 * day ||
-        (t.state === 'succeeded' && !saved.has(key))
-      seen.add(key)
-      if (t.state === 'succeeded') saved.add(key)
-      return keep
-    })
+    const items = recentAttempts(merged)
     return { items, top: items.filter((t) => !t.ended_at).at(-1)?.id ?? top }
   }
   let fullAt = 0,
@@ -194,7 +153,6 @@ const useSnapshot = defineStore('backupSnapshot', () => {
       rows.push(...page.items.map((b) => ({ ...b, summary: undefined })))
       before = page.next ?? undefined
     } while (full && before && n === generation)
-    // 游标是本页最后一个编号。保留更早的缓存，包括被新记录挤出首页的备份。
     if (before) return rows.concat(files.value.filter((b) => b.id < before!))
     return rows
   }
@@ -266,7 +224,6 @@ const useSnapshot = defineStore('backupSnapshot', () => {
   )
   watch(() => session.epoch, invalidate)
   watch([consumers, () => !!session.catalog], poll)
-  // 修改旧页记录时直接使用操作结果，避免为一行重读所有文件。
   function changed(id: number, updated?: Backup) {
     files.value = updated
       ? files.value.map((b) => (b.id === id ? { ...updated, summary: undefined } : b))
@@ -330,4 +287,60 @@ export function useBackups(connection?: number) {
     changed: snapshot.changed,
     report,
   }
+}
+
+function recentAttempts(merged: Summary[]) {
+  const seen = new Set<number | null | undefined>(),
+    saved = new Set<number | null | undefined>()
+  const items = merged.filter((t) => {
+    const key = t.connection_id
+    const keep =
+      !seen.has(key) ||
+      !t.ended_at ||
+      t.created_at >= Date.now() - 14 * day ||
+      (t.state === 'succeeded' && !saved.has(key))
+    seen.add(key)
+    if (t.state === 'succeeded') saved.add(key)
+    return keep
+  })
+
+  return items
+}
+
+function backupStatus(
+  latest: Backup | undefined,
+  attempt: Summary | undefined,
+  tasks: Summary[],
+  now: number,
+  errors: string[],
+  warnings: string[],
+) {
+  const last =
+    attempt && (!latest || attempt.id > latest.id)
+      ? stamp(attempt.created_at) + ' ' + labels[attempt.state]
+      : latest
+        ? stamp(latest.created_at) + ' 成功'
+        : ''
+  if (!latest)
+    errors.push(
+      !attempt
+        ? '从未备份，尚无成功备份'
+        : tasks.some((t) => t.state === 'succeeded')
+          ? '没有留存备份'
+          : '尚无成功备份',
+    )
+  if (latest && attempt?.state === 'succeeded' && attempt.id > latest.id)
+    warnings.push('最近成功的备份已不在列表中')
+  if (
+    attempt &&
+    (!latest || attempt.id > latest.id) &&
+    ['failed', 'cancelled', 'interrupted'].includes(attempt.state)
+  )
+    errors.push('最近一次备份' + labels[attempt.state])
+  if (latest && !usable(latest)) errors.push('最新备份' + status(latest))
+  else if (latest && !latest.tested_at) warnings.push('尚未恢复验证（仅校验文件）')
+  else if (latest?.tested_at && now - latest.tested_at > 30 * day)
+    warnings.push('已超过 30 天未恢复验证')
+
+  return last
 }

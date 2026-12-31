@@ -15,7 +15,6 @@ use tokio_rustls::{
 };
 use x509_parser::prelude::*;
 
-// 仅供本模块握手取证。延后证书链检查，仍验证握手签名。
 #[derive(Debug)]
 struct Inspection(Arc<WebPkiServerVerifier>);
 impl ServerCertVerifier for Inspection {
@@ -126,8 +125,10 @@ async fn handshake(addr: SocketAddr, name: ServerName<'static>) -> Result {
         .await
         .map_err(failed)?;
     let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    // 仅用于诊断现有 TLS 服务，使用不含后量子算法的 ring 后端。
-    #[allow(deprecated)]
+    #[allow(
+        deprecated,
+        reason = "Diagnostic handshakes use the ring provider without post-quantum algorithms"
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
         .build()
@@ -138,7 +139,6 @@ async fn handshake(addr: SocketAddr, name: ServerName<'static>) -> Result {
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Inspection(verifier.clone())))
         .with_no_client_auth();
-    // 只读取握手元数据，不向服务端发送应用数据。
     let stream = timeout(
         Duration::from_secs(8),
         TlsConnector::from(Arc::new(config)).connect(name.clone(), socket),

@@ -13,12 +13,10 @@ const props = defineProps<{
   view?: string
   data: unknown
   logs?: Entry[]
-  /** 产生此结果的任务，用于从表格行进入后续动作。 */
   source?: Pick<Task, 'plugin' | 'connection_id'>
 }>()
 const session = useSession(),
   router = useRouter()
-/** 行内可用的后续动作，忽略不存在的动作。 */
 function actions(row: Record<string, unknown>) {
   if (!props.source || !Array.isArray(row.actions)) return []
   const known = session.catalog?.plugins.find((p) => p.id === props.source!.plugin)

@@ -61,7 +61,10 @@ beforeEach(async () => {
   app = createApp({
     render: () => h(Presets, { plugin: 'p', action: 'a', read, onLoad: loaded }),
   })
-  app.use(createPinia()).provide(transport, { ...http, ...api }).mount(root)
+  app
+    .use(createPinia())
+    .provide(transport, { ...http, ...api })
+    .mount(root)
   await flush()
 })
 afterEach(() => {
@@ -73,16 +76,21 @@ it('保存、更新与另存为', async () => {
   expect(root.textContent).not.toContain('其他动作的配置')
   await type('[aria-label="配置名称"]', '机房')
   await click('保存')
-  expect(api.createPreset).toHaveBeenCalledWith({
-    name: '机房', plugin: 'p', action: 'a', input: { x: 1 },
-  }, undefined)
+  expect(api.createPreset).toHaveBeenCalledWith(
+    {
+      name: '机房',
+      plugin: 'p',
+      action: 'a',
+      input: { x: 1 },
+    },
+    undefined,
+  )
   read.mockReturnValue({ x: 2 })
   await click('更新')
   expect(api.updatePreset).toHaveBeenLastCalledWith(2, 1, '机房', { x: 2 }, undefined)
   await type('[aria-label="配置名称"]', '机房 B')
   await click('保存')
   expect(stored.map((p) => p.name)).toEqual(['其他动作的配置', '机房', '机房 B'])
-  // 输入不合格时不保存，原因由表单显示。
   read.mockReturnValue(undefined)
   await click('更新')
   expect(api.updatePreset).toHaveBeenCalledOnce()

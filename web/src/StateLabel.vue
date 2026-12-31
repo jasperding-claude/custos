@@ -2,7 +2,10 @@
 import { labels } from './session'
 defineProps<{ state: string }>()
 const icons: Record<string, string> = {
-  succeeded: '✓', failed: '✕', interrupted: '⚠', cancelled: '⊘',
+  succeeded: '✓',
+  failed: '✕',
+  interrupted: '⚠',
+  cancelled: '⊘',
 }
 </script>
 <template>

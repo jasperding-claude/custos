@@ -5,9 +5,7 @@ const encode = (s: string) => new TextEncoder().encode(s)
 it('逐字节切开 UTF-8、CRLF、心跳和多行数据', () => {
   const emit = vi.fn(),
     push = parser(emit)
-  for (const b of encode(
-    ': alive\r\n\r\nid: 7\r\ndata: 中文\r\ndata:  第二行\r\n\r\ndata: 半条',
-  ))
+  for (const b of encode(': alive\r\n\r\nid: 7\r\ndata: 中文\r\ndata:  第二行\r\n\r\ndata: 半条'))
     push(Uint8Array.of(b))
   expect(emit.mock.calls).toEqual([['7', '中文\n 第二行']])
 })
@@ -23,8 +21,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms)
-const ahead = () =>
-  Response.json({ error: { code: 'event_cursor_ahead' } }, { status: 409 })
+const ahead = () => Response.json({ error: { code: 'event_cursor_ahead' } }, { status: 409 })
 it('退避、断线续传、去重、重置后从零开始，401 停止重试', async () => {
   const { fetch, observer } = setup()
   const entry = 'id: 12\ndata: {"id":12}\n\n'
@@ -46,9 +43,7 @@ it('退避、断线续传、去重、重置后从零开始，401 停止重试', 
   await tick(120000)
   expect(fetch.mock.calls[4][1]?.headers).toEqual({ 'Last-Event-ID': '0' })
   expect(fetch).toHaveBeenCalledTimes(5)
-  expect(observer.status).toHaveBeenLastCalledWith(
-    expect.stringContaining('令牌无效'),
-  )
+  expect(observer.status).toHaveBeenLastCalledWith(expect.stringContaining('令牌无效'))
   stop()
 })
 it('重复游标错误不会循环', async () => {

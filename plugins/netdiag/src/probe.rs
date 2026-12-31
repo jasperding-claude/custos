@@ -89,7 +89,6 @@ impl Options {
             jitter: number(v, "jitter_ms", 0., 60000.)?.unwrap_or(10.),
         })
     }
-    /// 以实际发出的次数统计。
     pub fn counted(self, count: u64) -> Self {
         Self { count, ..self }
     }
@@ -104,13 +103,11 @@ impl Options {
                 / (n - 1).max(1) as f64;
             let mut sorted = samples.to_vec();
             sorted.sort_by(f64::total_cmp);
-            // 最近秩法：第 ceil(0.95*n) 个成功样本，少于 20 个时取最大值。
             row["p95_ms"] = json!(sorted[(95 * n).div_ceil(100) - 1]);
             row["min_ms"] = json!(sorted[0]);
             row["max_ms"] = json!(sorted[n - 1]);
             row["avg_ms"] = json!(avg);
             row["jitter_ms"] = json!(jitter);
-            // 不稳定时说明原因，用户才能判断是丢包还是延迟波动。
             let mut reasons = vec![];
             if loss > 0. && loss >= self.loss {
                 reasons.push(format!("丢失 {loss:.0}%"));
@@ -128,7 +125,6 @@ impl Options {
 }
 
 pub fn quality(extra: &[(&str, &str)], rows: Vec<Value>) -> Value {
-    // 结论与说明靠前，指标列较多，避免结论被挤出可视区域。
     let mut cols = vec![("host", "目标"), ("ip", "实际地址")];
     cols.extend_from_slice(extra);
     cols.extend([
@@ -147,7 +143,6 @@ pub fn quality(extra: &[(&str, &str)], rows: Vec<Value>) -> Value {
     table(&cols, rows)
 }
 
-// 首轮依次试连。全部失败仍选首地址，额外尝试不改变发送数。
 pub async fn choose<T, F: Future<Output = Result<T>>>(
     ips: &[IpAddr],
     mut attempt: impl FnMut(IpAddr) -> F,
@@ -178,7 +173,6 @@ pub async fn prepare(name: &str, port: u16) -> Target<'_> {
         elapsed: ms(start),
     }
 }
-/// 对一个目标反复探测。指定 `until` 时到时即停，指标只统计实际发出的次数。
 pub async fn group<F: Future<Output = ()>>(
     log: impl Fn(bool, String) -> F + Copy,
     target: Target<'_>,

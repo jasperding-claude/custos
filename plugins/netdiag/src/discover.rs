@@ -1,4 +1,3 @@
-//! 探查可达网段，以及探测网段内的主机、端口和链路。
 use super::*;
 use futures_util::{StreamExt, stream};
 use graph::{Graph, LOCAL};
@@ -11,18 +10,13 @@ use std::{
 
 const MAX_HOSTS: u64 = 1024;
 const MAX_PROBES: u64 = 65535;
-/// 判断主机是否存活时尝试的端口。开放或拒绝都说明主机存在。
 pub const LIVENESS: [u16; 5] = [22, 80, 443, 445, 3389];
-/// 探查网关时的端口。范围大得多，只试最常见的管理端口。
 const GATEWAY: [u16; 3] = [443, 80, 22];
-// 各阶段从动作开始计算的截止时间，保证总时限前能给出已有结果。
 const SCAN_END: Duration = Duration::from_secs(480);
 const QUALITY_END: Duration = Duration::from_secs(540);
 const TRACE_END: Duration = Duration::from_secs(640);
 
-/// 存活主机及判断依据。
 type Hosts = BTreeMap<Ipv4Addr, String>;
-/// 每台主机的开放端口及其状态和指标。
 type Open = BTreeMap<Ipv4Addr, BTreeMap<u16, Value>>;
 
 struct Found {
@@ -31,7 +25,6 @@ struct Found {
     open: Open,
 }
 
-/// 本机视角的网络环境。
 #[derive(Default)]
 struct Env {
     local: Vec<(Ipv4Addr, Net)>,
@@ -69,8 +62,6 @@ impl Env {
         ip.is_loopback() || self.local.iter().any(|(_, net)| net.contains(ip))
     }
 
-    /// 未指定范围时探测的网段。过大的网段只取本机和网关所在的 /24，
-    /// 第二项为被缩小的网段，由调用方告知用户。
     fn defaults(&self) -> (Vec<Net>, Vec<Net>) {
         let (mut nets, mut reduced) = (vec![], vec![]);
         for (own, net) in &self.local {
@@ -94,7 +85,6 @@ fn reject(message: impl AsRef<str>) -> RpcError {
     error(code::INVALID_PARAMS, message.as_ref())
 }
 
-/// 读取并校验用户填写的网段。
 fn requested(v: &Value, env: &Env) -> Result<Vec<Net>> {
     let public = match v.get("allow_public") {
         None => false,
@@ -133,7 +123,6 @@ fn requested(v: &Value, env: &Env) -> Result<Vec<Net>> {
     Ok(nets)
 }
 
-/// 去掉重复及已被其他网段包含的网段。
 fn distinct(mut nets: Vec<Net>) -> Vec<Net> {
     nets.sort_by_key(|n| (n.prefix(), *n));
     let mut kept: Vec<Net> = vec![];
@@ -164,7 +153,6 @@ impl Options {
         })
     }
 
-    /// 存活判断最坏情况下每个地址都要等到超时，注定做不完的组合应提前拒绝。
     fn check_liveness(&self, targets: usize, ports: usize) -> Result<()> {
         let probes = (targets * ports) as f64;
         let waiting = probes * self.timeout.as_secs_f64() / self.concurrency as f64;
@@ -188,7 +176,6 @@ impl Options {
     }
 }
 
-/// 只增不减的进度。各阶段占用固定区间。
 pub struct Progress<'a> {
     task: &'a Task,
     last: AtomicU8,
@@ -214,7 +201,6 @@ impl<'a> Progress<'a> {
     }
 }
 
-/// 依次用 ICMP、TCP 和邻居表判断主机是否存活。
 async fn alive(
     task: &Task,
     options: &Options,
@@ -295,7 +281,6 @@ async fn alive(
         progress.set((8, 25), i + 1, total, "判断主机存活").await;
     }
     drop(checks);
-    // 前面的探测会触发地址解析。丢弃所有报文的主机，只要在同一网段就会出现在邻居表中。
     let silent: BTreeSet<_> = rest
         .into_iter()
         .filter(|ip| !found.contains_key(ip))
@@ -376,7 +361,6 @@ pub async fn discover(task: &Task, v: &Value) -> Result {
     let progress = Progress::new(task);
     let hosts = alive(task, &options, &progress, &targets, &LIVENESS, &env).await;
 
-    // 按端口轮询各主机，避免短时间集中探测同一台设备。
     let pairs: Vec<_> = ports
         .iter()
         .flat_map(|port| hosts.keys().map(move |ip| (*ip, *port)))
@@ -446,7 +430,6 @@ pub async fn discover(task: &Task, v: &Value) -> Result {
     Ok(report(task, graph, &found, notes).await)
 }
 
-/// 返回所有主机都存活时的端口探测次数，超出上限时说明如何调整。
 fn check_size(nets: &[Net], ports: usize, rate: u64) -> Result<u64> {
     let hosts: u64 = nets.iter().map(|n| n.size()).sum();
     if hosts > MAX_HOSTS {
@@ -469,7 +452,6 @@ fn check_size(nets: &[Net], ports: usize, rate: u64) -> Result<u64> {
     Ok(probes)
 }
 
-/// 对开放端口重复探测，得到稳定性指标。
 async fn measure(
     task: &Task,
     options: &Options,
@@ -510,7 +492,6 @@ async fn measure(
     while let Some((i, (ip, port, row))) = results.next().await {
         done = i + 1;
         let metrics = graph::metrics(&row);
-        // 扫描时已证实开放，复测全部失败说明不稳定，而不是从未连通。
         let status = if row["status"] == "ok" {
             "ok"
         } else {
@@ -567,8 +548,6 @@ fn describe(graph: &mut Graph, env: &Env, hosts: &Hosts, open: &Open) {
     }
 }
 
-/// 优先选开放端口最多的主机，其次选不在网段首尾的地址。首尾通常是网关自身，
-/// 追踪到网关无法体现网段内主机的完整链路。
 fn representative(far: &[Ipv4Addr], net: Net, open: &Open) -> Option<Ipv4Addr> {
     let ends = [net.hosts().next(), net.hosts().last()];
     far.iter().copied().max_by_key(|ip| {
@@ -579,7 +558,6 @@ fn representative(far: &[Ipv4Addr], net: Net, open: &Open) -> Option<Ipv4Addr> {
     })
 }
 
-/// 每个非直连网段追踪一台代表主机，其余主机的链路只标为推测。
 async fn links(
     task: &Task,
     graph: &mut Graph,
@@ -685,7 +663,6 @@ async fn report(task: &Task, graph: Graph, found: &Found, mut notes: Vec<String>
     output
 }
 
-/// 探查候选范围内有哪些 /24 网段可能可达。
 pub async fn networks(task: &Task, v: &Value) -> Result {
     let options = Options::parse(v)?;
     let env = Env::load(task).await;
@@ -707,7 +684,6 @@ pub async fn networks(task: &Task, v: &Value) -> Result {
             blocks.len()
         )));
     }
-    // 网关通常使用首个或最后一个地址。
     let targets: Vec<(Ipv4Addr, Net)> = blocks
         .iter()
         .flat_map(|net| {
@@ -787,7 +763,6 @@ pub async fn networks(task: &Task, v: &Value) -> Result {
     ))
 }
 
-/// 默认候选：本机私有地址所在的 /16，以及路由表中不大于 /16 的私有网段。
 fn candidates(env: &Env) -> Vec<Net> {
     let own = env
         .local
@@ -831,7 +806,6 @@ mod tests {
     #[test]
     fn default_scope() {
         let env = env();
-        // 过大的网段缩小为本机所在的 /24，链路本地与点对点地址不纳入。
         assert_eq!(
             env.defaults(),
             (
@@ -839,7 +813,6 @@ mod tests {
                 vec![net("172.17.0.0/16")]
             )
         );
-        // 办公网常见的大网段：本机与网关相距较远时两处都探测。
         let office = Env {
             local: vec![(Ipv4Addr::new(10, 6, 53, 97), net("10.6.0.0/18"))],
             gateways: [Ipv4Addr::new(10, 6, 0, 1)].into(),
@@ -930,7 +903,6 @@ mod tests {
             out["nodes"][1]["ports"][1],
             json!({"port":9999,"service":null})
         );
-        // 本机自己的端口不产生连线。
         assert_eq!(out["edges"].as_array().map(Vec::len), Some(2));
         assert_eq!(out["edges"][0]["id"], "10.1.2.1:22");
         assert_eq!(out["edges"][0]["protocol"], "tcp");

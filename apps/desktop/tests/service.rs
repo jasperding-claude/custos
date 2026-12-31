@@ -1,4 +1,3 @@
-//! 用真实的 custosd 验证服务管理与转发。
 use custos_desktop::service::{Failure, Service};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -37,7 +36,6 @@ struct Lab {
 }
 
 impl Lab {
-    /// 准备与 App 内相同的目录结构，以 echo 作为随包插件。
     fn new() -> Test<Self> {
         let root = tempfile::tempdir()?;
         let runtime = root.path().join("runtime");
@@ -79,7 +77,6 @@ impl Lab {
 }
 
 impl Drop for Lab {
-    // 服务脱离测试进程运行，断言失败时也要清理。
     fn drop(&mut self) {
         if let Ok(pid) = self.pid() {
             let pid = pid.to_string();
@@ -116,7 +113,6 @@ async fn lifecycle() -> Test {
     assert!(!first.status().await.running);
     assert!(matches!(first.request("GET", "plugins", None).await, Err(e) if e.code == "offline"));
 
-    // 两个 App 同时启动，最终使用同一个服务。
     let (a, b) = tokio::join!(first.start(), second.start());
     let (a, b) = (a.map_err(fail)?, b.map_err(fail)?);
     assert!(a.running && a == b);
@@ -143,7 +139,6 @@ async fn lifecycle() -> Test {
     let missing = first.request("GET", "tasks/99", None).await.map_err(fail)?;
     assert_eq!(missing.status, 404);
 
-    // 事件流可续传；编号超前时保留服务端的 409。
     let id = count(&first, 0).await?;
     let (status, mut stream) = first.events(Some("0")).await.map_err(fail)?;
     assert_eq!(status, 200);
@@ -157,7 +152,6 @@ async fn lifecycle() -> Test {
     assert_eq!(first.events(Some("999999")).await.map_err(fail)?.0, 409);
     assert!(first.events(Some("1\r\nX: y")).await.is_err());
 
-    // 有任务运行时须确认，取消后服务不受影响。
     count(&first, 60000).await?;
     assert_eq!(first.active().await.map_err(fail)?, 1);
     assert!(matches!(first.stop(false).await, Err(e) if e.code == "active_tasks"));
@@ -166,7 +160,6 @@ async fn lifecycle() -> Test {
     assert!(first.restart(true).await.map_err(fail)?.running);
     assert_ne!(lab.pid()?, pid);
 
-    // 服务换了端口，另一个 App 的旧地址失效后能重新发现。
     let _ = second.request("GET", "plugins", None).await;
     let again = second.request("GET", "plugins", None).await.map_err(fail)?;
     assert_eq!(again.status, 200);
@@ -175,12 +168,10 @@ async fn lifecycle() -> Test {
     assert!(!status.running && status.version.is_none());
     assert!(!lab.data().join("runtime.json").exists());
     assert!(matches!(first.request("GET", "plugins", None).await, Err(e) if e.code == "offline"));
-    // 重复停止无害。
     assert!(!first.stop(false).await.map_err(fail)?.running);
     Ok(())
 }
 
-/// 端口被其他程序占用时，不得把令牌发给它。
 #[tokio::test(flavor = "multi_thread")]
 async fn stale_runtime_file() -> Test {
     let lab = tokio::task::spawn_blocking(Lab::new).await??;
@@ -235,7 +226,6 @@ async fn start_failures() -> Test {
         use std::os::unix::fs::PermissionsExt;
         let program = runtime.join("custosd");
         let write = |script: &str| -> Test {
-            // 每次换新文件，避免覆盖仍在执行的脚本。
             let _ = fs::remove_file(&program);
             fs::write(&program, script)?;
             fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;

@@ -43,8 +43,10 @@ pub fn private_dir(path: &Path) -> io::Result<()> {
 #[cfg(unix)]
 fn check_owner(meta: &fs::Metadata) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
-    // SAFETY: geteuid 不接收参数，也不访问调用者的内存。
-    #[allow(unsafe_code)]
+    #[allow(
+        unsafe_code,
+        reason = "Read the effective uid via libc to verify ownership"
+    )]
     let uid = unsafe { libc::geteuid() };
     if meta.uid() != uid {
         return Err(io::Error::other("unexpected owner"));
@@ -136,7 +138,6 @@ impl Signals {
     }
 }
 
-/// 新建仅当前用户可读写的日志文件，已有的同名文件改名为 `<名称>.1`。
 pub fn private_log(path: &Path) -> io::Result<fs::File> {
     let mut old = path.as_os_str().to_owned();
     old.push(".1");
@@ -154,8 +155,6 @@ pub fn private_log(path: &Path) -> io::Result<fs::File> {
     options.open(path)
 }
 
-/// 启动与当前进程无关的后台进程：不共享会话和控制终端，调用方退出后继续运行。
-/// 标准输出和错误写入 `log`。
 pub fn spawn_detached(
     program: &Path,
     args: &[&std::ffi::OsStr],
@@ -171,8 +170,7 @@ pub fn spawn_detached(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // 安全性：setsid 是异步信号安全函数，闭包不分配内存，也不访问共享状态。
-        #[allow(unsafe_code)]
+        #[allow(unsafe_code, reason = "Run only async-signal-safe setsid before exec")]
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() == -1 {
@@ -204,7 +202,6 @@ mod tests {
         let path = dir.join("out.log");
         for _ in 0..2 {
             let log = private_log(&path)?;
-            // 会话首进程的进程组号等于自身进程号。
             let mut child = spawn_detached(
                 Path::new("/bin/sh"),
                 &["-c".as_ref(), "echo $$; ps -o pgid= -p $$".as_ref()],

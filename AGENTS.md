@@ -10,7 +10,7 @@ Custos 是项目现场运维工具。本文件面向代码实施者（Codex）�
 
 ## 工作流程
 
-1. 从 `docs/tasks/` 取一个任务，确认其依赖均已合并到 `main`。
+1. 从 `docs/tasks/` 取一个任务，确认前面的 PR 与其依赖均已合并到 `main`。
 2. 从最新 `main` 建分支 `codex/<任务号>-<简述>`，例如 `codex/t001-workspace`。
 3. 一个任务一个 PR，只做任务单范围内的事。标题格式：`T001: 初始化工作区与本地 CI`。
 4. PR 描述按模板填写，逐条说明验收标准如何验证。
@@ -36,30 +36,60 @@ Custos 是项目现场运维工具。本文件面向代码实施者（Codex）�
 
 ## 代码要求
 
-- 库代码不使用 `unwrap`、`expect`、`panic!` 处理可能发生的错误。
 - 库 crate 用 `thiserror` 定义错误类型，可执行程序可用 `anyhow`。
 - 不在异步任务里执行阻塞操作。
-- 前端使用 Vue 3 组合式 API 与 `<script setup lang="ts">`，开启 TypeScript 严格模式，不用 `any` 绕过类型检查。
+- 前端使用 Vue 3 组合式 API 与 `<script setup lang="ts">`，开启 TypeScript 严格模式。
 - 前端组件不得直接调用 `fetch` 或 Tauri API，一律经 `Transport` 接口。
 - 界面按 `docs/design/README.md` 及定稿图实现，颜色一律使用其中的变量。未实现的能力不用假数据占位。
 - 前端不得用 `v-html` 渲染插件或服务端返回的内容。
 - 开发工具的版本由仓库根目录的 `mise.toml` 统一管理，Rust 以 `rust-toolchain.toml` 为准。文档中的安装步骤一律使用 mise，不要求单独安装工具。
 - 新增依赖需在 PR 中说明理由。
-- 注释和文档用中文，标识符和日志用英文。
+- 文档用中文，标识符和日志用英文。
 
 主平台为 macOS，功能须在 macOS 上可用；Linux 与 Windows 不得编译失败。
 
-**PR 由 GitHub Actions 验证**（`.github/workflows/ci.yml`）：在 macOS、Linux、Windows 上编译、检查和测试，在 macOS 与 Linux 上用真实 MySQL 测试，以及前端检查。仅改动文档时跳过。工作流只读仓库，不使用密钥，也不得加入需要密钥的步骤。
+## 强制规则
 
-提交 PR 前仍在本地按改动范围检查，不必全跑：
+以下规则由 CI 检查，不满足不得合并，也不得加例外清单或关闭检查。确需放开时，在 PR 中说明，由仓库所有者决定。
+
+**代码规范**
+
+- 不写注释，包括文档注释。用命名、拆分函数和测试表达意图，设计原因与协议说明写进 `docs/`，待办写进任务单。只保留程序要读取的指令：脚本首行、`shellcheck disable=`、`@vitest-environment`。例外的理由写在属性里，如 `#[allow(unsafe_code, reason = "…")]`。
+- Rust 用 `cargo fmt`，前端与脚本用 Prettier。
+- Rust 禁止 `unsafe`（个别必需处用带 `reason` 的属性单独放开）、`unwrap`、`expect`、`panic!`、`todo!`、`dbg!`，不得拿着锁等待异步操作。测试代码可用前三者中的 `unwrap`、`expect` 与 `panic!`。
+- 前端禁止 `any`、`console` 和未处理的 Promise。
+- 单个函数不超过 120 行，复杂度不超过 30，测试代码同样适用。
+- 脚本与工作流通过 shellcheck 与 actionlint。
+
+**测试**
+
+- 新增或修改的行为都要有测试，前端与后端相同。修复缺陷时先写出能复现它的测试。
+- 行覆盖率要求 100%，由 `scripts/check-coverage.mjs` 检查，不得扩大排除范围：PR 改动的行必须全部覆盖；尚未覆盖的旧代码分批补齐，总体门槛 `scripts/coverage-floor.json` 只升不降，直到 100%。
+- 不得为了通过 CI 而跳过、删除或弱化测试，也不写没有断言的测试来凑覆盖率。
+
+**依赖**
+
+- 不得引入有已知漏洞、来源不明或许可证与 MIT 冲突的依赖。许可证白名单见 `deny.toml`。
+
+**PR 流程**
+
+- 分支一律从最新的 `main` 拉取，目标一律是 `main`，不从其他未合并的分支拉取。
+- 按编号顺序合并：前面的 PR 没有合并完，后面的不得合并，草稿也计入。不再需要的 PR 应关闭。
+- 合并后删除所在分支。
+
+## 检查
+
+PR 由 GitHub Actions 验证（`.github/workflows/ci.yml`），在 macOS、Linux、Windows 上编译和测试，在 macOS 与 Linux 上用真实 MySQL 测试。仅改动文档时跳过代码检查。工作流只读仓库，不使用密钥，也不得加入需要密钥的步骤。macOS 没有分到机器时不阻止合并，但须在 PR 中写明没有验证。
+
+提交 PR 前在本地按改动范围检查，不必全跑：
 
 | 改动 | 需要运行 |
 |---|---|
 | 仅文档 | 无 |
-| 某个 crate 或插件 | `cargo fmt --all --check`，以及对该 crate 和依赖它的 crate 运行 clippy 与测试 |
-| 平台相关代码、含 C 等原生代码的依赖 | 上一项，其他系统由 CI 验证 |
-| `web/` | 仅前端检查 |
-| 工具链、workspace 配置 | 上述各项，其余由 CI 验证 |
+| 某个 crate 或插件 | `./scripts/lint.sh`，以及对该 crate 和依赖它的 crate 运行 clippy 与测试 |
+| `web/` | `./scripts/lint.sh`，以及在 `web/` 中运行 `pnpm typecheck`、`pnpm coverage`、`pnpm build` |
+| 依赖 | 上述对应项，加 `cargo-deny --locked check` 与 `pnpm --dir web audit` |
+| 工具链、workspace 配置 | `./scripts/ci.sh` |
 
 单个 crate 的检查示例（有依赖方时追加对应的 `-p`）：
 
@@ -68,20 +98,6 @@ cargo clippy -p custos-protocol --all-targets --locked -- -D warnings
 cargo test -p custos-protocol --locked
 ```
 
-前端检查在 `web/` 目录运行：
-
-```bash
-pnpm install --frozen-lockfile
-pnpm lint
-pnpm typecheck
-pnpm test
-pnpm build
-```
-
-开发中只跑正在修改的测试，提交 PR 前按上表跑一次即可。同一提交已通过的检查不重复运行。
-
-`./scripts/ci.sh` 可在本地完整检查一次，其中的跨系统编译检查不包括含 C 代码依赖的包，这些包由 CI 在各系统上实际编译。插件应使用 `cfg!(…)` 表达式而非 `#[cfg(…)]` 区分系统，使各分支在任何系统上都参与编译；确需系统专有接口时除外。
+开发中只跑正在修改的测试，提交 PR 前按上表跑一次即可。同一提交已通过的检查不重复运行。插件应使用 `cfg!(…)` 表达式而非 `#[cfg(…)]` 区分系统，使各分支在任何系统上都参与编译；确需系统专有接口时除外。
 
 PR 描述须写明运行了哪些检查、在哪个系统上、结果如何，以及哪些系统的运行时行为尚未验证，不得把“编译通过”写成“测试通过”。
-
-不得为了通过 CI 而跳过、删除或弱化测试。

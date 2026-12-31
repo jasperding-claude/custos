@@ -559,7 +559,6 @@ async fn presets() -> Test {
     timeout(Duration::from_secs(30), async {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("db");
-        // 旧版数据库只有第一个迁移，已有任务须保留。
         {
             custos_platform::prepare_database(&path)?;
             let mut db=sqlx::SqliteConnection::connect_with(&sqlx::sqlite::SqliteConnectOptions::new().filename(&path)).await?;
@@ -609,7 +608,6 @@ async fn presets() -> Test {
         }
         let other = create("备用", "run", json!("y")).await?.summary.id;
 
-        // 改名不能与其他配置重复，保留原名可以。
         assert_eq!(
             failed(e.update_preset(id, 1, "备用", json!("x")).await),
             Some(TaskError::PresetExists)
@@ -630,7 +628,6 @@ async fn presets() -> Test {
         drop(rx);
         e.shutdown().await?;
 
-        // 重新打开后保留，且编号不复用。
         let (host, rx) = fake()?;
         let e = TaskEngine::open(&path, host, None).await?;
         assert_eq!(e.presets().await?[0].id, other);
@@ -708,32 +705,7 @@ async fn exercise_connections() -> Test {
     let engine = with_file(&path, host, Some(1)).await?;
     let c = engine.create_connection("test", input("before")).await?;
     let blocker = call(&mut rx, create(&engine).await?).await?;
-    assert!(matches!(
-        engine
-            .create_bound_preset(
-                "mismatch",
-                "other",
-                "test_connection",
-                json!({}),
-                Some(c.id)
-            )
-            .await,
-        Err(TaskError::ConnectionInvalid)
-    ));
-    assert!(matches!(
-        engine
-            .create_with_connection("other", "test_connection", json!({}), Some(c.id))
-            .await,
-        Err(TaskError::ConnectionInvalid)
-    ));
-    assert!(matches!(
-        engine.test_draft("other", input("edit"), Some(c.id)).await,
-        Err(TaskError::ConnectionInvalid)
-    ));
-    assert!(matches!(
-        engine.create_connection("other", input(" before ")).await,
-        Err(TaskError::ConnectionExists)
-    ));
+    reject_mismatched_connections(&engine, &c).await?;
     let queued = engine.test_saved(c.id).await?.summary;
     assert_eq!(engine.active_counts().await?, (1, 1));
     assert_eq!(queued.connection_name.as_deref(), Some("before"));
@@ -862,7 +834,6 @@ async fn damaged_or_missing_connection_fails_without_invoking_plugin() -> Test {
     engine.create_connection("test", input("second")).await?;
     drop(rx);
     engine.shutdown().await?;
-    // 模拟离线替换密文以及恢复了没有对应连接的队列。
     let (mut store, pool) = Store::open(&path).await?;
     sqlx::raw_sql("UPDATE connection_secrets SET (nonce,ciphertext)=
         (SELECT nonce,ciphertext FROM connection_secrets WHERE connection_id=1) WHERE connection_id=2;
@@ -1001,7 +972,6 @@ async fn blocked_key_does_not_block_work_cancel_or_shutdown() -> Test {
     .await;
     release.send(())?;
     let second = outcome??;
-    // 恢复逻辑也会标记中断，必须在引擎重开之前检查。
     let (mut store, pool) = Store::open(&path).await?;
     let state: String = sqlx::query_scalar("SELECT state FROM tasks WHERE id=?")
         .bind(second)
@@ -1056,7 +1026,6 @@ async fn exercise_views() -> Test {
         .get_mut("test")
         .ok_or("missing")?;
     let m = &mut Arc::get_mut(&mut client.plugin).ok_or("shared")?.manifest;
-    // 即使绕过清单解析，核心仍须拒绝危险、非安全以及无需连接的动作。
     for name in ["test_connection", "crash", "run", "count"] {
         m.views.push(custos_protocol::View {
             id: format!("v-{name}"),
@@ -1082,60 +1051,8 @@ async fn exercise_views() -> Test {
         let e = engine.clone();
         tokio::spawn(async move { e.query_view("test", view, c.id, json!({"n":n})).await })
     };
-    let a = run(1);
-    let Some(Command::Invoke(first)) = rx.recv().await else {
-        return Err("invoke".into());
-    };
-    let b = run(1);
-    while engine.views.waiters() != 2 {
-        tokio::task::yield_now().await;
-    }
-    a.abort();
-    let _ = a.await;
-    assert!(!first.reply.is_closed());
-    for n in 0..140 {
-        first.events.send(log(0, n)).await?;
-    }
-    first.reply.send(success()).map_err(|_| "reply")?;
-    drop(first.events);
-    let data = b.await??;
-    assert_eq!(data.output, 42);
-    assert_eq!(data.events.len(), 128);
-    assert!(data.truncated);
-    drop(first.view);
-    let old = run(2);
-    let Some(Command::Invoke(pending)) = rx.recv().await else {
-        return Err("invoke".into());
-    };
-    engine
-        .update_connection(c.id, c.version, input("updated"))
-        .await?;
-    let changed = run(2);
-    let other = run(3);
-    let fourth = run(4);
-    let mut calls = vec![pending];
-    for _ in 0..3 {
-        let Some(Command::Invoke(call)) = rx.recv().await else {
-            return Err("invoke".into());
-        };
-        calls.push(call);
-    }
-    assert!(matches!(run(5).await?, Err(TaskError::ViewBusy)));
-    assert!(engine.list(None, 10).await?.is_empty());
-    assert_eq!(engine.max_event_id().await?, 0);
-    let task = call(&mut rx, create(&engine).await?).await?;
-    old.abort();
-    let _ = old.await;
-    assert!(matches!(rx.recv().await,Some(Command::Abandon(id)) if id==calls[0].id));
-    assert!(!task.reply.is_closed());
-    task.reply.send(success()).map_err(|_| "reply")?;
-    drop(task.events);
-    for call in calls {
-        let _ = call.reply.send(Err(Error::Exited));
-    }
-    for job in [changed, other, fourth] {
-        assert!(matches!(job.await?, Err(TaskError::ViewFailed(_))));
-    }
+    shared_view(&engine, &mut rx, &run).await?;
+    concurrent_views(&engine, &mut rx, &run, &c).await?;
     let slow = run(6);
     let Some(Command::Invoke(hang)) = rx.recv().await else {
         return Err("invoke".into());
@@ -1223,7 +1140,6 @@ async fn metrics_outside_queue_and_auth_pause() -> Test {
             serde_json::to_value(e.metrics(c.id, 1).await?)?["auth_failed"],
             true
         );
-        // 关闭采集的连接重新启用后可采集，已删除连接的断点也应被清理。
         e.delete_connection(c.id, c.version).await?;
         assert!(matches!(
             e.metrics(c.id, 1).await,
@@ -1264,8 +1180,6 @@ async fn metrics_outside_queue_and_auth_pause() -> Test {
     .await?
 }
 
-// 用同一数据目录重启。前三个连接分别被冻结、缺少插件和认证失败。
-// 即使距失败已远超五分钟，也只允许余下连接发起登录。
 #[tokio::test]
 async fn metrics_startup_filters_and_staggers() -> Test {
     timeout(Duration::from_secs(45), async {
@@ -1395,7 +1309,6 @@ async fn metrics_preserves_corrupt_or_newer_database() -> Test {
 #[tokio::test]
 async fn metrics_unwritable_path_keeps_service_running() -> Test {
     let dir = tempfile::tempdir()?;
-    // 用目录占住文件路径，管理员运行时也不能当作数据库写入。
     std::fs::create_dir(dir.path().join("db.metrics"))?;
     let (host, mut rx) = collecting()?;
     let e = with_file(&dir.path().join("db"), host, None).await?;
@@ -1592,5 +1505,153 @@ async fn metrics_waits_for_unlock_and_test_resumes_auth() -> Test {
     assert_eq!(keys.1.load(std::sync::atomic::Ordering::SeqCst), 1);
     drop(rx);
     e.shutdown().await?;
+    Ok(())
+}
+
+async fn concurrent_views(
+    engine: &TaskEngine,
+    rx: &mut Inbox,
+    run: &impl Fn(i32) -> tokio::task::JoinHandle<Result<views::ViewResult>>,
+    c: &connections::SavedConnection,
+) -> Test {
+    let old = run(2);
+    let Some(Command::Invoke(pending)) = rx.recv().await else {
+        return Err("invoke".into());
+    };
+    engine
+        .update_connection(c.id, c.version, input("updated"))
+        .await?;
+    let changed = run(2);
+    let other = run(3);
+    let fourth = run(4);
+    let mut calls = vec![pending];
+    for _ in 0..3 {
+        let Some(Command::Invoke(call)) = rx.recv().await else {
+            return Err("invoke".into());
+        };
+        calls.push(call);
+    }
+    assert!(matches!(run(5).await?, Err(TaskError::ViewBusy)));
+    assert!(engine.list(None, 10).await?.is_empty());
+    assert_eq!(engine.max_event_id().await?, 0);
+    let task = call(rx, create(engine).await?).await?;
+    old.abort();
+    let _ = old.await;
+    assert!(matches!(rx.recv().await,Some(Command::Abandon(id)) if id==calls[0].id));
+    assert!(!task.reply.is_closed());
+    task.reply.send(success()).map_err(|_| "reply")?;
+    drop(task.events);
+    for call in calls {
+        let _ = call.reply.send(Err(Error::Exited));
+    }
+    for job in [changed, other, fourth] {
+        assert!(matches!(job.await?, Err(TaskError::ViewFailed(_))));
+    }
+
+    Ok(())
+}
+
+async fn shared_view(
+    engine: &TaskEngine,
+    rx: &mut Inbox,
+    run: &impl Fn(i32) -> tokio::task::JoinHandle<Result<views::ViewResult>>,
+) -> Test {
+    let a = run(1);
+    let Some(Command::Invoke(first)) = rx.recv().await else {
+        return Err("invoke".into());
+    };
+    let b = run(1);
+    while engine.views.waiters() != 2 {
+        tokio::task::yield_now().await;
+    }
+    a.abort();
+    let _ = a.await;
+    assert!(!first.reply.is_closed());
+    for n in 0..140 {
+        first.events.send(log(0, n)).await?;
+    }
+    first.reply.send(success()).map_err(|_| "reply")?;
+    drop(first.events);
+    let data = b.await??;
+    assert_eq!(data.output, 42);
+    assert_eq!(data.events.len(), 128);
+    assert!(data.truncated);
+    drop(first.view);
+
+    Ok(())
+}
+
+async fn reject_mismatched_connections(
+    engine: &TaskEngine,
+    c: &connections::SavedConnection,
+) -> Test {
+    assert!(matches!(
+        engine
+            .create_bound_preset(
+                "mismatch",
+                "other",
+                "test_connection",
+                json!({}),
+                Some(c.id)
+            )
+            .await,
+        Err(TaskError::ConnectionInvalid)
+    ));
+    assert!(matches!(
+        engine
+            .create_with_connection("other", "test_connection", json!({}), Some(c.id))
+            .await,
+        Err(TaskError::ConnectionInvalid)
+    ));
+    assert!(matches!(
+        engine.test_draft("other", input("edit"), Some(c.id)).await,
+        Err(TaskError::ConnectionInvalid)
+    ));
+    assert!(matches!(
+        engine.create_connection("other", input(" before ")).await,
+        Err(TaskError::ConnectionExists)
+    ));
+
+    Ok(())
+}
+
+pub(super) async fn legacy_database(
+    name: &'static str,
+    with_wal: bool,
+) -> std::io::Result<tempfile::TempDir> {
+    tokio::task::spawn_blocking(move || {
+        let dir = tempfile::tempdir()?;
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sqlx-0.8.6");
+        std::fs::copy(source.join(name), dir.path().join(name))?;
+        if with_wal {
+            let wal = format!("{name}-wal");
+            std::fs::copy(source.join(&wal), dir.path().join(&wal))?;
+        }
+        Ok(dir)
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn sqlx_08_task_is_recovered_from_wal() -> Test {
+    for with_wal in [false, true] {
+        let dir = legacy_database("tasks.db", with_wal).await?;
+        let (store, pool) = Store::open(&dir.path().join("tasks.db")).await?;
+        let task: Option<(String, String, String, i64)> =
+            sqlx::query_as("SELECT plugin,action,state,created_at FROM tasks WHERE id=1")
+                .fetch_optional(&pool)
+                .await?;
+        assert_eq!(
+            task,
+            with_wal.then(|| (
+                "test".into(),
+                "run".into(),
+                "queued".into(),
+                1_700_000_000_000
+            ))
+        );
+        pool.close().await;
+        store.db.close().await?;
+    }
     Ok(())
 }

@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite'
+import { defineConfig } from 'vitest/config'
 import vue from '@vitejs/plugin-vue'
 import { request } from 'node:http'
 const token = process.env.CUSTOS_TOKEN
@@ -10,6 +10,14 @@ export default defineConfig({
     strictPort: true,
     cors: false,
     headers: { 'X-Frame-Options': 'DENY' },
+  },
+  test: {
+    coverage: {
+      provider: 'v8',
+      include: ['src/**'],
+      exclude: ['src/main.ts', 'src/**/*.test.ts'],
+      reporter: ['text', 'lcovonly'],
+    },
   },
   plugins: [
     vue(),
@@ -34,7 +42,6 @@ export default defineConfig({
             res.writeHead(503).end()
             return
           }
-          // 仅转发必要的头，避免将代理凭据交给客户端或其他主机。
           const headers: Record<string, string> = {
             authorization: 'Bearer ' + token,
           }

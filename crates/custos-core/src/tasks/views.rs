@@ -1,4 +1,3 @@
-//! 实时查询只读连接快照，通知随响应返回，不经过任务写入者。
 use super::*;
 use serde_json::json;
 use std::sync::Mutex;
@@ -34,7 +33,6 @@ pub(super) struct Queries {
 }
 
 impl<T: Default> Gates<T> {
-    // 视图从取快照到结束持读锁；改密入队到暂存提交持写锁，防止旧快照跨越改密。
     pub(super) fn gate(&self, id: i64) -> Result<Arc<T>> {
         let mut gates = self.0.lock().map_err(|_| TaskError::Closed)?;
         gates.retain(|_, v| v.strong_count() > 0);
@@ -134,7 +132,6 @@ impl TaskEngine {
         let mut map = self.views.flights.lock().map_err(|_| TaskError::Closed)?;
         if let Some(tx) = map.get(&key) {
             let rx = tx.subscribe();
-            // 最后一位等待者已离开时不能复活正在取消的调用。
             if tx.receiver_count() > 1 {
                 return Ok(rx);
             }
@@ -161,7 +158,6 @@ impl TaskEngine {
                 let data = snapshot.resolve(&host, &key.plugin, &keys, None).await?;
                 params.connection = crate::redact::wire(&data);
                 let (events, mut stream) = mpsc::channel(8);
-                // 名额直到插件实际响应或进程退出才归还，包括取消等待期。
                 let (reply, mut guard) = host
                     .enqueue(&key.plugin, params, events, Some(permit))
                     .await

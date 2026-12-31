@@ -57,7 +57,6 @@ async function load() {
     event: event.value || undefined,
     action: action.value.trim() || undefined,
     from: time(from.value),
-    // 输入精确到分钟，包含所选的这一分钟。
     to: until === undefined ? undefined : until + 59_999,
   }
   try {

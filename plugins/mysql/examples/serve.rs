@@ -1,5 +1,3 @@
-//! 供 scripts/verify.mjs 使用：启动临时 MySQL，并保持一个可供终止的会话。
-//! 就绪后输出一行 JSON，标准输入关闭时停止服务端并删除数据。没有 mysqld 时输出 null。
 use custos_test_mysql::{Result, Template, find};
 use mysql_async::{Conn, OptsBuilder, prelude::Queryable};
 
@@ -33,7 +31,6 @@ async fn main() -> Result {
     }
     admin.query_drop("GRANT ALL ON *.* TO ops@'%'").await?;
     let version: Option<String> = admin.query_first("SELECT VERSION()").await?;
-    // 真实行锁等待，用于验证层级、详情和终止阻塞方后的清理。
     admin.query_drop("CREATE DATABASE shop").await?;
     admin
         .query_drop("CREATE TABLE shop.orders(id INT PRIMARY KEY,n INT) ENGINE=InnoDB")

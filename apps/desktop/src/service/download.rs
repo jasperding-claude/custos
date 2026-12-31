@@ -1,4 +1,3 @@
-//! 只接受登记的文件编号。校验完成之前，目标文件保持原样。
 use super::*;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
@@ -8,7 +7,6 @@ fn write_error() -> Failure {
     failure("write_failed", "无法保存文件，请检查目录权限与磁盘空间")
 }
 
-/// 取消只中止传输。校验通过后的原子替换一旦开始，就等待其真实结果。
 pub struct VerifiedDownload {
     file: tempfile::TempPath,
     destination: PathBuf,
@@ -26,7 +24,6 @@ impl VerifiedDownload {
     }
 }
 
-// 保留复合扩展名，以登记时间区分同名文件。`offset` 为页面所在时区与 UTC 相差的分钟数，与界面显示一致。
 fn filename(path: &str, created_at: i64, offset: i32, id: u64, index: usize) -> String {
     let name: String = path
         .rsplit(['/', '\\'])
@@ -103,7 +100,6 @@ impl Service {
 
 async fn save(mut response: reqwest::Response, path: PathBuf) -> Result<VerifiedDownload> {
     let invalid = || failure("checksum", "SHA-256 校验失败，未保存文件");
-    // 下载接口以登记时的 SHA-256 作为强 ETag，不依赖页面传来的校验值。
     let expected = response
         .headers()
         .get(reqwest::header::ETAG)
@@ -160,7 +156,6 @@ mod tests {
         }
     }
 
-    // 声明固定长度，写入部分内容后等待客户端主动断开。
     async fn response(data: &'static str) -> Test<reqwest::Response> {
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = server.local_addr()?;
@@ -201,7 +196,6 @@ mod tests {
             }
             pending.abort();
             assert!(matches!(pending.await,Err(e) if e.is_cancelled()));
-            // 取消时可能仍有一次阻塞写入在收尾。
             while fs::read_dir(dir.path())?.count() != 1 {
                 tokio::task::yield_now().await
             }

@@ -9,8 +9,6 @@ use tokio::{
     process::Command,
 };
 
-/// 连接的等待时间。Windows 收到拒绝后仍会重试约 2 秒才报告，
-/// 等待过短会把关闭的端口误判为没有响应。
 pub fn patience(limit: Duration) -> Duration {
     if cfg!(windows) {
         limit.max(Duration::from_secs(3))
@@ -110,7 +108,6 @@ async fn executable(tool: &str) -> Result<PathBuf> {
     };
     let mut dirs: Vec<PathBuf> = dirs.into_iter().map(PathBuf::from).collect();
     if tool == "iperf3" {
-        // 由用户自行安装，不在系统目录中。从访达启动的 App 没有完整的 PATH，因此补充常见位置。
         if !cfg!(windows) {
             dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
         }
@@ -129,7 +126,6 @@ async fn executable(tool: &str) -> Result<PathBuf> {
     Err(error(code::TOOL_MISSING, &format!("缺少系统工具 {tool}")))
 }
 
-// 每次调用最多运行一个系统命令。外层取消会丢弃读取 future，随后显式终止并回收进程。
 #[derive(Default)]
 pub struct Commands(tokio::sync::Mutex<Option<tokio::process::Child>>);
 impl Commands {
@@ -257,7 +253,6 @@ fn routes(text: &str, kind: Format) -> Vec<(String, Option<String>)> {
                     {
                         return None;
                     }
-                    // 只有带 G 标志的才经过网关。直连路由的第二列是本机自己的地址。
                     parts
                         .get(1)
                         .copied()
@@ -278,7 +273,6 @@ fn routes(text: &str, kind: Format) -> Vec<(String, Option<String>)> {
             };
             Some((
                 line.trim().to_owned(),
-                // 隧道接口的 fe80::%utun0 没有主机部分，不是真实的网关地址。
                 gateway
                     .filter(|s| {
                         ip(s)
@@ -368,7 +362,6 @@ pub async fn routing(commands: &Commands) -> Result<Vec<(String, Option<String>)
     Ok(list)
 }
 
-// 只接受驱动报告的协商值。虚拟接口及无数据的平台保留未知。
 pub async fn speed(commands: &Commands, name: &str) -> Option<f64> {
     let speed = if cfg!(target_os = "linux") {
         tokio::fs::read_to_string(PathBuf::from("/sys/class/net").join(name).join("speed"))
@@ -393,7 +386,6 @@ pub async fn speed(commands: &Commands, name: &str) -> Option<f64> {
 
 #[test]
 fn route_formats() {
-    // 按三种系统的已知输出格式编写，非现场采集。
     for (kind, sample, gw) in [
         (
             Format::Mac,
@@ -470,7 +462,6 @@ mod tests {
     use super::*;
     #[test]
     fn localized() {
-        // 按中文 Windows 的格式编写。
         let codes = if cfg!(windows) {
             [10061, 10060, 10051]
         } else if cfg!(target_os = "macos") {
@@ -513,7 +504,6 @@ fn mac_speed() {
     assert_eq!(media_speed("auto"), None);
 }
 
-/// 本机文件描述符、临时端口或缓冲区耗尽。这不是目标端口的状态，应退让后重试。
 pub fn exhausted(e: &Error) -> bool {
     let codes: &[i32] = if cfg!(windows) {
         &[10024, 10048, 10049, 10055]
@@ -530,7 +520,6 @@ fn parse_neighbors(text: &str, kind: Format) -> Vec<std::net::Ipv4Addr> {
         .filter_map(|line| {
             let p: Vec<_> = line.split_whitespace().collect();
             let (ip, mac) = match kind {
-                // 标志位 0x2 表示已完成解析。
                 Format::Linux => {
                     let flags = u32::from_str_radix(p.get(2)?.strip_prefix("0x")?, 16).ok()?;
                     (flags & 2 != 0).then_some((*p.first()?, *p.get(3)?))?
@@ -542,14 +531,12 @@ fn parse_neighbors(text: &str, kind: Format) -> Vec<std::net::Ipv4Addr> {
                 .split([':', '-'])
                 .map(|h| u8::from_str_radix(h, 16).ok())
                 .collect::<Option<_>>()?;
-            // 排除未解析、全零以及广播、组播地址。
             (mac.len() == 6 && mac.iter().any(|b| *b != 0) && mac[0] & 1 == 0)
                 .then(|| ip.parse().ok())?
         })
         .collect()
 }
 
-/// 系统邻居表中的有效 IPv4 条目。
 pub async fn neighbors(commands: &Commands) -> Vec<std::net::Ipv4Addr> {
     if cfg!(target_os = "linux") {
         let text = tokio::fs::read_to_string("/proc/net/arp")
@@ -568,13 +555,11 @@ pub async fn neighbors(commands: &Commands) -> Vec<std::net::Ipv4Addr> {
     )
 }
 
-/// 是否值得展示：排除主机路由、回环、链路本地和组播，保留默认路由和真实网段。
 pub fn notable(line: &str, gateway: Option<&str>) -> bool {
     let first = line.split_whitespace().next().unwrap_or_default();
     if first == "default" {
         return gateway.is_some();
     }
-    // Linux 内核自动维护的本机与广播路由。
     if ["local", "broadcast", "multicast", "anycast"].contains(&first) {
         return false;
     }
@@ -588,13 +573,11 @@ pub fn notable(line: &str, gateway: Option<&str>) -> bool {
                 && addr
                     .parse::<std::net::Ipv6Addr>()
                     .is_ok_and(|ip| !ip.is_unicast_link_local() && !ip.is_multicast())
-                // 无法识别的格式原样展示，避免隐藏信息。
                 || !first.contains(':') && !first.contains('.')
         }
     }
 }
 
-/// 解析 `routing` 返回的一行中的 IPv4 目的网段，默认路由返回前缀 0。
 pub fn destination(line: &str) -> Option<(std::net::Ipv4Addr, u8)> {
     route_destination(line, cfg!(windows))
 }
@@ -606,7 +589,6 @@ fn route_destination(line: &str, windows: bool) -> Option<(std::net::Ipv4Addr, u
         Some((a, p)) => (a, Some(p.parse::<u8>().ok().filter(|p| *p <= 32)?)),
         None => (first, None),
     };
-    // macOS 会省略末尾的零，例如 192.168.1 或 172.16/12。
     let mut octets = [0; 4];
     let parts: Vec<_> = addr.split('.').collect();
     if parts.len() > 4 {
@@ -628,7 +610,6 @@ fn route_destination(line: &str, windows: bool) -> Option<(std::net::Ipv4Addr, u
 
 #[test]
 fn mac_gateways() {
-    // 采集自 macOS 26.7.3，地址已替换。
     let table = "Internet:\n\
         Destination        Gateway            Flags               Netif Expire\n\
         default            10.6.0.1           UGScg                 en0\n\
@@ -662,7 +643,6 @@ fn mac_gateways() {
         let line = if cfg!(windows) { continue } else { line };
         assert_eq!(notable(line, Some("10.0.0.1")), expected, "{line}");
     }
-    // Windows 的路由表另有掩码列，此样本只适用于其他系统。
     if !cfg!(windows) {
         assert_eq!(shown, ["default", "10.6/18"]);
     }
@@ -670,7 +650,6 @@ fn mac_gateways() {
 
 #[test]
 fn neighbor_and_route_tables() {
-    // 按三种系统的已知格式编写，非现场采集。
     for (kind, text) in [
         (
             Format::Linux,

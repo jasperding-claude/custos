@@ -60,35 +60,27 @@ it('未知结构与未知输入保留为 JSON', () => {
   ])
     expect(supported({ type: 'object', properties: { x: child } })).toBe(false)
 })
-it.each([0, 110, 201, 50000])(
-  '稀疏历史 %i 条，分页定位尾部、限量去重',
-  async (n) => {
-    const entries = Array.from(
-      { length: n },
-      (_, i) => ({ id: i * 13 + 20 }) as Entry,
-    )
-    let read = 0
-    const result = await recent(
-      {
-        ...http,
-        async history(_, after, limit) {
-          const rest = entries.filter((e) => e.id > after)
-          const items = rest.slice(0, limit)
-          read += items.length
-          return { items, next: rest.length > limit ? items.at(-1)!.id : null }
-        },
+it.each([0, 110, 201, 50000])('稀疏历史 %i 条，分页定位尾部、限量去重', async (n) => {
+  const entries = Array.from({ length: n }, (_, i) => ({ id: i * 13 + 20 }) as Entry)
+  let read = 0
+  const result = await recent(
+    {
+      ...http,
+      async history(_, after, limit) {
+        const rest = entries.filter((e) => e.id > after)
+        const items = rest.slice(0, limit)
+        read += items.length
+        return { items, next: rest.length > limit ? items.at(-1)!.id : null }
       },
-      1,
-      () => true,
-    )
-    expect(result.items).toEqual(n > 200 ? entries.slice(-100) : entries)
-    expect(result.trimmed).toBe(n > 200)
-    expect(read).toBeLessThan(3000)
-    expect(merge(entries.slice().reverse(), result.items).items).toEqual(
-      entries.slice(-1000),
-    )
-  },
-)
+    },
+    1,
+    () => true,
+  )
+  expect(result.items).toEqual(n > 200 ? entries.slice(-100) : entries)
+  expect(result.trimmed).toBe(n > 200)
+  expect(read).toBeLessThan(3000)
+  expect(merge(entries.slice().reverse(), result.items).items).toEqual(entries.slice(-1000))
+})
 it('再次执行保留原值和省略的字段，未知结构降级不丢参数', () => {
   const schema: Schema = {
     type: 'object',
@@ -113,18 +105,25 @@ it('再次执行保留原值和省略的字段，未知结构降级不丢参数'
 })
 it('真实插件的所有输入定义均可生成字段', () => {
   const manifests = import.meta.glob<string>('../../plugins/*/plugin.toml', {
-    query: '?raw', eager: true, import: 'default',
+    query: '?raw',
+    eager: true,
+    import: 'default',
   })
   const schemas = import.meta.glob<Schema>('../../plugins/*/**/*.json', {
-    eager: true, import: 'default',
+    eager: true,
+    import: 'default',
   })
   expect(Object.keys(manifests).length).toBeGreaterThan(0)
   for (const [file, source] of Object.entries(manifests)) {
     const { actions } = parse(source)
     if (!Array.isArray(actions) || !actions.length) throw new Error(file)
     for (const action of actions) {
-      if (typeof action !== 'object' || !('input_schema' in action) ||
-          typeof action.input_schema !== 'string') throw new Error(file)
+      if (
+        typeof action !== 'object' ||
+        !('input_schema' in action) ||
+        typeof action.input_schema !== 'string'
+      )
+        throw new Error(file)
       const path = file.replace(/plugin\.toml$/, action.input_schema)
       expect(schemas[path], path).toBeDefined()
       expect(supported(schemas[path]), path).toBe(true)
@@ -143,12 +142,14 @@ it('网络图字段从仅含本机开始，提交前检查', () => {
   validate(schema, value, errors)
   expect(errors['/g']).toContain('连线')
   const g = {
-    nodes: [{ id: 'a', kind: 'local' }, { id: 'b', address: 'b.test' }],
+    nodes: [
+      { id: 'a', kind: 'local' },
+      { id: 'b', address: 'b.test' },
+    ],
     edges: [{ id: '1', source: 'a', target: 'b', port: 1 }],
   }
   const good: Record<string, string> = {}
   expect(validate(schema, { g }, good)).toEqual({ g })
   expect(good).toEqual({})
-  // 结构不完整的旧数据仍可用 JSON 修改。
   expect(prepare(schema, { g: { nodes: [] } }).raw).toBe(true)
 })

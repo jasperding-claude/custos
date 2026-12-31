@@ -1,8 +1,6 @@
 import { parse, isSafeNumber, LosslessNumber, stringify } from 'lossless-json'
 export function decode(text: string) {
-  return parse(text, null, (s) =>
-    isSafeNumber(s) ? Number(s) : new LosslessNumber(s),
-  )
+  return parse(text, null, (s) => (isSafeNumber(s) ? Number(s) : new LosslessNumber(s)))
 }
 export function pretty(v: unknown) {
   return stringify(v, null, 2) ?? ''
@@ -93,9 +91,7 @@ export interface PresetSummary {
 export interface Preset extends PresetSummary {
   input: unknown
 }
-/** 导入导出的内容，不含编号和版本。 */
 export type PresetContent = Pick<Preset, 'name' | 'plugin' | 'action' | 'input'>
-/** 已保存的连接。secrets 只有已设置的字段名，内容从不返回。 */
 export type Environment = 'production' | 'test'
 export type CredentialSide = 'current' | 'staged'
 export interface Saved {
@@ -113,7 +109,6 @@ export interface Saved {
     task_id: number
     state: string
     at: number
-    /** 测试之后连接没有修改过。 */
     current: boolean
   } | null
 }
@@ -123,7 +118,6 @@ export interface Draft {
   name: string
   plugin: string
   config: unknown
-  /** 缺少的字段保持原值，null 表示清除。 */
   secrets: Record<string, string | null>
 }
 export interface Confirm {
@@ -169,11 +163,7 @@ export interface Page<T> {
   next: number | null
 }
 export type Connection =
-  | '连接中'
-  | '已连接'
-  | '正在重连'
-  | '令牌无效，请重启服务并刷新'
-  | '游标异常，请刷新'
+  '连接中' | '已连接' | '正在重连' | '令牌无效，请重启服务并刷新' | '游标异常，请刷新'
 export interface Observer {
   event: (e: Entry) => void
   status: (s: Connection) => void
@@ -195,11 +185,7 @@ export interface History {
 }
 export interface Transport {
   metrics(id: number, hours: number, signal: AbortSignal): Promise<History>
-  backups(
-    before?: number,
-    connection?: number,
-    status?: string,
-  ): Promise<Page<Backup>>
+  backups(before?: number, connection?: number, status?: string): Promise<Page<Backup>>
   backup(id: number): Promise<Backup>
   patchBackup(
     id: number,
@@ -211,16 +197,8 @@ export interface Transport {
   download(id: number, index: number, signal: AbortSignal): Promise<string>
   schedules(): Promise<{ items: Schedule[] }>
   previewSchedule(cron: string, zone: string): Promise<RulePreview>
-  createSchedule(
-    plugin: string,
-    action: string,
-    values: ScheduleInput,
-  ): Promise<Schedule>
-  updateSchedule(
-    id: number,
-    version: number,
-    values: ScheduleInput,
-  ): Promise<Schedule>
+  createSchedule(plugin: string, action: string, values: ScheduleInput): Promise<Schedule>
+  updateSchedule(id: number, version: number, values: ScheduleInput): Promise<Schedule>
   deleteSchedule(id: number, version: number): Promise<void>
   runSchedule(id: number): Promise<Task>
   runs(id: number, before?: number): Promise<Page<ScheduleRun>>
@@ -262,7 +240,6 @@ export interface Transport {
   createConnection(draft: Draft): Promise<Saved>
   updateConnection(id: number, version: number, draft: Draft): Promise<Saved>
   deleteConnection(id: number, version: number): Promise<void>
-  /** 测试已保存的连接。 */
   testConnection(id: number, side?: CredentialSide): Promise<Task>
   rotate(
     id: number,
@@ -271,7 +248,6 @@ export interface Transport {
     confirm: Confirm,
   ): Promise<Task>
   resolveRotation(id: number, side: CredentialSide, version: number): Promise<Saved>
-  /** 测试尚未保存的内容。带 id 时，未填写的敏感字段取自该连接。 */
   testDraft(draft: Omit<Draft, 'environment'>, id?: number): Promise<Task>
   audit(filter: AuditFilter): Promise<Page<AuditEntry>>
   subscribe(observer: Observer): () => void
@@ -283,7 +259,6 @@ export class ApiError extends Error {
     message: string,
     public path?: string,
     public rule?: string,
-    /** 服务返回的其余内容，因错误码而异。 */
     public data: { detail?: string; tasks?: number[]; presets?: number[] } = {},
   ) {
     super(status === 401 ? '令牌无效，请重启服务并刷新' : message)

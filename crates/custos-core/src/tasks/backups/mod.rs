@@ -1,4 +1,3 @@
-//! 备份编号复用创建任务编号，运行中的引用由任务表和下载流持有。
 use super::*;
 use custos_protocol::Artifact;
 use serde_json::json;
@@ -31,17 +30,14 @@ pub struct Backup {
     pub summary: Value,
     pub verified_at: i64,
     pub verified: bool,
-    /// 最近一次实际恢复验证成功的时间。
     pub tested_at: Option<i64>,
     pub status: &'static str,
     pub locked: bool,
     pub note: String,
     pub version: i64,
     pub source: &'static str,
-    /// 产生它的计划。计划删除后只剩编号。
     pub schedule_id: Option<i64>,
     pub schedule_name: Option<String>,
-    /// 按保留天数计算。另有份数规则或锁定时可能保留更久。
     pub retain_until: Option<i64>,
     pub encrypted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -107,7 +103,6 @@ impl Backup {
             lease: None,
         })
     }
-    /// 先标记，再删文件，最后删记录。中断后由下次启动或下次清理继续。
     pub(super) async fn remove(self, requests: &mpsc::Sender<Request>, edit: Edit) -> Result<()> {
         let id = self.id;
         let send = async |change| {
@@ -127,14 +122,13 @@ impl Backup {
     }
     pub(super) async fn get(db: &mut SqliteConnection, id: i64) -> Result<Self> {
         Self::read(
-            sqlx::query(&format!("{SELECT} WHERE b.id=?"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT} WHERE b.id=?")))
                 .bind(id)
                 .fetch_optional(db)
                 .await?
                 .ok_or(TaskError::BackupNotFound)?,
         )
     }
-    // 盘符可能在运行期间消失或重新挂载，每次读取重新判断，不覆盖上次校验结论。
     fn refresh(&mut self) {
         if self.location.root.check().is_err() {
             self.status = "unavailable";
@@ -189,7 +183,6 @@ pub(super) enum Edit {
     Patch(BackupPatch),
     Download,
     Delete(String),
-    /// 按计划的保留规则清理。
     Expire,
     Removed,
 }
@@ -210,7 +203,7 @@ impl TaskEngine {
         let mut result = Vec::new();
         let limit = limit.min(101) as usize;
         while result.len() < limit {
-            let rows=sqlx::query(&format!("{SELECT} WHERE b.id<?1 AND (?2 IS NULL OR b.connection_id=?2) ORDER BY b.id DESC LIMIT ?3"))
+            let rows=sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT} WHERE b.id<?1 AND (?2 IS NULL OR b.connection_id=?2) ORDER BY b.id DESC LIMIT ?3")))
                 .bind(cursor).bind(connection).bind(limit as i64).fetch_all(&self.readers).await?;
             let Some(last) = rows.last() else { break };
             cursor = last.try_get("id")?;

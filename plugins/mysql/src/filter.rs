@@ -1,11 +1,8 @@
-//! 恢复前按行处理 mysqldump 的输出，使其只写入指定的库；以及粗略检查任意 SQL 文件。
-//! 数据行（INSERT）原样通过，内存占用固定。
 use super::Result;
 use crate::client::Fault;
 use crate::grants::identifier;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// 需要逐行处理的行首。其余行原样输出。
 const HEADS: [&str; 10] = [
     "USE `",
     "CREATE DATABASE ",
@@ -18,26 +15,19 @@ const HEADS: [&str; 10] = [
     "DELIMITER ",
     "-- Current Database: ",
 ];
-/// 事件定义含第一行正文，一般远小于此。
 const LINE: usize = 1024 * 1024;
 
 pub struct Rules {
-    /// 备份中的库名到恢复目标。不在其中的库名一律拒绝。
     pub databases: BTreeMap<String, String>,
-    /// 单库备份不含切换数据库的语句。
     pub single: bool,
-    /// 去掉 DEFINER，由当前账号作为所有者。
     pub own: bool,
-    /// 以停用状态创建事件，避免在副本中定时执行。
     pub pause_events: bool,
-    /// 存放账号的系统库不恢复。
     pub skip: &'static str,
 }
 
 #[derive(PartialEq)]
 enum Mode {
     Start,
-    /// 完整读入本行后处理。
     Line,
     Pass,
 }
@@ -46,7 +36,6 @@ pub struct Filter {
     rules: Rules,
     mode: Mode,
     line: Vec<u8>,
-    /// 在存储过程等的正文中，分隔符不是分号。
     body: bool,
     first: bool,
     skipping: bool,
@@ -63,7 +52,6 @@ fn odd(what: &str) -> Fault {
     )
 }
 
-/// 去掉 `DEFINER=账号@主机`。
 fn without_definer(line: &str) -> Option<String> {
     let start = line.find("DEFINER=")?;
     let (_, rest) = identifier(&line[start + 8..])?;
@@ -71,7 +59,6 @@ fn without_definer(line: &str) -> Option<String> {
     Some(format!("{}{rest}", &line[..start]))
 }
 
-/// 引号之外的首个匹配位置。
 fn unquoted(line: &str, wanted: &str) -> Option<usize> {
     let mut quote = None;
     let mut escape = false;
@@ -97,7 +84,6 @@ fn paused(line: &str) -> Option<String> {
     let at = line.len() - rest.len();
     Some(match rest.strip_prefix("ENABLE") {
         Some(tail) => format!("{}DISABLE{tail}", &line[..at]),
-        // 已停用。
         None => line.to_owned(),
     })
 }
@@ -151,7 +137,6 @@ impl Filter {
         Ok(())
     }
 
-    /// 输入结束。处理没有换行的最后一行。
     pub fn end(&mut self, out: &mut Vec<u8>) -> Result<()> {
         if self.line.is_empty() {
             return Ok(());
@@ -202,7 +187,6 @@ impl Filter {
             return Ok(None);
         }
         if let Some(rest) = line.strip_prefix("ALTER DATABASE ") {
-            // 字符集不同时，触发器、存储过程前后会临时修改库的默认值，正文中不会出现。
             let (name, rest) = identifier(rest).ok_or_else(|| odd("库名无法识别"))?;
             return Ok(Some(format!(
                 "ALTER DATABASE {}{rest}",
@@ -240,17 +224,13 @@ impl Filter {
     }
 }
 
-/// 对任意 SQL 文件的粗略检查结果。只能识别常见写法。
 #[derive(Default)]
 pub struct Contents {
     pub databases: BTreeSet<String>,
-    /// 整库删除，后果最严重，单独提示。
     pub drops: BTreeSet<String>,
     pub head: Vec<String>,
     pub size: u64,
-    /// 是否检查了全部内容。
     pub complete: bool,
-    /// 有不带库名的语句，会写入所选的库。
     pub unqualified: bool,
     line: Vec<u8>,
     used: bool,
@@ -258,7 +238,6 @@ pub struct Contents {
 
 const HEAD: usize = 12;
 
-/// 读取一个名称，可不带引号。
 fn word(s: &str) -> Option<(String, &str)> {
     let s = s.trim_start();
     if s.starts_with('`') {
@@ -270,7 +249,6 @@ fn word(s: &str) -> Option<(String, &str)> {
     (end > 0).then(|| (s[..end].to_owned(), &s[end..]))
 }
 
-/// 依次跳过关键字，不区分大小写。
 fn after<'a>(s: &'a str, words: &[&str]) -> Option<&'a str> {
     words.iter().try_fold(s, |s, w| {
         let s = s.trim_start();
@@ -281,7 +259,6 @@ fn after<'a>(s: &'a str, words: &[&str]) -> Option<&'a str> {
     })
 }
 
-/// 去掉 `/*!32312 IF NOT EXISTS*/` 等版本注释的外壳。
 fn plain(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
@@ -307,7 +284,6 @@ impl Contents {
         while !rest.is_empty() {
             let end = rest.iter().position(|b| *b == b'\n');
             let (now, next) = rest.split_at(end.map_or(rest.len(), |i| i + 1));
-            // 只看每行开头，数据行可能很长。
             let room = 4096usize.saturating_sub(self.line.len());
             self.line.extend_from_slice(&now[..now.len().min(room)]);
             if end.is_some() {

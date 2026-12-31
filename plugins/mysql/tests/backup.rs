@@ -1,6 +1,3 @@
-//! 用真实服务端与官方工具验证备份和导出。
-//! `CUSTOS_TEST_MYSQLD` 指定服务端，`CUSTOS_TEST_MYSQL_TOOLS` 指定客户端工具目录，
-//! `CUSTOS_TEST_MYSQL_CLIENT` 可另行指定恢复所用 mysql 的目录。
 mod common;
 use common::*;
 use custos_test_mysql::{Certs, Result, Server, Template, find};
@@ -14,9 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// 含选项文件中所有须转义的字符。
 const HARD: &str = " T019-\"私'密\\n#;=\t[x]\\ ";
-/// Windows 上的工具不能接收中文名称，另行验证其被拒绝。
 const ODD: &str = if cfg!(windows) {
     "-odd `x %_"
 } else {
@@ -73,9 +68,7 @@ impl Env {
             .map(|e| Ok(e?.path()))
             .collect::<std::io::Result<_>>()?)
     }
-    /// 用官方客户端执行 SQL。
     fn restore(&self, database: Option<&str>, sql: &str) -> Result {
-        // 默认使用与 mysqldump 同一目录的客户端，不依赖 PATH。
         let program = std::env::var("CUSTOS_TEST_MYSQL_CLIENT")
             .map_or_else(|_| self.client.clone(), |d| Path::new(&d).join("mysql"));
         let file = self.tmp.path().join("restore.sql");
@@ -97,7 +90,6 @@ impl Env {
         }
         Ok(())
     }
-    /// 等待 mysqldump 在服务端出现等待锁的会话，返回会话编号。
     async fn waiting(&mut self) -> Result<u32> {
         let deadline = Instant::now() + LIMIT;
         while Instant::now() < deadline {
@@ -149,14 +141,12 @@ async fn real_backup() -> Result {
     let tmp = tempfile::tempdir()?;
     let data = tmp.path().join("data");
     fs::create_dir(&data)?;
-    // 用户自己的配置与环境变量不得影响备份。
     let home = tmp.path().join("home");
     fs::create_dir(&home)?;
     fs::write(
         home.join(".my.cnf"),
         "[client]\nuser=evil\nport=1\n[mysqldump]\nno-data\nskip-comments\n",
     )?;
-    // 换了主目录后仍能找到用 mise 安装的客户端工具。
     #[cfg(unix)]
     if let Some(real) = std::env::var_os("HOME") {
         let share = home.join(".local/share");
@@ -222,7 +212,6 @@ async fn real_backup() -> Result {
         count: 0,
     };
     if env.version.starts_with("5.7") && tool.starts_with("mysqldump 8.0") {
-        // 该组合不能正确处理中文，只验证 ASCII 可用、其余被拒绝。
         return ascii_only(&mut env).await;
     }
     round_trip(&mut env).await?;
@@ -237,22 +226,18 @@ async fn real_backup() -> Result {
     crash(&mut env).await
 }
 
-/// 工具使用与连接相同的加密方式。
 fn encrypted(template: &Template, plugin: &mut Plugin) -> Result {
     let certs = Certs::new()?;
-    // 服务端拒绝明文，工具若降级便会失败。
     let server = template.start(Some(&certs), &["--require-secure-transport=ON"])?;
     let mut c = connection(server.port, "root", "", "verify");
     if let Ok(dir) = std::env::var("CUSTOS_TEST_MYSQL_TOOLS") {
         c["config"]["tools_dir"] = json!(dir);
     }
     c["config"]["ca_file"] = json!(certs.path("ca.pem"));
-    // 证书按主机名签发，5.7 的工具不识别证书中的 IP。
     c["config"]["host"] = json!("localhost");
     for mode in ["verify", "required", "preferred"] {
         c["config"]["tls"] = json!(mode);
         let dir = tempfile::tempdir()?;
-        // 新实例没有业务库，因此备份系统库。
         plugin.begin_in(
             "backup",
             json!({"databases":["mysql"]}),
@@ -336,7 +321,6 @@ async fn round_trip(env: &mut Env) -> Result {
         let after = snapshot(&mut target, name).await?;
         same(&before, &after)?;
     }
-    // 名称须存在；系统自动生成的库不能备份。
     for bad in ["SHOP2", "sys", "Information_Schema", "--all-databases"] {
         env.refuse("backup", json!({"databases":[bad]}), &c, "invalid_input")?;
     }
@@ -372,7 +356,6 @@ async fn ascii_only(env: &mut Env) -> Result {
     Ok(())
 }
 
-/// 单库备份可以恢复到其他库名，且不影响原库。
 async fn single(env: &mut Env) -> Result {
     let c = env.connection("root", "");
     let (out, sql, _) = env.dump("backup", json!({"databases":["shop"]}), &c)?;
@@ -473,16 +456,13 @@ async fn permissions(env: &mut Env) -> Result {
     env.admin
         .query_drop("GRANT TRIGGER, EVENT, EXECUTE ON shop.* TO part@'%'")
         .await?;
-    // 能看到存储过程，但读不到内容。
     let text = env.plugin_refusal(&one, &c)?;
     assert!(text.contains("shop.p") && text.contains("SELECT"), "{text}");
-    // 看不到其他库时，不能声称备份了全部。
     let text = env.plugin_refusal(&json!({}), &c)?;
     assert!(text.contains("SHOW DATABASES"), "{text}");
     let full = if env.version.starts_with("5.7") {
         "GRANT SELECT ON mysql.proc TO part@'%'"
     } else {
-        // 经角色取得的权限同样有效。
         "CREATE ROLE reader; GRANT SHOW_ROUTINE ON *.* TO reader; GRANT reader TO part@'%'; SET DEFAULT ROLE ALL TO part@'%'"
     };
     env.admin.query_drop(full).await?;
@@ -513,7 +493,6 @@ fn tools_missing(env: &mut Env) -> Result {
                 "Ver 10.19 Distrib 10.11.8-MariaDB, for x",
                 "tool_incompatible",
             ),
-            // 正常退出但没有输出，不能算作成功。
             ("Ver 9.9.9 for x", "incomplete"),
         ] {
             fs::write(
@@ -527,7 +506,6 @@ fn tools_missing(env: &mut Env) -> Result {
     Ok(())
 }
 
-/// 备份期间持续转账，恢复后的总额不变。
 async fn consistency(env: &mut Env) -> Result {
     let mut sql = String::from(
         "CREATE DATABASE bank; USE bank; CREATE TABLE a (id INT PRIMARY KEY, n INT, pad VARCHAR(500)); CREATE TABLE z LIKE a; INSERT INTO a VALUES (1,100,REPEAT('x',500))",
@@ -563,7 +541,6 @@ async fn consistency(env: &mut Env) -> Result {
     Ok(())
 }
 
-/// 等待锁期间检查密码是否外露，然后取消、断开。
 async fn interrupted(env: &mut Env) -> Result {
     let c = env.connection("hard", HARD);
     #[cfg(unix)]
@@ -611,7 +588,6 @@ async fn interrupted(env: &mut Env) -> Result {
     Ok(())
 }
 
-/// 备份期间表被重建，必须失败。
 async fn changed(env: &mut Env) -> Result {
     let c = env.connection("root", "");
     let mut holder = connect(env.source.port, "root", "").await?;
@@ -629,7 +605,6 @@ async fn changed(env: &mut Env) -> Result {
     Ok(())
 }
 
-/// 插件崩溃后遗留的选项文件在下次启动后清除。
 async fn crash(env: &mut Env) -> Result {
     let c = env.connection("hard", HARD);
     let mut holder = connect(env.source.port, "root", "").await?;
@@ -638,7 +613,6 @@ async fn crash(env: &mut Env) -> Result {
     let id = env.waiting().await?;
     env.plugin.child.kill()?;
     env.plugin.child.wait()?;
-    // 实际运行时核心会终止整个进程组。
     env.admin.query_drop(format!("KILL {id}")).await?;
     let file = env.tmp.path().join("data/options/.left.cnf");
     fs::write(&file, "password=x")?;

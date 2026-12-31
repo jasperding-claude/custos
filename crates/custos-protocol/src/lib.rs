@@ -1,5 +1,3 @@
-//! 核心与插件之间的协议类型与编解码。
-
 mod secret;
 pub use secret::{Connection, Secret, Secrets};
 mod codec;
@@ -34,7 +32,6 @@ impl From<std::io::Error> for Error {
     }
 }
 
-// 只显示类型名称，避免新增字段时意外暴露消息内容。
 macro_rules! redacted_debug {
     ($($ty:ty),+) => {$(
         impl std::fmt::Debug for $ty {
@@ -46,5 +43,4 @@ macro_rules! redacted_debug {
 }
 use redacted_debug;
 
-/// 实时调用与持久化任务共用调用协议，编号使用独立前缀。
 pub const VIEW_PREFIX: &str = "view-";

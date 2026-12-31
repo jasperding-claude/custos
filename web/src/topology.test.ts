@@ -1,21 +1,55 @@
 import { expect, it } from 'vitest'
 import {
-  extract, freshId, isGraph, layout, lines, mentions, parents, pathTo, portList, problems,
-  search, worst, type Graph,
+  extract,
+  freshId,
+  isGraph,
+  layout,
+  lines,
+  mentions,
+  parents,
+  pathTo,
+  portList,
+  problems,
+  search,
+  worst,
+  type Graph,
 } from './topology'
 
-// 与 discover 的输出一致：端口从本机直连，链路经过网关。
 const found: Graph = {
   nodes: [
     { id: 'local', label: '本机', address: '10.1.0.2', kind: 'local' },
     { id: '10.1.0.1', address: '10.1.0.1', kind: 'gateway', ports: [] },
-    { id: '10.2.0.10', address: '10.2.0.10', kind: 'host',
-      ports: [{ port: 22, service: 'SSH' }, { port: 5432, service: 'PostgreSQL' }] },
+    {
+      id: '10.2.0.10',
+      address: '10.2.0.10',
+      kind: 'host',
+      ports: [
+        { port: 22, service: 'SSH' },
+        { port: 5432, service: 'PostgreSQL' },
+      ],
+    },
     { id: '10.2.0.9', address: '10.2.0.9', kind: 'host', ports: [] },
   ],
   edges: [
-    { id: 'p1', source: 'local', target: '10.2.0.10', protocol: 'tcp', port: 22, service: 'SSH', status: 'ok', metrics: { avg_ms: 1 } },
-    { id: 'p2', source: 'local', target: '10.2.0.10', protocol: 'tcp', port: 5432, service: 'PostgreSQL', status: 'unstable' },
+    {
+      id: 'p1',
+      source: 'local',
+      target: '10.2.0.10',
+      protocol: 'tcp',
+      port: 22,
+      service: 'SSH',
+      status: 'ok',
+      metrics: { avg_ms: 1 },
+    },
+    {
+      id: 'p2',
+      source: 'local',
+      target: '10.2.0.10',
+      protocol: 'tcp',
+      port: 5432,
+      service: 'PostgreSQL',
+      status: 'unstable',
+    },
     { id: 'r1', source: 'local', target: '10.1.0.1', protocol: 'route', status: 'ok' },
     { id: 'r2', source: '10.1.0.1', target: '10.2.0.10', protocol: 'route', status: 'ok' },
     { id: 'r3', source: '10.1.0.1', target: '10.2.0.9', protocol: 'route', status: 'unverified' },
@@ -108,7 +142,6 @@ it('提取为可验证的网络图，不带上次结果', () => {
     { id: 'p2', source: 'local', target: '10.2.0.10', protocol: 'tcp', port: 5432 },
     { id: 'check:10.2.0.9', source: 'local', target: '10.2.0.9', protocol: 'route' },
   ])
-  // 本机地址会随机器变化，不写入网络图。
   expect(graph.nodes[0]).toEqual({ id: 'local', label: '本机', kind: 'local' })
   expect(isGraph(graph)).toBe(true)
   expect(problems(graph)).toEqual({})
@@ -116,7 +149,10 @@ it('提取为可验证的网络图，不带上次结果', () => {
 
 it('识别不完整的结构与编辑错误', () => {
   for (const bad of [
-    null, {}, { nodes: [], edges: 1 }, { nodes: [{ id: 'a' }, { id: 'a' }], edges: [] },
+    null,
+    {},
+    { nodes: [], edges: 1 },
+    { nodes: [{ id: 'a' }, { id: 'a' }], edges: [] },
     { nodes: [{ id: 'a' }], edges: [{ id: 'e', source: 'a', target: 'gone' }] },
   ])
     expect(isGraph(bad)).toBe(false)

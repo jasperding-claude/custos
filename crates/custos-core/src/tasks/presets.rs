@@ -1,4 +1,3 @@
-//! 已存配置：为任意动作保存命名的输入。核心不解释输入的含义，只按动作的 schema 校验。
 use super::*;
 use sqlx::{Row, sqlite::SqliteRow};
 
@@ -12,7 +11,6 @@ pub struct PresetSummary {
     pub name: String,
     pub plugin: String,
     pub action: String,
-    /// 每次修改递增，用于发现并发修改。
     pub version: i64,
     pub created_at: i64,
     pub updated_at: i64,
@@ -33,7 +31,6 @@ impl std::fmt::Debug for Preset {
     }
 }
 
-/// 经单一写入者执行的修改。
 pub(super) enum Change {
     Create {
         name: String,
@@ -84,10 +81,8 @@ pub(super) fn clean_name(name: &str) -> Result<String> {
 }
 
 impl Store {
-    /// 返回修改后的配置，删除时返回被删除的内容。
     pub async fn change(&mut self, change: Change) -> Result<Preset> {
         let mut tx = self.db.begin().await?;
-        // 先区分不存在与版本不符。写入者只有一个，检查与修改之间不会有其他写入。
         if let Change::Update { id, version, .. } | Change::Delete { id, version } = &change {
             let current: i64 = sqlx::query_scalar("SELECT version FROM presets WHERE id=?")
                 .bind(id)
@@ -143,7 +138,7 @@ impl Store {
                     "INSERT INTO presets(name,plugin,action,input,connection_id,version,created_at,updated_at)
                      VALUES(?,?,?,?,?,1,{NOW},{NOW}) RETURNING *"
                 );
-                sqlx::query(&sql)
+                sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(name)
                     .bind(plugin)
                     .bind(action)
@@ -170,7 +165,7 @@ impl Store {
                     "UPDATE presets SET name=?,input=?,connection_id=?,version=version+1,updated_at={NOW}
                      WHERE id=? RETURNING *"
                 );
-                sqlx::query(&sql)
+                sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(name)
                     .bind(input)
                     .bind(connection_id)
@@ -205,7 +200,6 @@ impl Store {
 }
 
 impl TaskEngine {
-    /// 按插件、动作和名称排序。不读取输入内容。
     pub async fn presets(&self) -> Result<Vec<PresetSummary>> {
         sqlx::query(
             "SELECT id,connection_id,name,plugin,action,version,created_at,updated_at FROM presets
@@ -227,7 +221,6 @@ impl TaskEngine {
         detail(&row)
     }
 
-    /// 输入以明文持久化，请勿传入敏感值。
     pub async fn create_preset(
         &self,
         name: &str,
@@ -261,7 +254,6 @@ impl TaskEngine {
         .await
     }
 
-    /// `version` 须为调用方读取时的版本，不符时返回 `PresetConflict`。
     pub async fn update_preset(
         &self,
         id: i64,
@@ -272,7 +264,6 @@ impl TaskEngine {
         self.patch_preset(id, version, name, input, None).await
     }
 
-    /// 外层 None 表示未提供字段，内层 None 表示显式解除绑定。
     pub async fn patch_preset(
         &self,
         id: i64,

@@ -1,4 +1,3 @@
-//! 插件发现、进程管理与持久化任务引擎。
 mod load;
 mod redact;
 pub mod tasks;
@@ -94,7 +93,6 @@ struct Client {
     stderr: Stderr,
 }
 
-// 独立构建的插件不一定启用任意精度。只在发现越界数字时构造 JSON Pointer。
 fn invalid_number(value: &serde_json::Value) -> Option<String> {
     use serde_json::Value;
     match value {
@@ -176,16 +174,11 @@ impl PluginHost {
         &self.errors
     }
 
-    /// 最近 64 KiB 原始诊断内容，可能包含敏感信息。
     pub fn stderr(&self, plugin: &str) -> Option<Vec<u8>> {
         let bytes = self.clients.get(plugin)?.stderr.lock().ok()?;
         Some(bytes.iter().copied().collect())
     }
 
-    /// 每次调用使用独立的有界事件通道和唯一任务号。事件按序入队，
-    /// 调用方须持续消费，队列满时暂停读取该插件的输出，会拖慢其他调用。
-    /// 接收端关闭后直接丢弃事件。
-    /// 丢弃 future 会请求取消；保留匹配项直到响应或取消超时，迟到结果丢弃。
     pub async fn invoke(
         &self,
         plugin: &str,
@@ -201,7 +194,6 @@ impl PluginHost {
         {
             return Err(Error::Unknown);
         }
-        // 危险动作只能由任务引擎在确认和审计提交后入队。
         if self.clients.get(plugin).is_some_and(|c| {
             c.plugin
                 .manifest
@@ -249,7 +241,6 @@ impl PluginHost {
                 rule: e.kind().keyword().to_owned(),
             });
         }
-        // 使用协议编码器检查包含请求编号和转义字符在内的完整行。
         let mut obj = serde_json::json!({
             "task_id":params.task_id, "action":params.action, "input":params.input
         });

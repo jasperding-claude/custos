@@ -1,24 +1,17 @@
-//! 边传输边识别 mysqldump 的输出：表的边界、行数和结尾标记。内存占用固定。
-
 #[derive(Debug, PartialEq)]
 pub enum Event {
     Database(String),
-    /// 开始输出一张表。
     Table(String),
-    /// 数据结束，附行数。
     Data(u64),
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
-    /// 行首，尚不能判断类型。
     Start,
     Comment,
     Skip,
-    /// INSERT 语句中 VALUES 之前的部分。
     Header,
     Values,
-    /// 字符串内，反斜杠转义下一个字节。
     Text,
     Escape,
 }
@@ -29,7 +22,6 @@ pub struct Scanner {
     quoted: bool,
     depth: u32,
     data: bool,
-    /// 存储过程、触发器等的内容可能与表数据相似，不解析。
     body: bool,
     rows: u64,
     pub completed: bool,
@@ -37,7 +29,6 @@ pub struct Scanner {
 
 const LINE: usize = 1024;
 
-/// 注释行中反引号括起的名称。
 fn name(line: &str) -> Option<String> {
     let start = line.find('`')?;
     let end = line.rfind('`').filter(|e| *e > start)?;
@@ -59,7 +50,6 @@ impl Scanner {
     }
 
     pub fn feed(&mut self, mut bytes: &[u8], events: &mut Vec<Event>) {
-        // 返回匹配字节之后的部分，没有匹配时已读完。
         fn after(bytes: &[u8], stop: impl Fn(u8) -> bool) -> Option<(u8, &[u8])> {
             let i = bytes.iter().position(|b| stop(*b))?;
             Some((bytes[i], &bytes[i + 1..]))
@@ -219,7 +209,6 @@ UNLOCK TABLES;
         table("empty"),
         Event::Data(0),
     ];
-    // 任意切分的结果都相同。
     for size in [1, 2, 7, 4096] {
         let mut s = Scanner::new();
         let mut events = vec![];

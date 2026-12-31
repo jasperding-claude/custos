@@ -403,7 +403,6 @@ async fn create(State(app): State<Shared>, Json(c): Json<Create>) -> Reply<Respo
     .await
 }
 
-/// 创建任务。直接执行与按已存配置执行共用同一套限制。
 async fn launch(
     app: &App,
     plugin: &str,
@@ -412,7 +411,6 @@ async fn launch(
     connection_id: Option<i64>,
     confirm: Option<Value>,
 ) -> Reply<Response> {
-    // 类型不符的确认字段视为缺失，两个入口统一由核心返回具体原因。
     let confirm = confirm.map(|v| Confirmation {
         name: v["name"].as_str().map(str::to_owned),
         preview_task: v["preview_task"].as_i64(),
@@ -428,7 +426,6 @@ async fn presets(State(app): State<Shared>) -> Reply<Response> {
     Ok(Json(json!({"items":app.engine.presets().await?})).into_response())
 }
 
-/// 跨机器导入只提交名称、插件、动作和输入，连接编号仅在本机有效。
 #[derive(Deserialize)]
 struct NewPreset {
     name: String,
@@ -501,7 +498,6 @@ async fn run_preset(
     struct Run {
         confirm: Option<Value>,
     }
-    // 兼容已有客户端发送的空请求体或 JSON null。
     let confirm = if body.is_empty() {
         None
     } else {
@@ -539,7 +535,6 @@ async fn shutdown(State(app): State<Shared>) -> Status {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Page {
-    /// 仅用于任务列表。
     connection_id: Option<i64>,
     before: Option<i64>,
     after: Option<i64>,

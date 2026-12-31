@@ -1,4 +1,8 @@
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "The isolated panic hook test deliberately panics and checks setup failures"
+)]
 use super::*;
 use custos_protocol::{MessageReader, code};
 use serde_json::json;
@@ -389,7 +393,6 @@ fn panic_hook_reports_location_only() {
         return;
     }
 
-    // 独立进程安装真实钩子，避免修改其他测试的全局 panic 行为。
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",

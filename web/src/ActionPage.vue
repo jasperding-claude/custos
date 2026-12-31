@@ -156,7 +156,6 @@ function load(input: unknown, connection?: number) {
   errors.value = {}
   message.value = ''
 }
-/** 读取并校验当前填写的内容，不合格时显示原因并返回 undefined。 */
 function read(): unknown {
   message.value = ''
   errors.value = {}
@@ -178,7 +177,6 @@ const message = ref(''),
   busy = ref(false)
 const dangerous = props.action.risk === 'dangerous'
 
-// 危险动作：先执行预览，核对后输入名称才能执行。预览对应的输入和连接固定不变。
 interface Preview {
   input: unknown
   connection?: number
@@ -397,7 +395,8 @@ async function execute(
       )
       discard()
       task = await request
-    } else task = await session.api.create(props.plugin, props.action.id, input, connection, confirm)
+    } else
+      task = await session.api.create(props.plugin, props.action.id, input, connection, confirm)
     if (!alive) return
     discard()
     tab.output = task.id

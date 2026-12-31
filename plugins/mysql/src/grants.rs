@@ -1,4 +1,3 @@
-//! 从 SHOW GRANTS 判断权限。权限不足时 mysqldump 会静默略过部分对象，因此须事先检查。
 use super::Result;
 use crate::client::{Db, QUERY, text};
 use std::collections::HashSet;
@@ -6,7 +5,6 @@ use std::collections::HashSet;
 #[derive(PartialEq, Debug)]
 enum Scope {
     Global,
-    /// 库名模式，`_` 与 `%` 为通配符。
     Database(String),
     Table(String, String),
 }
@@ -19,7 +17,6 @@ struct Grant {
 
 pub struct Grants(Vec<Grant>);
 
-/// 读取一个标识符，返回内容与剩余部分。
 pub fn identifier(s: &str) -> Option<(String, &str)> {
     let quote = s.chars().next()?;
     if quote == '*' {
@@ -48,7 +45,6 @@ fn parse(line: &str) -> Option<Grant> {
         Some(rest) => (false, rest),
         None => (true, line.strip_prefix("REVOKE ")?),
     };
-    // 授予角色的语句没有 ON。权限名不含引号，列权限的括号内可能有。
     let (names, rest) = rest.split_once(" ON ")?;
     let rest = rest.strip_prefix("TABLE ").unwrap_or(rest);
     let (database, rest) = identifier(rest)?;
@@ -64,7 +60,6 @@ fn parse(line: &str) -> Option<Grant> {
             depth += i32::from(c == '(') - i32::from(c == ')');
             c == ',' && depth == 0
         })
-        // 只授予部分列的权限不算数。
         .filter(|p| !p.contains('('))
         .map(|p| p.trim().to_uppercase())
         .collect();
@@ -75,7 +70,6 @@ fn parse(line: &str) -> Option<Grant> {
     })
 }
 
-/// 库级授权的模式匹配，反斜杠转义通配符。
 fn matches(pattern: &[char], name: &[char]) -> bool {
     match pattern {
         [] => name.is_empty(),
@@ -98,7 +92,6 @@ impl Grants {
     pub async fn load(db: &mut Db) -> Result<Self> {
         let mut sql = "SHOW GRANTS".to_owned();
         if !db.maria && db.number >= (8, 0, 0) {
-            // 账号自身的授权不含角色带来的部分。
             let roles = db.rows("SELECT CURRENT_ROLE()", (), QUERY).await?;
             if let Some(roles) = roles.first().and_then(|r| text(r, 0))
                 && roles != "NONE"
@@ -131,7 +124,6 @@ impl Grants {
                         if matches(&p.chars().collect::<Vec<_>>(), &chars))
             })
         };
-        // 部分撤销只针对全局授权。
         find(false) || (self.global(privilege) && !find(true))
     }
 
@@ -144,7 +136,6 @@ impl Grants {
             })
     }
 
-    /// 是否能看到库中的全部存储过程与函数。能看到但无权读取内容时，另行报错。
     pub fn routines(&self, database: &str) -> bool {
         self.global("SELECT")
             || self.global("SHOW_ROUTINE")

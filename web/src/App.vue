@@ -48,13 +48,11 @@ function toggle() {
   open.value = true
   void nextTick(() => tree.value?.focus())
 }
-// 每个打开的动作独立缓存，关闭标签即销毁。连接变更时路径改变，缓存键不变。
 const keys = new WeakMap<Tab, symbol>()
 function cacheKey(t: Tab) {
   if (!keys.has(t)) keys.set(t, Symbol())
   return keys.get(t)!
 }
-// 只缓存最近访问的 12 个完整结果视图。草稿、预览不淘汰，旧结果可按任务号恢复。
 const recent = ref<symbol[]>([])
 watch(
   active,

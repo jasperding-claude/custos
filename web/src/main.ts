@@ -44,7 +44,6 @@ const router = createRouter({
   ],
 })
 async function start() {
-  // 桌面端的代码单独打包，浏览器不加载。
   const desktop =
     '__TAURI_INTERNALS__' in window
       ? await Promise.all([import('./desktop'), import('./Desktop.vue')])

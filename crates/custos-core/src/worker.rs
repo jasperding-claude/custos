@@ -56,7 +56,6 @@ pub(super) async fn run(
             continue;
         }
 
-        // 每轮独占请求表和所有管道。先丢弃旧进程，再唤醒调用方。
         let mut session = Session {
             first: Some(first),
             delivery: None,
@@ -112,6 +111,26 @@ async fn deadline(at: Option<Instant>) {
     }
 }
 
+async fn drain_diagnostics(
+    diagnostics: &mut (impl tokio::io::AsyncRead + Unpin),
+    private: &std::sync::atomic::AtomicBool,
+    stderr: &Stderr,
+) {
+    use std::sync::atomic::Ordering;
+
+    let mut buf = [0; 8192];
+    while let Ok(n @ 1..) = diagnostics.read(&mut buf).await {
+        if private.load(Ordering::Acquire) {
+            continue;
+        }
+        if let Ok(mut tail) = stderr.lock() {
+            let remove = (tail.len() + n).saturating_sub(65536);
+            tail.drain(..remove);
+            tail.extend(&buf[..n]);
+        }
+    }
+}
+
 impl Session {
     async fn serve(
         &mut self,
@@ -127,7 +146,6 @@ impl Session {
         };
         let dir = PathBuf::from(data_dir);
         let spawn = tokio::task::spawn_blocking(move || {
-            // 先检查共享父目录，避免经由符号链接写入其他位置。
             custos_platform::private_dir(
                 dir.parent()
                     .ok_or_else(|| std::io::Error::other("missing plugin data parent"))?,
@@ -141,11 +159,9 @@ impl Session {
         let mut reader = MessageReader::new(stdout);
         let (tx, mut rx) = mpsc::unbounded_channel();
         let tx = Writer(tx);
-        // stderr 是共享字节流，无法可靠划分任务或跨块匹配。发过连接后只排空，不保留。
         use std::sync::atomic::{AtomicBool, Ordering};
         let private = Arc::new(AtomicBool::new(false));
         let flag = private.clone();
-        // 与监督循环并发轮询的唯一写者。仅在整个会话销毁时中断写入。
         let mut writer = tokio::task::JoinSet::new();
         writer.spawn(async move {
             while let Some(message) = rx.recv().await {
@@ -162,20 +178,7 @@ impl Session {
             }
             Ok::<_, custos_protocol::Error>(())
         });
-        let drain = async {
-            let mut buf = [0; 8192];
-            while let Ok(n @ 1..) = diagnostics.read(&mut buf).await {
-                if private.load(Ordering::Acquire) {
-                    continue;
-                }
-                if let Ok(mut tail) = stderr.lock() {
-                    let remove = (tail.len() + n).saturating_sub(65536);
-                    tail.drain(..remove);
-                    tail.extend(&buf[..n]);
-                }
-            }
-        };
-        // 写端断开或组长退出时先销毁进程树，保留独立的 stdout 读端。
+        let drain = drain_diagnostics(&mut diagnostics, &private, stderr);
         let wait = async move {
             tokio::select! {
                 _ = tree.wait() => {},
@@ -221,7 +224,6 @@ impl Session {
                 _ = sleep_until(handshake), if self.first.is_some() => return Error::InitializeTimeout,
                 _ = deadline(cancel) => return Error::CancelTimeout,
                 _ = &mut wait, if draining.is_none() => {
-                    // 给管道内已写出的事件和结果留出交付时间。
                     draining = Some(Instant::now()+Duration::from_secs(2));
                 }
                 _ = deadline(draining) => return ended,
@@ -325,7 +327,6 @@ impl Session {
     }
 
     fn invoke(&mut self, call: Call, tx: &Writer) {
-        // 已有视图在等取消确认时，不继续往可能卡死的进程堆积查询。
         if call.view.is_some()
             && self
                 .pending

@@ -39,8 +39,6 @@ fn run() -> Result<()> {
     result
 }
 
-// axum 停止 accept 后先丢弃监听器，再等待连接排空。
-// 让 SSE 通过发送端的生命周期感知这一时刻。
 struct Listener {
     tcp: TcpListener,
     _streams: watch::Sender<()>,
@@ -123,7 +121,6 @@ async fn serve(config: files::Config, token: Vec<u8>) -> Result<()> {
         }
     }
     stop.send_replace(true);
-    // 只给未读完请求或不读响应的客户端短暂的排空时间。
     if served.is_none() {
         served = timeout(Duration::from_secs(1), &mut server).await.ok();
     }

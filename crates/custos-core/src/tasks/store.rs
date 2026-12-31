@@ -31,7 +31,6 @@ impl Store {
         .map_err(|_| TaskError::Storage)?;
         let mut db = opts.connect().await?;
         let mut tx = db.begin().await?;
-        // 每个迁移脚本执行后将 user_version 加一。
         let applied: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *tx)
             .await?;
@@ -47,12 +46,11 @@ impl Store {
             include_str!("009.sql"),
             include_str!("010.sql"),
         ];
-        // 数据库由更新的版本创建时拒绝打开，避免破坏数据。
         let pending = usize::try_from(applied)
             .ok()
             .and_then(|n| migrations.get(n..))
             .ok_or(TaskError::Storage)?;
-        for script in pending {
+        for &script in pending {
             sqlx::raw_sql(script).execute(&mut *tx).await?;
         }
         tx.commit().await?;
@@ -130,7 +128,6 @@ impl Store {
         Ok(task)
     }
 
-    /// 在调用方的事务中核对并写入任务。装箱以固定生命周期，否则后台任务无法推断为 Send。
     pub(super) fn place<'a>(
         tx: &'a mut SqliteConnection,
         clock: Clock,
@@ -363,12 +360,10 @@ impl TaskEngine {
         )
     }
 
-    /// 按创建顺序倒序，下一页传上一页末项的 id。
     pub async fn list(&self, before: Option<i64>, limit: u32) -> Result<Vec<TaskSummary>> {
         self.list_for(None, before, limit).await
     }
 
-    /// 只列出使用指定连接的任务。
     pub async fn list_for(
         &self,
         connection: Option<i64>,
@@ -389,7 +384,6 @@ impl TaskEngine {
         .collect()
     }
 
-    /// 状态栏统计全部任务，不受列表分页限制。
     pub async fn active_counts(&self) -> Result<(i64, i64)> {
         Ok(sqlx::query_as(
             "SELECT (SELECT count(*) FROM tasks WHERE state='running'),

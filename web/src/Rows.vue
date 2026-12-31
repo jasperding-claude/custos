@@ -8,7 +8,6 @@ const tab = useTab(),
 const actions = shallowRef<HTMLElement[]>([]),
   cells = ref<string[][]>([])
 let previous: HTMLTableRowElement | undefined
-// 只更新前后两行，移动焦点无需重新渲染整张结果表。
 function select(row: HTMLTableRowElement, focus = true) {
   if (previous !== row) {
     if (!previous) {

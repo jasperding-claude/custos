@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# 汇集随桌面 App 分发的服务和插件。用法：scripts/runtime.sh <debug|release> <目标目录>
 set -euo pipefail
 cd "$(dirname "$0")/.."
 profile=$1

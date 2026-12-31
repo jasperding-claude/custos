@@ -1,4 +1,3 @@
-//! 文件操作只在阻塞线程上执行。根目录和任务目录各自有独立的随机标识。
 use super::*;
 use TaskError::{BackupInvalid as Invalid, BackupUnavailable as Offline};
 use custos_platform::backup as disk;
@@ -22,13 +21,11 @@ impl From<io::Error> for TaskError {
     }
 }
 
-/// 登记的路径以 `/` 分隔。Windows 的规范路径不转换分隔符，因此逐段拼接；空路径为目录本身。
 pub(super) fn at(dir: &Path, relative: &str) -> PathBuf {
     let parts = relative.split('/').filter(|p| !p.is_empty());
     parts.fold(dir.to_owned(), |path, part| path.join(part))
 }
 
-/// 规范化可能尚不存在的路径：磁盘未挂载时，也须得到与登记时相同的结果。
 pub(super) fn normalize(path: PathBuf) -> PathBuf {
     let mut missing = vec![];
     let mut base = path.as_path();
@@ -72,7 +69,6 @@ pub(in crate::tasks) struct Root {
     pub marker: String,
 }
 impl Root {
-    /// `internal` 表示位于服务自己的数据目录内，不会是未挂载的磁盘，缺失时可以重建。
     pub fn init(&mut self, known: bool, internal: bool) -> Result<()> {
         let dir = PathBuf::from(&self.path);
         if known && self.check().is_err() && !(internal && !dir.try_exists()?) {
@@ -94,8 +90,6 @@ impl Root {
         self.path = dir.to_str().ok_or(Offline)?.into();
         self.check()
     }
-    /// 数据库中没有记录、但已有标识的目录：可能在首次建立时中断，或数据库已更换。
-    /// 只沿用标识，其中的内容一律视为未知，不会被清理。
     fn adopt(&mut self, dir: &Path) -> Result<bool> {
         if dir.symlink_metadata()?.is_symlink() {
             return Err(TaskError::BackupRoot);
@@ -105,7 +99,6 @@ impl Root {
         for entry in fs::read_dir(dir)? {
             match entry?.file_name().to_str() {
                 Some(".custos") => marked = true,
-                // 由系统自动创建，不代表目录有内容。
                 Some(".DS_Store" | "lost+found") => (),
                 _ => others = true,
             }
@@ -129,7 +122,6 @@ impl Root {
         if others {
             return Err(TaskError::BackupRoot);
         }
-        // 标识只写了一半，目录中没有其他内容，重新写入。
         disk::remove(&path, false)?;
         Ok(false)
     }
@@ -167,7 +159,6 @@ impl Location {
         disk::open(&dir, true, true)?;
         Ok(dir)
     }
-    // 只递归清理意图表指向、有标识的未登记目录。标识最后移除。
     pub fn discard(&self) -> Result<()> {
         self.root.check()?;
         for temp in [true, false] {
@@ -180,7 +171,6 @@ impl Location {
                 .map(|e| Ok(e?.file_name()))
                 .collect::<io::Result<Vec<_>>>()?;
             if names == [".owner"] {
-                // 标识可能只写了一半，或清理在最后一步中断。
                 disk::remove(&p.join(".owner"), false)?;
             } else if !names.is_empty() {
                 matches_marker(&p, ".owner", &self.slug)?;
@@ -197,7 +187,6 @@ impl Location {
         let tmp = self.parent(true);
         matches_marker(&tmp, ".owner", &self.slug)?;
         let dir = tmp.join("files");
-        // Windows 不能移动仍有句柄打开的目录，因此只记下身份。
         let identity = disk::identity(&disk::open(&dir, true, true)?)?;
         let dirs = inventory(&dir, files)?;
         let stamps = hash(&dir, files, true, job)?;
@@ -244,7 +233,6 @@ impl Location {
         let dir = self.dir();
         for a in files {
             let path = at(&dir, &a.path);
-            // 删除登记的路径本身，不跟随链接。被换成目录时属于未知内容，保留。
             if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
                 missing_ok(disk::remove(&path, false))?;
             }
@@ -368,7 +356,6 @@ pub(super) fn open(dir: &Path, a: &Artifact, seal: bool) -> Result<File> {
     }
     Ok(f)
 }
-// 多文件备份在最后一个文件核对完后，再次确认前面文件的身份与修改时间。
 type Stamp = ((u64, u64), std::time::SystemTime);
 fn stamp(file: &File) -> Result<Stamp> {
     Ok((disk::identity(file)?, file.metadata()?.modified()?))

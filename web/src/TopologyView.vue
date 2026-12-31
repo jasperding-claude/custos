@@ -27,9 +27,7 @@ import {
 
 const props = defineProps<{
   graph: Graph
-  /** 可增删节点和连线，修改通过 update:graph 交给父组件。 */
   editable?: boolean
-  /** 可勾选节点，通过 pick 事件取出。 */
   pickable?: boolean
   logs?: Entry[]
 }>()
@@ -56,7 +54,6 @@ const kinds: Record<string, string> = {
   hop: '路由跳',
   host: '主机',
 }
-// 图数据只会整体替换，不会原地修改，取原始对象可避免大图的代理开销。
 const graph = computed(() => toRaw(props.graph))
 const byId = computed(() => new Map(graph.value.nodes.map((n) => [n.id, n])))
 const lines = computed(() => merge(graph.value))
@@ -76,9 +73,7 @@ const counts = computed(() =>
 )
 const issues = computed(() => (props.editable ? problems(graph.value) : {}))
 
-// ---- 查找、选择与高亮 ----
 const tab = useTab()
-// 仅结果页恢复筛选与节点位置，编辑器中的内容不进入标签。
 const state = props.editable ? undefined : tab.graph
 const text = ref(state?.text ?? ''),
   only = ref(state?.only ?? '')
@@ -92,7 +87,6 @@ const current = computed(() =>
   selected.value === undefined ? undefined : byId.value.get(selected.value),
 )
 const path = computed(() => (current.value ? pathTo(from.value, current.value.id) : []))
-/** 需要突出显示的节点，undefined 表示全部正常显示。 */
 const lit = computed(() => (current.value ? new Set(path.value) : matches.value))
 const onPath = (source: string, target: string) => {
   const i = path.value.indexOf(target)
@@ -151,7 +145,6 @@ function numbers(e: Edge) {
     .join('，')
 }
 
-// ---- 画布 ----
 const narrow = globalThis.matchMedia?.('(max-width: 640px)').matches ?? false
 const list = ref(state?.list ?? narrow)
 if (!props.editable)
@@ -169,7 +162,6 @@ const svg = ref<SVGSVGElement>(),
   scene = ref<SVGGElement>()
 const points = shallowRef<Points>(new Map())
 const view = { x: 0, y: 0, k: 1 }
-// 平移缩放只改变换属性，不触发重新渲染，节点很多时仍然流畅。
 function apply() {
   scene.value?.setAttribute('transform', `translate(${view.x} ${view.y}) scale(${view.k})`)
   svg.value?.classList.toggle('far', view.k < 0.4)
@@ -205,13 +197,11 @@ function local(e: { clientX: number; clientY: number }) {
   const box = svg.value!.getBoundingClientRect()
   return [e.clientX - box.left, e.clientY - box.top] as const
 }
-// 未按修饰键的滚轮留给页面滚动。触控板双指缩放在多数浏览器中带有 ctrlKey。
 function wheel(e: WheelEvent) {
   if (!e.ctrlKey && !e.metaKey) return
   e.preventDefault()
   zoom(Math.exp(-e.deltaY * 0.004), ...local(e))
 }
-// WebKit（macOS 桌面端）的双指缩放使用专有事件。
 let pinch = 1
 function gesture(e: Event) {
   e.preventDefault()
@@ -264,7 +254,6 @@ function up() {
   drag = undefined
   if (!d) return
   if (d.moved) {
-    // 一次写入全部坐标，之后增加节点时其余节点不会移动。
     if (d.id !== undefined && props.editable)
       change({
         ...graph.value,
@@ -312,7 +301,6 @@ watch(
   (g, old) => {
     points.value = layout(g)
     if (selected.value !== undefined && !byId.value.has(selected.value)) select(undefined)
-    // 自己发出的修改不改变视野；载入其他内容时重新适应窗口。
     if (old && g !== sent) {
       picked.value = new Set()
       void nextTick(fit)
@@ -323,7 +311,6 @@ watch(
 watch(list, () => void nextTick(fit))
 onMounted(fit)
 
-// ---- 编辑 ----
 function change(next: Graph) {
   sent = next
   emit('update:graph', next)
@@ -347,7 +334,6 @@ function patchPort(e: Edge, value: string) {
     ),
   })
 }
-/** 端口和最低要求都留空时不测试带宽。 */
 function patchBandwidth(e: Edge, key: 'port' | 'min_mbps', value: string) {
   const next = { ...e.bandwidth }
   if (value.trim()) next[key] = Number(value)
@@ -445,7 +431,6 @@ function relayout() {
   points.value = layout(graph.value, false)
   fit()
 }
-// 组件可能位于表单中，回车不应提交表单。
 function enter(e: KeyboardEvent) {
   if (e.target instanceof HTMLInputElement) e.preventDefault()
 }

@@ -106,8 +106,6 @@ trait Counters {
     async fn snapshot(&self) -> Result<Counts>;
 }
 
-/// 正在用于通信的网卡：有可路由的地址，且不是回环。macOS 的 lo0 还带有链路本地地址，
-/// 而多数隧道和点对点接口只有链路本地地址，平时没有流量。
 pub fn in_use(ips: &[std::net::IpAddr]) -> bool {
     use std::net::IpAddr;
     !ips.iter().any(IpAddr::is_loopback)
@@ -118,7 +116,6 @@ pub fn in_use(ips: &[std::net::IpAddr]) -> bool {
 }
 
 struct System {
-    /// 用户指定了网卡名称时，不按用途筛选。
     every: bool,
 }
 impl Counters for System {
@@ -186,7 +183,6 @@ struct Monitor {
 
 impl Monitor {
     fn sample(&mut self, next: Option<[u64; 2]>, seconds: f64) {
-        // 无从区分回绕和重置，丢弃下降区间，以新计数为下一次基线。
         for (i, rate) in self.rates.iter_mut().enumerate() {
             rate.update(
                 self.last

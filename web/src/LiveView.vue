@@ -165,7 +165,11 @@ watch(() => tab.refresh, refresh)
     </p>
     <template v-else>
       <MetricCharts
-        v-if="saved?.metrics_enabled && workspace.plugin(plugin)?.metrics && action.result_view === 'keyvalue'"
+        v-if="
+          saved?.metrics_enabled &&
+          workspace.plugin(plugin)?.metrics &&
+          action.result_view === 'keyvalue'
+        "
         :connection="saved"
         :live="metrics"
         :paused="!seconds"
@@ -177,8 +181,18 @@ watch(() => tab.refresh, refresh)
           <small class="mono">{{ m.unit }}</small>
         </div>
       </div>
-      <p v-if="saved && !saved.metrics_enabled && workspace.plugin(plugin)?.metrics && action.result_view === 'keyvalue'" class="muted">
-        指标采集已关闭，可在<RouterLink :to="'/connections/' + connection + '/edit'">编辑连接</RouterLink>时开启。
+      <p
+        v-if="
+          saved &&
+          !saved.metrics_enabled &&
+          workspace.plugin(plugin)?.metrics &&
+          action.result_view === 'keyvalue'
+        "
+        class="muted"
+      >
+        指标采集已关闭，可在<RouterLink :to="'/connections/' + connection + '/edit'"
+          >编辑连接</RouterLink
+        >时开启。
       </p>
       <div class="tools live-tools">
         <template v-if="action.result_view === 'table'">

@@ -14,9 +14,7 @@ const mode = ref('自定义'),
   weekday = ref(1),
   date = ref<number | 'L'>(1),
   step = ref(2)
-function parse(
-  text: string,
-):
+function parse(text: string):
   | {
       mode: string
       minute: number

@@ -1,4 +1,3 @@
-//! 持久化任务队列。时间戳为 Unix 毫秒，游标不包含当前位置。
 mod backups;
 pub use backups::{Backup, BackupPatch, Download};
 mod audit;
@@ -168,7 +167,6 @@ impl From<serde_json::Error> for TaskError {
 
 #[derive(Serialize, Debug)]
 pub struct TaskSummary {
-    /// 由哪个计划产生。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schedule_id: Option<i64>,
     pub connection_id: Option<i64>,
@@ -185,7 +183,6 @@ pub struct TaskSummary {
 
 #[derive(Serialize)]
 pub struct Task {
-    /// 执行前自动备份的编号。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backup_before: Option<i64>,
     #[serde(skip)]
@@ -243,7 +240,6 @@ impl Subscription {
                 self.cursor = event.id;
                 return Ok(event);
             }
-            // 先标记再查询，查询期间提交的事务仍会唤醒下一次等待。
             match *self.signal.borrow_and_update() {
                 Status::Active | Status::Retrying => (),
                 Status::Failed => return Err(TaskError::Storage),
@@ -289,11 +285,8 @@ fn system_clock() -> Clock {
 
 struct Submission {
     schedule: Option<i64>,
-    /// 由定时触发，而非用户立即执行。
     automatic: bool,
-    /// 先行执行的备份。
     before: Option<Box<Submission>>,
-    /// 预览指明了需要备份的内容，但用户选择跳过。
     skipped: bool,
     backup_id: Option<i64>,
     plugin: String,
@@ -320,7 +313,6 @@ enum Request {
 }
 
 impl TaskEngine {
-    /// 由调用方独占数据库路径，省略并发上限时同时运行四个任务。
     pub async fn open(
         path: &Path,
         host: Arc<PluginHost>,
@@ -439,7 +431,6 @@ impl TaskEngine {
                 closing: closing.clone(),
             };
             let mut result = runner.run(inbox, closing, limit, days).await;
-            // 写失败时先释放事件接收端，再等插件退出。遗留 running 由下次启动恢复。
             if let Some(collector) = collector {
                 if result.is_err() {
                     collector.abort();
@@ -463,7 +454,6 @@ impl TaskEngine {
         Ok(engine)
     }
 
-    /// 输入持久化，请勿传入敏感值。
     pub async fn create(&self, plugin: &str, action: &str, input: Value) -> Result<Task> {
         self.create_with_connection(plugin, action, input, None)
             .await
@@ -554,7 +544,6 @@ impl TaskEngine {
             .await?
     }
 
-    /// 检查插件、动作和输入，返回插件版本和调用参数。
     async fn validate(
         &self,
         plugin: &str,
@@ -611,7 +600,6 @@ impl TaskEngine {
         result
     }
 
-    /// 等待后台写入者退出。正常关闭返回成功，异常退出返回存储错误。
     pub async fn wait_stopped(&self) -> Result<()> {
         let mut done = self.signal.clone();
         let ok = done
@@ -622,14 +610,12 @@ impl TaskEngine {
     }
 }
 
-/// 检查插件、动作和输入，返回插件版本和调用参数。
 async fn checked(
     host: &PluginHost,
     plugin: &str,
     action: &str,
     input: Value,
 ) -> Result<(String, InvokeParams)> {
-    // 按最大编号预检编码长度，避免入队后才发现超限。
     let mut params = InvokeParams {
         workspace: None,
         artifacts: vec![],
@@ -681,7 +667,6 @@ struct Runner {
 }
 
 impl Runner {
-    // 在原地重试整笔事务，暂停消费有界队列。关闭只中断等待，不能取消提交中的事务。
     async fn persist<T>(
         &mut self,
         mut write: impl AsyncFnMut(&mut Store) -> Result<T>,
@@ -705,6 +690,85 @@ impl Runner {
         }
     }
 
+    async fn handle_request(
+        &mut self,
+        request: Request,
+        timer: &mut schedules::Timer,
+        queued: &mut bool,
+        ready: &mut VecDeque<(Box<Task>, Box<connections::Snapshot>)>,
+    ) {
+        match request {
+            Request::Backup(id, change, tx) => {
+                let _ = tx.send(self.store.backup_edit(id, change).await);
+            }
+            Request::Connection(change, tx) => {
+                let resolving = matches!(change, connections::Edit::Resolve { .. });
+                let result = self.store.edit(change).await;
+                if resolving && result.is_ok() {
+                    timer.at = tokio::time::Instant::now();
+                }
+                let _ = tx.send(result);
+            }
+            Request::Create(submission, tx) => {
+                let task = self.store.insert(&submission).await;
+                if let (Ok(t), Credential::Draft(data, _)) = (&task, submission.credential) {
+                    self.transient.insert(t.summary.id, data);
+                }
+                *queued |= task.is_ok();
+                let _ = tx.send(task);
+            }
+            Request::Cancel(id, tx) => {
+                let result = self.cancel(id).await;
+                if result.is_ok() {
+                    ready.retain(|(t, _)| t.summary.id != id);
+                    *queued = true;
+                }
+                let _ = tx.send(result);
+            }
+            Request::Preset(change, tx) => {
+                let _ = tx.send(self.store.change(*change).await);
+            }
+            Request::Schedule(change, tx) => {
+                let result = self.store.schedule_change(change).await;
+                timer.at = tokio::time::Instant::now();
+                let _ = tx.send(result);
+            }
+            Request::RunSchedule(id, tx) => {
+                let task = self.run_schedule(id).await;
+                *queued |= task.is_ok();
+                let _ = tx.send(task);
+            }
+        }
+    }
+
+    async fn interrupt_preparation(
+        &mut self,
+        ready: &mut VecDeque<(Box<Task>, Box<connections::Snapshot>)>,
+    ) -> Result<()> {
+        self.host.begin_shutdown();
+        let preparing: Vec<_> = self
+            .active
+            .iter()
+            .filter_map(|(&id, t)| t.preparing.as_ref().map(|_| id))
+            .collect();
+        ready.clear();
+        for id in preparing {
+            self.finish(id, End::plain("interrupted")).await?;
+        }
+        Ok(())
+    }
+    async fn invoke_ready(
+        &mut self,
+        task: Box<Task>,
+        snapshot: Box<connections::Snapshot>,
+        updates: &mpsc::Sender<Update>,
+    ) -> Result<()> {
+        if let Some(t) = self.active.get_mut(&task.summary.id) {
+            t.preparing = None;
+            self.invoke_saved(*task, *snapshot, updates.clone()).await?;
+        }
+        Ok(())
+    }
     async fn run(
         &mut self,
         mut inbox: mpsc::Receiver<Request>,
@@ -724,21 +788,11 @@ impl Runner {
             if !closing && (*stop.borrow() || stop.has_changed().is_err()) {
                 closing = true;
                 inbox.close();
-                self.host.begin_shutdown();
-                let preparing: Vec<_> = self
-                    .active
-                    .iter()
-                    .filter_map(|(&id, t)| t.preparing.as_ref().map(|_| id))
-                    .collect();
-                ready.clear();
-                for id in preparing {
-                    self.finish(id, End::plain("interrupted")).await?;
-                }
+                self.interrupt_preparation(&mut ready).await?;
             }
             if closing && self.active.is_empty() {
                 return Ok(());
             }
-            // 等待主密钥不占插件执行名额。并行准备也有上限，满时只取无需解密的任务。
             let preparing = self
                 .active
                 .values()
@@ -746,10 +800,7 @@ impl Runner {
                 .count();
             if !closing && self.active.len() - preparing < limit {
                 if let Some((task, snapshot)) = ready.pop_front() {
-                    if let Some(t) = self.active.get_mut(&task.summary.id) {
-                        t.preparing = None;
-                        self.invoke_saved(*task, *snapshot, updates.clone()).await?;
-                    }
+                    self.invoke_ready(task, snapshot, &updates).await?;
                     queued = true;
                     continue;
                 }
@@ -769,57 +820,15 @@ impl Runner {
                     queued |= self.tick(&mut timer).await?;
                 }
                 _ = daily.tick(), if !closing => self.persist(async move |db|db.cleanup(days).await).await?,
-                Some(request) = inbox.recv(), if !closing => match request {
-                    Request::Backup(id,change,tx)=>{let _=tx.send(self.store.backup_edit(id,change).await);}
-                    Request::Connection(change, tx) => {
-                        let resolving = matches!(change, connections::Edit::Resolve {..});
-                        let result = self.store.edit(change).await;
-                        if resolving && result.is_ok() {
-                            timer.at = tokio::time::Instant::now();
-                        }
-                        let _ = tx.send(result);
-                    }
-                    Request::Create(submission,tx) => {
-                        let task = self.store.insert(&submission).await;
-                        if let (Ok(t), Credential::Draft(data,_)) = (&task, submission.credential) {
-                            self.transient.insert(t.summary.id, data);
-                        }
-                        queued |= task.is_ok();
-                        let _ = tx.send(task);
-                    }
-                    Request::Cancel(id, tx) => {
-                        let result = self.cancel(id).await;
-                        if result.is_ok() {
-                            ready.retain(|(t,_)| t.summary.id != id);
-                            queued = true;
-                        }
-                        let _ = tx.send(result);
-                    }
-                    Request::Preset(change, tx) => {
-                        let _ = tx.send(self.store.change(*change).await);
-                    }
-                    Request::Schedule(change, tx) => {
-                        let result = self.store.schedule_change(change).await;
-                        // 立即检查一次，随后重新确定下次检查的时间。
-                        timer.at = tokio::time::Instant::now();
-                        let _ = tx.send(result);
-                    }
-                    Request::RunSchedule(id, tx) => {
-                        let task = self.run_schedule(id).await;
-                        queued |= task.is_ok();
-                        let _ = tx.send(task);
-                    }
-                },
+                Some(request) = inbox.recv(), if !closing => self.handle_request(request,&mut timer,&mut queued,&mut ready).await,
                 Some(update) = stream.recv() => match update {
                     Update::Backup(id,mut end)=>{
-                        // 可能有任务在等待这次备份。
                         queued = true;
                         if end.state=="cancelled" && closing && !self.active.get(&id).is_some_and(|t|t.cancelled){end.state="interrupted";}
                         self.finish(id,*end).await?;
                     }
                     Update::Ready(task, result) => {
                         let id = task.summary.id;
-                        // 取消或关闭可能先于已经发出的准备结果到达。
                         if self.active.contains_key(&id) {
                             match result {
                                 Ok(snapshot) => ready.push_back((task,snapshot)),
@@ -930,7 +939,6 @@ impl Runner {
         {
             return self.complete(id, Err(Error::Unknown), false).await;
         }
-        // 旧队列没有确认记录，且同版本清单也可能被替换。
         if self
             .host
             .clients
@@ -954,7 +962,6 @@ impl Runner {
                 .await;
         }
         if let Some(connection_id) = saved {
-            // 在下一笔写入前取快照，等钥匙串时继续处理其他任务和取消。
             let snapshot =
                 match connections::Snapshot::read(&mut self.store.db, connection_id).await {
                     Ok(s) => s,
@@ -972,7 +979,6 @@ impl Runner {
                 return self.invoke_saved(task, snapshot, updates).await;
             }
             let waiter = tokio::spawn(async move {
-                // 只等共享密钥就绪，取得执行名额后才解密快照。
                 let result = keys.get().await.map(|_| Box::new(snapshot));
                 let _ = updates.send(Update::Ready(Box::new(task), result)).await;
             });
@@ -1033,7 +1039,6 @@ impl Runner {
             connection: data.as_deref().map_or(Value::Null, crate::redact::wire),
         };
         let (events, rx) = mpsc::channel(64);
-        // 在处理下一个取消前，确保 Invoke 已进入同一插件的命令队列。
         let host = self.host.clone();
         let reply = match host.enqueue(&plugin, params, events, None).await {
             Ok((reply, mut guard)) => {
@@ -1051,7 +1056,6 @@ impl Runner {
 
     async fn complete(&mut self, id: i64, outcome: Outcome, closing: bool) -> Result<()> {
         let task = self.active.get(&id).ok_or(TaskError::Storage)?;
-        // 取消请求与验证成功同时到达时，不擅自删除任一份密码。
         let end = if task.rotating && task.cancelled && outcome.is_ok() {
             End {
                 error: Some((
@@ -1084,7 +1088,6 @@ impl Runner {
         if cleans {
             self.expire(id).await?;
         }
-        // 终态和审计提交后才移除，准备期间取消写入失败仍可重试。
         if let Some(waiter) = self.active.remove(&id).and_then(|t| t.preparing) {
             waiter.abort();
         }
@@ -1092,7 +1095,6 @@ impl Runner {
     }
 }
 
-// 响应和通知走不同通道。先取尽通知，再将结果发到同一 FIFO。
 async fn relay(
     id: i64,
     mut rx: mpsc::Receiver<Event>,

@@ -1,4 +1,3 @@
-//! 把 SQL 流式送入官方 mysql 客户端执行。
 use super::Result;
 use crate::{
     client::{Db, Fault, QUERY},
@@ -26,10 +25,8 @@ use tokio::{
 };
 
 const CHUNK: usize = 256 * 1024;
-/// 等待其他会话释放表的秒数。
 const LOCK_WAIT: u32 = 300;
 
-/// 统计已读取的字节，用于显示进度。
 struct Counted(File, Arc<AtomicU64>);
 impl Read for Counted {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -39,7 +36,6 @@ impl Read for Counted {
     }
 }
 
-/// 按内容识别 gzip，返回解压后的读取器。
 pub fn decode(mut file: File, read: Arc<AtomicU64>) -> std::io::Result<Box<dyn Read + Send>> {
     let mut head = [0; 2];
     let mut n = 0;
@@ -65,18 +61,15 @@ pub fn decode(mut file: File, read: Arc<AtomicU64>) -> std::io::Result<Box<dyn R
 pub struct Job {
     pub file: File,
     pub filter: Option<Filter>,
-    /// 登录后使用的库。
     pub database: Option<String>,
     pub action: &'static str,
 }
 
-/// 执行的结果。只要开始发送内容，目标就可能已被修改。
 pub struct Failure {
     pub fault: Fault,
     pub touched: bool,
 }
 
-/// 读取、解压并处理，在阻塞线程中运行。接收端关闭时停止。
 fn produce(job: Job, read: Arc<AtomicU64>, parts: mpsc::Sender<Result<Option<Vec<u8>>>>) {
     let failed = |e: std::io::Error| match e.kind() {
         ErrorKind::InvalidData | ErrorKind::InvalidInput | ErrorKind::UnexpectedEof => {
@@ -114,7 +107,6 @@ fn produce(job: Job, read: Arc<AtomicU64>, parts: mpsc::Sender<Result<Option<Vec
     }
 }
 
-/// 等待期间每分钟提示一次，避免看起来像卡住。
 async fn patient<T>(ctx: &Context, work: impl Future<Output = T>) -> T {
     tokio::pin!(work);
     let mut minutes = 0;
@@ -135,7 +127,6 @@ async fn patient<T>(ctx: &Context, work: impl Future<Output = T>) -> T {
 
 struct Sender<'a> {
     ctx: &'a Context,
-    /// 切换数据库并取得会话编号，占一行。
     first: String,
     action: &'static str,
     total: u64,
@@ -143,7 +134,6 @@ struct Sender<'a> {
 }
 
 impl Sender<'_> {
-    /// 客户端提前退出时返回 false，原因见其标准错误。
     async fn run(
         &self,
         mut stdin: ChildStdin,
@@ -151,7 +141,6 @@ impl Sender<'_> {
         mut parts: mpsc::Receiver<Result<Option<Vec<u8>>>>,
         touched: &std::sync::atomic::AtomicBool,
     ) -> Result<bool> {
-        // 先取得会话编号，取消时才能确认服务端已停止执行。
         if stdin.write_all(self.first.as_bytes()).await.is_err()
             || stdin.flush().await.is_err()
             || connected.await.is_err()
@@ -182,7 +171,6 @@ impl Sender<'_> {
     }
 }
 
-/// 读取会话编号，之后丢弃查询结果。
 async fn drain(from: impl AsyncRead + Unpin, session: &AtomicU64, connected: oneshot::Sender<()>) {
     let mut from = tokio::io::BufReader::new(from);
     let mut line = String::new();
@@ -196,7 +184,6 @@ async fn drain(from: impl AsyncRead + Unpin, session: &AtomicU64, connected: one
     while let Ok(1..) = from.read(&mut buf).await {}
 }
 
-/// 错误原文可能含数据，只取编号与行号。
 fn explain(raw: &[u8], action: &str) -> Fault {
     let text = String::from_utf8_lossy(raw);
     let found = text.lines().find_map(|l| {
@@ -245,14 +232,12 @@ fn explain(raw: &[u8], action: &str) -> Fault {
         2059 => "tool_incompatible",
         _ => "restore_failed",
     };
-    // 首行是取会话编号的语句。
     let place = line.map_or(String::new(), |n| {
         format!("，{action}内容第 {} 行", n.saturating_sub(1).max(1))
     });
     Fault::new(reason, format!("{hint}（MySQL 错误 {code}{place}）"))
 }
 
-/// 客户端结束后，服务端仍会执行完已收到的语句。终止会话并确认其消失。
 async fn end_session(ctx: &Context, id: u64) -> Result<()> {
     let mut db = Db::open(ctx).await?;
     match db.rows(&format!("KILL CONNECTION {id}"), (), QUERY).await {
@@ -270,7 +255,6 @@ async fn end_session(ctx: &Context, id: u64) -> Result<()> {
     Err(Fault::timeout())
 }
 
-/// 执行全部内容。失败或取消时，返回前确认客户端与服务端会话都已结束。
 pub async fn run(
     ctx: &Context,
     db: &Db,
@@ -283,26 +267,21 @@ pub async fn run(
     };
     let program = tool.client().map_err(clean)?;
     let extra: Vec<(&'static str, String)> = [
-        // 否则内容中的 \!、system、source、tee 等会在本机执行。
         ("binary-mode", "1"),
         ("local-infile", "0"),
-        // 默认会删去存储过程等正文中的注释。
         ("comments", "1"),
         ("column-names", "0"),
         ("unbuffered", "1"),
-        // 重连会丢失当前库与会话设置。
         ("reconnect", "0"),
         ("max-allowed-packet", "1G"),
         ("init-command", "SET NAMES utf8mb4"),
     ]
     .map(|(k, v)| (k, v.to_owned()))
     .into();
-    // 登录时指定的库名会被 5.7 以 latin1 解释，因此在设置字符集之后再切换。
     let first = match &job.database {
         Some(d) => format!("USE {}; ", quoted(d)),
         None => String::new(),
     };
-    // 默认会等待一年，其间后来访问该表的查询也全部排队。
     let first =
         format!("{first}SET SESSION lock_wait_timeout={LOCK_WAIT}; SELECT CONNECTION_ID();\n");
     let options = tools::options(ctx, db, "mysql", extra)
@@ -368,7 +347,6 @@ async fn execute(
     let stderr = child.stderr.take().ok_or_else(lost)?;
     let (tx, rx) = oneshot::channel();
     let (greeted, connected) = oneshot::channel();
-    // 登录成功后密码文件即可删除。
     let forward = async move {
         if rx.await.is_ok() {
             drop(options);
@@ -392,7 +370,6 @@ async fn execute(
     Ok(())
 }
 
-/// 打开普通文件，不接受管道、设备和目录。
 pub fn open(path: &Path) -> std::io::Result<File> {
     if !std::fs::metadata(path)?.is_file() {
         return Err(ErrorKind::InvalidInput.into());
