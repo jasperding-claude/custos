@@ -20,6 +20,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   rmSync,
 } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -60,6 +61,27 @@ async function until(check, seconds, what) {
   }
 }
 const output = createWriteStream(file, { mode: 0o600 })
+// 与测试服务端的查找位置一致。跳过不能运行的程序，例如没有选定版本的 mise 垫片。
+let foundClient
+function mysqlClient() {
+  if (process.env.CUSTOS_TEST_MYSQL_TOOLS)
+    return path.join(process.env.CUSTOS_TEST_MYSQL_TOOLS, 'mysql')
+  if (foundClient) return foundClient
+  const root = path.join(os.homedir(), '.local/share/mise/installs/mysql')
+  const dirs = [
+    '',
+    ...['mysql-client@8.4', 'mysql-client', 'mysql@8.4', 'mysql'].flatMap((name) =>
+      ['/opt/homebrew/opt', '/usr/local/opt'].map((prefix) => path.join(prefix, name, 'bin')),
+    ),
+    '/usr/local/mysql/bin',
+    ...(existsSync(root) ? readdirSync(root).map((v) => path.join(root, v, 'bin')) : []),
+  ]
+  foundClient = dirs
+    .map((dir) => path.join(dir, 'mysql'))
+    .find((p) => spawnSync(p, ['--no-defaults', '--version'], { timeout: 30000 }).status === 0)
+  return foundClient ?? 'mysql'
+}
+
 // 遮盖用户名、主机名和 MAC 地址。内网 IP 是判断结果是否正确的依据，予以保留。
 const secrets = [
   [os.homedir(), '~'],
@@ -587,7 +609,7 @@ async function connections(port) {
 
 // 两端各启动一份独立的临时实例，只核对测试表，不记录凭据或数据。
 function checkCopy(port) {
-  const client = path.join(process.env.CUSTOS_TEST_MYSQL_TOOLS || '', 'mysql')
+  const client = mysqlClient()
   const result = spawnSync(
     client,
     [
@@ -846,7 +868,7 @@ async function ui() {
       await page.goto(home)
       // 仅锁定临时实例中的测试账号，模拟预览后无法登录。
       const restrict = (enabled) => {
-        const client = path.join(process.env.CUSTOS_TEST_MYSQL_TOOLS || '', 'mysql')
+        const client = mysqlClient()
         const result = spawnSync(client, ['--no-defaults', '-h127.0.0.1', '-P' + info.port, '-uroot'], {
           input: enabled ? "ALTER USER ops@'%' ACCOUNT LOCK" : "ALTER USER ops@'%' ACCOUNT UNLOCK",
           timeout: 30000,
@@ -887,7 +909,7 @@ async function ui() {
       await shot('11-改密手机确认')
       await page.setViewportSize({ width: 1440, height: 900 })
       tested.push(await generatePassword())
-      const client = path.join(process.env.CUSTOS_TEST_MYSQL_TOOLS || '', 'mysql')
+      const client = mysqlClient()
       if (spawnSync(client, ['--version']).status === 0) {
         restrict(true)
         try {

@@ -30,6 +30,7 @@ struct Env {
     target: Server,
     admin: Conn,
     tools: Option<String>,
+    client: PathBuf,
     version: String,
     count: u32,
 }
@@ -74,11 +75,9 @@ impl Env {
     }
     /// 用官方客户端执行 SQL。
     fn restore(&self, database: Option<&str>, sql: &str) -> Result {
-        let mut program = PathBuf::from("mysql");
-        let client = std::env::var("CUSTOS_TEST_MYSQL_CLIENT").ok();
-        if let Some(dir) = client.as_ref().or(self.tools.as_ref()) {
-            program = Path::new(dir).join(program);
-        }
+        // 默认使用与 mysqldump 同一目录的客户端，不依赖 PATH。
+        let program = std::env::var("CUSTOS_TEST_MYSQL_CLIENT")
+            .map_or_else(|_| self.client.clone(), |d| Path::new(&d).join("mysql"));
         let file = self.tmp.path().join("restore.sql");
         fs::write(&file, sql)?;
         let mut c = Command::new(program);
@@ -157,6 +156,16 @@ async fn real_backup() -> Result {
         home.join(".my.cnf"),
         "[client]\nuser=evil\nport=1\n[mysqldump]\nno-data\nskip-comments\n",
     )?;
+    // 换了主目录后仍能找到用 mise 安装的客户端工具。
+    #[cfg(unix)]
+    if let Some(real) = std::env::var_os("HOME") {
+        let share = home.join(".local/share");
+        fs::create_dir_all(&share)?;
+        std::os::unix::fs::symlink(
+            Path::new(&real).join(".local/share/mise"),
+            share.join("mise"),
+        )?;
+    }
     let home = home.to_str().ok_or("home")?;
     let mut plugin = Plugin::start_in(
         &data,
@@ -182,8 +191,11 @@ async fn real_backup() -> Result {
     if let Some(dir) = &tools {
         root["config"]["tools_dir"] = json!(dir);
     }
-    let tool = match plugin.call("check_tools", json!({}), &root)? {
-        Ok(out) => field(&out, "工具版本"),
+    let (tool, client) = match plugin.call("check_tools", json!({}), &root)? {
+        Ok(out) => (
+            field(&out, "工具版本"),
+            PathBuf::from(field(&out, "将使用")).with_file_name("mysql"),
+        ),
         Err(e) if e["code"] == -32005 => {
             eprintln!("SKIPPED 1 MySQL backup test: {}", e["message"]);
             return Ok(());
@@ -205,6 +217,7 @@ async fn real_backup() -> Result {
         target,
         admin,
         tools,
+        client,
         version,
         count: 0,
     };
