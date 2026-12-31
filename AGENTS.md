@@ -64,7 +64,7 @@ Custos 是项目现场运维工具。本文件面向代码实施者（Codex）�
 **测试**
 
 - 新增或修改的行为都要有测试，前端与后端相同。修复缺陷时先写出能复现它的测试。
-- 行覆盖率要求 100%，由 `scripts/check-coverage.mjs` 检查，不得扩大排除范围：PR 改动的行必须全部覆盖；尚未覆盖的旧代码分批补齐，总体门槛 `scripts/coverage-floor.json` 只升不降，直到 100%。
+- 行覆盖率要求 100%，由 `scripts/check-coverage.mjs` 检查，不得扩大排除范围：PR 改动的行必须全部覆盖，总体门槛 `scripts/coverage-floor.json` 只升不降。T030～T034 先把旧代码补到 100%，完成前不开始新功能。
 - 不得为了通过 CI 而跳过、删除或弱化测试，也不写没有断言的测试来凑覆盖率。
 
 **依赖**
@@ -79,7 +79,7 @@ Custos 是项目现场运维工具。本文件面向代码实施者（Codex）�
 
 ## 检查
 
-PR 由 GitHub Actions 验证（`.github/workflows/ci.yml`），在 macOS、Linux、Windows 上编译和测试，在 macOS 与 Linux 上用真实 MySQL 测试。仅改动文档时跳过代码检查。工作流只读仓库，不使用密钥，也不得加入需要密钥的步骤。macOS 没有分到机器时不阻止合并，但须在 PR 中写明没有验证。
+PR 由 GitHub Actions 验证（`.github/workflows/ci.yml`），在 macOS、Linux、Windows 上编译和测试，在 macOS 与 Linux 上用真实 MySQL 测试。仅改动文档时跳过代码检查。工作流只读仓库，不使用密钥，也不得加入需要密钥的步骤。macOS 没有分到机器时不阻止合并，但须在 PR 中写明没有验证。合并到 `main` 后每半小时自动重排一次，直到得出结果（`.github/workflows/retry-macos.yml`）；`main` 上的 macOS 测试失败须优先修复。
 
 提交 PR 前在本地按改动范围检查，不必全跑：
 
