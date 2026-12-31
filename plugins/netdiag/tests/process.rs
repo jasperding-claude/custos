@@ -74,13 +74,18 @@ impl Process {
         self.wait()
     }
 }
+fn closed_port() -> std::io::Result<(tokio::net::TcpSocket, u16)> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.bind(([127, 0, 0, 1], 0).into())?;
+    let port = socket.local_addr()?.port();
+    Ok((socket, port))
+}
 #[test]
 fn tcp_logs_before_response() -> Result {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    let mut listener = Some(listener);
+    let (_reserved, closed) = closed_port()?;
     let mut p = Process::start()?;
-    for ok in [true, false] {
+    for (ok, port) in [(true, listener.local_addr()?.port()), (false, closed)] {
         p.invoke(
             "tcp_check",
             json!({"targets":[{"host":"127.0.0.1","port":port}],"count":3,"interval_ms":0}),
@@ -100,9 +105,6 @@ fn tcp_logs_before_response() -> Result {
         let row = &reply["result"]["output"]["rows"][0];
         assert_eq!(row["success"], if ok { 3 } else { 0 });
         assert_eq!(row["ip"], "127.0.0.1");
-        if ok {
-            drop(listener.take());
-        }
     }
     p.finish()
 }
@@ -315,10 +317,7 @@ fn discovers_loopback() -> Result {
         open.push(l.local_addr()?.port());
     }
     open.sort_unstable();
-    let closed = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0")?;
-        l.local_addr()?.port()
-    };
+    let (_reserved, closed) = closed_port()?;
     let mut p = Process::start()?;
     p.invoke(
         "discover",
@@ -477,10 +476,7 @@ fn finds_loopback_network() -> Result {
 fn verifies_topology() -> Result {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let open = listener.local_addr()?.port();
-    let closed = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0")?;
-        l.local_addr()?.port()
-    };
+    let (_reserved, closed) = closed_port()?;
     let graph = json!({
         "nodes":[
             {"id":"me","label":"本机","kind":"local"},

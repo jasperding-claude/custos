@@ -30,3 +30,10 @@ test('工具指令不受限制', () => {
   assert.deepEqual(lines('a.sh', 'a=1\n# shellcheck disable=SC2086\necho $a\n'), [])
   assert.deepEqual(lines('a.ts', '// @vitest-environment jsdom\n'), [])
 })
+
+test('没有扩展名的配置文件与 yaml 同样检查', () => {
+  assert.deepEqual(lines('.gitignore', '/target/\n# 说明\n'), [2])
+  assert.deepEqual(lines('web/a.yaml', 'a: 1 # 说明\n'), [1])
+  assert.deepEqual(lines('.github/pull_request_template.md', '<!-- 说明 -->\n'), [1])
+  assert.deepEqual(lines('docs/a.md', '<!-- 说明 -->\n'), [1])
+})

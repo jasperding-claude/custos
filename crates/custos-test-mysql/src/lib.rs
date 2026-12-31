@@ -1,8 +1,8 @@
 use std::{
     error::Error,
     fs,
-    io::{BufRead, BufReader},
-    net::TcpListener,
+    io::{BufRead, BufReader, Read},
+    net::{Shutdown, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc,
@@ -106,6 +106,27 @@ fn command(program: &Path, data: &Path) -> Command {
     c
 }
 
+fn wait_for_greeting(port: u16, deadline: Instant) -> Result {
+    loop {
+        match greeting(port) {
+            Ok(()) => return Ok(()),
+            Err(e) if Instant::now() >= deadline => {
+                return Err(format!("mysqld did not respond: {e}").into());
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
+fn greeting(port: u16) -> std::io::Result<()> {
+    let mut socket = TcpStream::connect(("127.0.0.1", port))?;
+    socket.set_read_timeout(Some(LIMIT))?;
+    socket.read_exact(&mut [0; 5])?;
+    socket.shutdown(Shutdown::Write)?;
+    std::io::copy(&mut socket, &mut std::io::sink())?;
+    Ok(())
+}
+
 impl Template {
     pub fn new(program: PathBuf) -> Result<Self> {
         let dir = tempfile::tempdir()?;
@@ -169,6 +190,7 @@ impl Template {
         let mut log = String::new();
         while let Ok(line) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             if line.contains("ready for connections") {
+                wait_for_greeting(port, deadline)?;
                 return Ok(server);
             }
             log += &line;

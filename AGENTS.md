@@ -64,7 +64,7 @@ Custos 是项目现场运维工具。本文件面向代码实施者（Codex）�
 **测试**
 
 - 新增或修改的行为都要有测试，前端与后端相同。修复缺陷时先写出能复现它的测试。
-- 行覆盖率要求 100%，由 `scripts/check-coverage.mjs` 检查，不得扩大排除范围：PR 改动的行必须全部覆盖；尚未覆盖的旧代码分批补齐，总体门槛 `scripts/coverage-floor.json` 只升不降，直到 100%。
+- 行覆盖率要求 100%，由 `scripts/check-coverage.mjs` 检查，不得扩大排除范围：PR 改动的行必须全部覆盖，总体门槛 `scripts/coverage-floor.json` 只升不降。T030～T034 先把旧代码补到 100%，完成前不开始新功能。
 - 不得为了通过 CI 而跳过、删除或弱化测试，也不写没有断言的测试来凑覆盖率。
 
 **依赖**
@@ -79,7 +79,16 @@ Custos 是项目现场运维工具。本文件面向代码实施者（Codex）�
 
 ## 检查
 
-PR 由 GitHub Actions 验证（`.github/workflows/ci.yml`），在 macOS、Linux、Windows 上编译和测试，在 macOS 与 Linux 上用真实 MySQL 测试。仅改动文档时跳过代码检查。工作流只读仓库，不使用密钥，也不得加入需要密钥的步骤。macOS 没有分到机器时不阻止合并，但须在 PR 中写明没有验证。
+PR 由 GitHub Actions 验证（`.github/workflows/ci.yml`），在 Linux 与 Windows 上编译和测试，在 Linux 上用真实 MySQL 测试。仅改动文档时跳过代码检查。工作流只读仓库，不使用密钥，也不得加入需要密钥的步骤。
+
+CI 不运行 macOS 测试，只在 Linux 上对不含 C 代码的 crate 做 macOS 编译检查（`scripts/check-macos.sh`）。以下改动须由仓库所有者在 Mac 上运行 `scripts/verify.sh` 验证通过后才能合并，PR 中写明需要验证的内容：
+
+- `custos-platform`、各插件的 `platform` 模块、`apps/desktop`，以及其他只在 macOS 上编译或行为不同的代码。
+- 含 C 等原生代码的依赖，工具链版本。
+- 进程、文件、钥匙串、网络等依赖系统行为的功能。
+- `scripts/` 中在 macOS 上运行的脚本。
+
+其他改动不单独验证，在每个阶段结束时集中验证一次。
 
 提交 PR 前在本地按改动范围检查，不必全跑：
 

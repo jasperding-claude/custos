@@ -109,14 +109,21 @@ const PARSERS = {
   '.html': markup,
   '.plist': markup,
   '.svg': markup,
+  '.md': markup,
   '.sql': sql,
   '.sh': hash,
   '.toml': hash,
   '.yml': hash,
+  '.yaml': hash,
+  '.gitignore': hash,
+  '.gitattributes': hash,
+  '.prettierignore': hash,
 }
 
+const kind = (name) => path.extname(name) || path.basename(name)
+
 export function check(name, text) {
-  const parse = PARSERS[path.extname(name)]
+  const parse = PARSERS[kind(name)]
   if (!parse) return []
   return parse(text)
     .filter((c) => !DIRECTIVE.test(c.body.trim()))
@@ -130,7 +137,7 @@ function main() {
     maxBuffer: 1 << 26,
   })
   let count = 0
-  for (const name of files.split('\0').filter((f) => path.extname(f) in PARSERS)) {
+  for (const name of files.split('\0').filter((f) => kind(f) in PARSERS)) {
     let text
     try {
       text = readFileSync(path.join(root, name), 'utf8')
