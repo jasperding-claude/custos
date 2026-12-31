@@ -202,9 +202,9 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          if [ "$(jq -r '."test-macos".result' <<< "$RESULTS")" = cancelled ]; then
+          if [ "$(jq -r '."test-macos".result' <<< "$RESULTS")" = abandoned ]; then
             echo "::warning::macOS 没有分到机器，本次没有验证"
           fi
           jq -e 'to_entries | all(
             .value.result == "success" or .value.result == "skipped"
-            or (.key == "test-macos" and .value.result == "cancelled"))' <<< "$RESULTS"
+            or (.key == "test-macos" and .value.result == "abandoned"))' <<< "$RESULTS"
