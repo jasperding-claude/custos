@@ -26,11 +26,24 @@ type Shared = watch::Sender<Option<Result<ViewResult>>>;
 type Flights = Arc<Mutex<HashMap<Arc<Key>, Shared>>>;
 
 pub(super) struct Queries {
+    gates: Mutex<HashMap<i64, std::sync::Weak<tokio::sync::RwLock<()>>>>,
     flights: Flights,
     slots: Arc<Semaphore>,
 }
 
 impl Queries {
+    // 视图从取快照到结束持读锁；改密入队到暂存提交持写锁，防止旧快照跨越改密。
+    pub(super) fn gate(&self, id: i64) -> Result<Arc<tokio::sync::RwLock<()>>> {
+        let mut gates = self.gates.lock().map_err(|_| TaskError::Closed)?;
+        gates.retain(|_, v| v.strong_count() > 0);
+        if let Some(gate) = gates.get(&id).and_then(std::sync::Weak::upgrade) {
+            return Ok(gate);
+        }
+        let gate = Arc::new(tokio::sync::RwLock::new(()));
+        gates.insert(id, Arc::downgrade(&gate));
+        Ok(gate)
+    }
+
     #[cfg(test)]
     pub(super) fn waiters(&self) -> usize {
         self.flights
@@ -40,6 +53,7 @@ impl Queries {
     }
     pub fn new() -> Self {
         Self {
+            gates: Mutex::default(),
             flights: Flights::default(),
             slots: Arc::new(Semaphore::new(4)),
         }
@@ -75,9 +89,17 @@ impl TaskEngine {
                 .find(|a| a.id == spec.action && a.connection && a.risk == Risk::Safe)
                 .ok_or(TaskError::Unknown)?;
             let (_, params) = self.validate(plugin, &action.id, input).await?;
+            let guard = self
+                .views
+                .gate(connection)?
+                .try_read_owned()
+                .map_err(|_| TaskError::Pending)?;
             let snapshot =
                 connections::Snapshot::read(&mut *self.readers.acquire().await?, connection)
                     .await?;
+            if snapshot.data.rotation_task.is_some() {
+                return Err(TaskError::Pending);
+            }
             let key = Arc::new(Key {
                 plugin: plugin.into(),
                 view: view.into(),
@@ -85,7 +107,7 @@ impl TaskEngine {
                 version: snapshot.data.version,
                 input: params.input.clone(),
             });
-            let mut response = self.join_view(key, snapshot, params, deadline)?;
+            let mut response = self.join_view(key, snapshot, params, deadline, guard)?;
             response.changed().await.map_err(|_| TaskError::Closed)?;
             response.borrow().clone().ok_or(TaskError::Closed)?
         };
@@ -102,6 +124,7 @@ impl TaskEngine {
         snapshot: connections::Snapshot,
         mut params: InvokeParams,
         deadline: Instant,
+        lease: tokio::sync::OwnedRwLockReadGuard<()>,
     ) -> Result<watch::Receiver<Option<Result<ViewResult>>>> {
         let flights = self.views.flights.clone();
         let mut map = self.views.flights.lock().map_err(|_| TaskError::Closed)?;
@@ -129,8 +152,9 @@ impl TaskEngine {
             host.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         tokio::spawn(async move {
+            let _lease = lease;
             let work = async {
-                let data = snapshot.resolve(&host, &key.plugin, &keys).await?;
+                let data = snapshot.resolve(&host, &key.plugin, &keys, None).await?;
                 params.connection = crate::redact::wire(&data);
                 let (events, mut stream) = mpsc::channel(8);
                 // 名额直到插件实际响应或进程退出才归还，包括取消等待期。

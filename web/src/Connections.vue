@@ -40,9 +40,17 @@ const workspace = useWorkspace()
           <td data-label="类型">
             {{ workspace.plugin(c.plugin)?.name ?? c.plugin + '（未安装）' }}
           </td>
-          <td data-label="上次测试"><LastTest compact :test="c.last_test" /></td>
+          <td data-label="上次测试">
+            <strong v-if="c.rotation_task" class="warn">◆ {{ marker(c).label }}</strong
+            ><LastTest v-else compact :test="c.last_test" />
+          </td>
           <td>
-            <RouterLink class="button" :to="'/connections/' + c.id + '/edit'">编辑</RouterLink>
+            <RouterLink v-if="c.rotation_task" class="button" :to="'/connections/' + c.id"
+              >处理</RouterLink
+            >
+            <RouterLink v-else class="button" :to="'/connections/' + c.id + '/edit'"
+              >编辑</RouterLink
+            >
           </td>
         </tr>
       </tbody>

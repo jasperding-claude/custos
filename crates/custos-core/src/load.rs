@@ -106,6 +106,15 @@ fn load(dir: &Path) -> io::Result<Plugin> {
                 action.input_schema
             )));
         }
+        if action.implements.as_deref() == Some("credential.rotate/v1")
+            && (!action.connection
+                || action.risk != custos_protocol::Risk::Dangerous
+                || action.preview.is_none())
+        {
+            return Err(io::Error::other(
+                "credential.rotate/v1 requires connection, dangerous and preview",
+            ));
+        }
         if action.implements.as_deref() == Some("backup.restore/v1")
             && (action.risk != custos_protocol::Risk::Dangerous
                 || action.preview.is_none()

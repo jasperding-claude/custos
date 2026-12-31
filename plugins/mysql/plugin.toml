@@ -138,6 +138,45 @@ input_schema = "schemas/import.json"
 result_view = "keyvalue"
 connection = true
 
+[[actions]]
+id = "change_password_preview"
+title = "预览修改密码"
+risk = "safe"
+input_schema = "schemas/change_password.json"
+result_view = "keyvalue"
+connection = true
+mobile = true
+
+[[actions]]
+id = "change_password"
+title = "修改密码"
+risk = "dangerous"
+preview = "change_password_preview"
+implements = "credential.rotate/v1"
+input_schema = "schemas/change_password.json"
+result_view = "keyvalue"
+connection = true
+mobile = true
+
+[[actions]]
+id = "discard_password_preview"
+title = "预览清除旧密码"
+risk = "safe"
+input_schema = "schemas/none.json"
+result_view = "keyvalue"
+connection = true
+mobile = true
+
+[[actions]]
+id = "discard_password"
+title = "清除旧密码"
+risk = "dangerous"
+preview = "discard_password_preview"
+input_schema = "schemas/none.json"
+result_view = "keyvalue"
+connection = true
+mobile = true
+
 [[views]]
 id = "overview"
 title = "概况"

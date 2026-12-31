@@ -8,6 +8,7 @@ mod cron;
 pub use confirm::Confirmation;
 use custos_protocol::Risk;
 mod connections;
+use connections::Credential;
 pub(crate) use connections::needed as needs_connection;
 mod crypto;
 pub use connections::{ConnectionInput, SavedConnection, SecretPatch};
@@ -83,6 +84,12 @@ pub enum TaskError {
     ConnectionExists,
     #[error("连接已被修改，请刷新后重试")]
     ConnectionConflict,
+    #[error("密码修改中或待确认，请在连接详情中处理")]
+    Pending,
+    #[error("连接有未结束的任务或实时查询，请稍后重试")]
+    ConnectionBusy,
+    #[error("请先测试选用的密码并确认登录成功")]
+    Untested,
     #[error("连接仍被任务或已存配置引用")]
     Referenced { tasks: Vec<i64>, presets: Vec<i64> },
     #[error(transparent)]
@@ -131,6 +138,9 @@ impl TaskError {
             Self::Cipher => "credential_error",
             Self::ConnectionMissing => "connection_not_found",
             Self::ConnectionExists => "connection_exists",
+            Self::Pending => "credential_pending",
+            Self::ConnectionBusy => "connection_busy",
+            Self::Untested => "credential_untested",
             Self::ConnectionConflict => "connection_conflict",
             Self::Referenced { .. } => "connection_referenced",
             Self::Storage => "storage",
@@ -179,6 +189,8 @@ pub struct Task {
     risk: Option<String>,
     #[serde(skip)]
     connection_version: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_test: Option<String>,
     #[serde(flatten)]
     pub summary: TaskSummary,
     pub input: Value,
@@ -281,7 +293,7 @@ struct Submission {
     action: String,
     input: Value,
     connection_id: Option<i64>,
-    transient: Option<Box<Credentials>>,
+    credential: Credential,
     risk: Risk,
     title: String,
     preview: Option<String>,
@@ -454,7 +466,8 @@ impl TaskEngine {
         id: Option<i64>,
         confirm: Option<Confirmation>,
     ) -> Result<Task> {
-        self.queue(plugin, action, input, id, None, confirm).await
+        self.queue(plugin, action, input, id, Credential::Normal, confirm)
+            .await
     }
     async fn queue(
         &self,
@@ -462,11 +475,13 @@ impl TaskEngine {
         action: &str,
         input: Value,
         id: Option<i64>,
-        data: Option<Credentials>,
+        credential: Credential,
         confirm: Option<Confirmation>,
     ) -> Result<Task> {
         let (version, params) = self.validate(plugin, action, input).await?;
-        if connections::needed(&self.host, plugin, action) != (id.is_some() || data.is_some()) {
+        if connections::needed(&self.host, plugin, action)
+            != (id.is_some() || matches!(credential, Credential::Draft(..)))
+        {
             return Err(TaskError::ConnectionInvalid);
         }
         let manifest = &self
@@ -481,6 +496,11 @@ impl TaskEngine {
             .iter()
             .find(|a| a.id == action)
             .ok_or(TaskError::Unknown)?;
+        if (spec.implements.as_deref() == Some("credential.rotate/v1"))
+            != matches!(credential, Credential::Stage { .. })
+        {
+            return Err(TaskError::ConnectionInvalid);
+        }
         let backup_id = backups::reference(&self.host, plugin, action, &params.input)?;
         let preview = confirm.as_ref().and_then(|c| c.preview_task);
         let (before, skipped) = match preview {
@@ -500,7 +520,7 @@ impl TaskEngine {
             action: params.action,
             input: params.input,
             connection_id: id,
-            transient: data.map(Box::new),
+            credential,
             risk: spec.risk,
             title: spec.title.clone(),
             preview: spec.preview.clone(),
@@ -618,6 +638,7 @@ enum Update {
 }
 
 struct Running {
+    rotating: bool,
     before: Option<Box<custos_protocol::BackupBefore>>,
     cancel: watch::Sender<bool>,
     preparing: Option<tokio::task::AbortHandle>,
@@ -729,12 +750,16 @@ impl Runner {
                 Some(request) = inbox.recv(), if !closing => match request {
                     Request::Backup(id,change,tx)=>{let _=tx.send(self.store.backup_edit(id,change).await);}
                     Request::Connection(change, tx) => {
-                        let _ = tx.send(self.store.edit(change).await);
+                        let resolving = matches!(change, connections::Edit::Resolve {..});
+                        let result = self.store.edit(change).await;
+                        if resolving && result.is_ok() {
+                            timer.at = tokio::time::Instant::now();
+                        }
+                        let _ = tx.send(result);
                     }
                     Request::Create(submission,tx) => {
                         let task = self.store.insert(&submission).await;
-                        let data=submission.transient;
-                        if let (Ok(t), Some(data)) = (&task, data) {
+                        if let (Ok(t), Credential::Draft(data,_)) = (&task, submission.credential) {
                             self.transient.insert(t.summary.id, data);
                         }
                         queued |= task.is_ok();
@@ -782,7 +807,13 @@ impl Runner {
                         }
                     }
                     Update::Batch(id, events) => self.persist(async move |db| db.batch(id, &events).await).await?,
-                    Update::Done(id, outcome) => self.complete(id, outcome, closing).await?,
+                    Update::Done(id, outcome) => {
+                        let rotated = outcome.is_ok() && self.active.get(&id).is_some_and(|t| t.rotating && !t.cancelled);
+                        self.complete(id, outcome, closing).await?;
+                        if rotated {
+                            timer.at = tokio::time::Instant::now();
+                        }
+                    }
                 }
             }
         }
@@ -853,6 +884,12 @@ impl Runner {
         self.active.insert(
             id,
             Running {
+                rotating: self.host.clients.get(&plugin).is_some_and(|c| {
+                    c.plugin.manifest.actions.iter().any(|a| {
+                        a.id == task.summary.action
+                            && a.implements.as_deref() == Some("credential.rotate/v1")
+                    })
+                }),
                 cancel: watch::channel(false).0,
                 before: before.map(Box::new),
                 plugin: plugin.clone(),
@@ -933,7 +970,7 @@ impl Runner {
         updates: mpsc::Sender<Update>,
     ) -> Result<()> {
         match snapshot
-            .resolve(&self.host, &task.summary.plugin, &self.keys)
+            .resolve(&self.host, &task.summary.plugin, &self.keys, Some(&task))
             .await
         {
             Ok(data) => self.invoke(task, Some(Box::new(data)), updates).await,
@@ -992,8 +1029,19 @@ impl Runner {
 
     async fn complete(&mut self, id: i64, outcome: Outcome, closing: bool) -> Result<()> {
         let task = self.active.get(&id).ok_or(TaskError::Storage)?;
-        self.finish(id, End::resolve(outcome, task.cancelled, closing))
-            .await
+        // 取消请求与验证成功同时到达时，不擅自删除任一份密码。
+        let end = if task.rotating && task.cancelled && outcome.is_ok() {
+            End {
+                error: Some((
+                    "credential_pending".into(),
+                    "取消时插件已报告改密成功，请测试并选定密码".into(),
+                )),
+                ..End::plain("failed")
+            }
+        } else {
+            End::resolve(outcome, task.cancelled, closing)
+        };
+        self.finish(id, end).await
     }
     fn before(&self, id: i64) -> Option<custos_protocol::BackupBefore> {
         self.active.get(&id)?.before.as_deref().cloned()

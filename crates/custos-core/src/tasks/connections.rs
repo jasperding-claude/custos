@@ -16,6 +16,9 @@ pub struct SavedConnection {
     pub version: i64,
     pub config: Value,
     pub secrets: Vec<String>,
+    /// 改密任务未结束或结果待确认时有值。
+    pub rotation_task: Option<i64>,
+    pub rotation_active: bool,
     /// 最近一次测试。连接修改后，旧的测试结果不再有效。
     pub last_test: Option<LastTest>,
 }
@@ -54,6 +57,11 @@ pub(super) enum Edit {
         data: Box<Credentials>,
         key: Option<Arc<MasterKey>>,
         fields: Vec<String>,
+    },
+    Resolve {
+        id: i64,
+        version: i64,
+        staged: bool,
     },
     Delete {
         i: i64,
@@ -194,6 +202,8 @@ fn summary(row: SqliteRow) -> Result<SavedConnection> {
         version: row.try_get("version")?,
         config: serde_json::from_str(row.try_get("config")?)?,
         secrets: serde_json::from_str(row.try_get("fields")?)?,
+        rotation_task: row.try_get("rotation_task")?,
+        rotation_active: row.try_get("rotation_active")?,
         last_test: row
             .try_get::<Option<&str>, _>("last_test")?
             .map(serde_json::from_str)
@@ -201,7 +211,9 @@ fn summary(row: SqliteRow) -> Result<SavedConnection> {
     })
 }
 
-const SELECT: &str = "SELECT c.*, (SELECT json_group_array(field ORDER BY field) FROM connection_secrets WHERE connection_id=c.id) fields,
+const SELECT: &str = "SELECT c.*,
+    EXISTS(SELECT 1 FROM tasks WHERE id=c.rotation_task AND state IN ('queued','running')) rotation_active,
+    (SELECT json_group_array(field ORDER BY field) FROM connection_secrets WHERE connection_id=c.id) fields,
     (SELECT json_object('task_id',t.id,'state',t.state,'at',COALESCE(t.ended_at,t.created_at),
         'current',json(CASE WHEN t.connection_version=c.version THEN 'true' ELSE 'false' END))
      FROM tasks t WHERE t.connection_id=c.id AND t.connection_test ORDER BY t.id DESC LIMIT 1) last_test
@@ -210,11 +222,12 @@ const SELECT: &str = "SELECT c.*, (SELECT json_group_array(field ORDER BY field)
 pub(super) struct Snapshot {
     pub(super) data: SavedConnection,
     encrypted: Vec<SqliteRow>,
+    staged: Vec<SqliteRow>,
 }
 
 impl Snapshot {
     pub fn requires_key(&self) -> bool {
-        !self.encrypted.is_empty()
+        !self.encrypted.is_empty() || !self.staged.is_empty()
     }
     pub async fn read(db: &mut SqliteConnection, id: i64) -> Result<Self> {
         let mut tx = db.begin().await?;
@@ -229,14 +242,34 @@ impl Snapshot {
             .bind(id)
             .fetch_all(&mut *tx)
             .await?;
+        let staged = if data.rotation_task.is_some() {
+            sqlx::query("SELECT * FROM staged_secrets WHERE connection_id=?")
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await?
+        } else {
+            vec![]
+        };
         tx.commit().await?;
-        Ok(Self { data, encrypted })
+        Ok(Self {
+            data,
+            encrypted,
+            staged,
+        })
     }
     async fn decrypt(&self, keys: &Arc<crypto::Keys>) -> Result<Secrets> {
+        self.decrypt_fields(keys, &self.encrypted).await
+    }
+
+    async fn decrypt_fields(
+        &self,
+        keys: &Arc<crypto::Keys>,
+        rows: &[SqliteRow],
+    ) -> Result<Secrets> {
         let mut secrets = Secrets::new();
-        if !self.encrypted.is_empty() {
+        if !rows.is_empty() {
             let key = keys.get().await?;
-            for r in &self.encrypted {
+            for r in rows {
                 let field: &str = r.try_get("field")?;
                 let value = crypto::decrypt(
                     &key,
@@ -251,23 +284,57 @@ impl Snapshot {
         }
         Ok(secrets)
     }
+
     pub async fn resolve(
         self,
         host: &PluginHost,
         plugin: &str,
         keys: &Arc<crypto::Keys>,
+        task: Option<&Task>,
     ) -> Result<Credentials> {
         if self.data.plugin != plugin {
             return Err(TaskError::ConnectionInvalid);
         }
         let spec = schema(host, plugin)?;
-        let secrets = self.decrypt(keys).await?;
+        let mut staged = None;
+        let mut snapshot = self;
+        if let Some(rotation) = snapshot.data.rotation_task {
+            let t = task.ok_or(TaskError::Pending)?;
+            if t.summary.id == rotation {
+                if snapshot.staged.is_empty() {
+                    return Err(TaskError::Cipher);
+                }
+                staged = Some(snapshot.decrypt_fields(keys, &snapshot.staged).await?);
+            } else {
+                match t.credential_test.as_deref() {
+                    Some("current") => (),
+                    Some("staged") => {
+                        // 不解密另一份被替换的密码，避免其中一份损坏时无法试用另一份。
+                        if snapshot.staged.is_empty() {
+                            return Err(TaskError::Cipher);
+                        }
+                        let fields = snapshot
+                            .staged
+                            .iter()
+                            .map(|r| r.try_get::<&str, _>("field"))
+                            .collect::<std::result::Result<Vec<_>, _>>()?;
+                        snapshot.encrypted.retain(|r| {
+                            !r.try_get::<&str, _>("field")
+                                .is_ok_and(|f| fields.contains(&f))
+                        });
+                        snapshot.encrypted.append(&mut snapshot.staged);
+                    }
+                    _ => return Err(TaskError::Pending),
+                }
+            }
+        }
+        let secrets = snapshot.decrypt(keys).await?;
         let data = Credentials {
-            id: Some(self.data.id),
-            name: self.data.name,
-            config: self.data.config,
+            id: Some(snapshot.data.id),
+            name: snapshot.data.name,
+            config: snapshot.data.config,
             secrets,
-            staged: None,
+            staged,
         };
         spec.validate(&data)?;
         Ok(data)
@@ -311,6 +378,9 @@ impl TaskEngine {
     ) -> Result<SavedConnection> {
         let environment = input.environment()?;
         let old = Snapshot::read(&mut *self.readers.acquire().await?, id).await?;
+        if old.data.rotation_task.is_some() {
+            return Err(TaskError::Pending);
+        }
         if old.data.version != version {
             return Err(TaskError::ConnectionConflict);
         }
@@ -353,7 +423,7 @@ impl TaskEngine {
     }
     pub async fn test_saved(&self, id: i64) -> Result<Task> {
         let c = self.connection(id).await?;
-        self.test(&c.plugin, Some(id), None).await
+        self.test(&c.plugin, Some(id), Credential::Normal).await
     }
     pub async fn test_unsaved(&self, plugin: &str, input: ConnectionInput) -> Result<Task> {
         self.test_draft(plugin, input, None).await
@@ -369,8 +439,13 @@ impl TaskEngine {
             input.environment()?;
         }
         let spec = schema(&self.host, plugin)?;
+        let mut source = None;
         let secrets = if let Some(id) = id {
             let mut old = Snapshot::read(&mut *self.readers.acquire().await?, id).await?;
+            if old.data.rotation_task.is_some() {
+                return Err(TaskError::Pending);
+            }
+            source = Some((id, old.data.version));
             if old.data.plugin != plugin {
                 return Err(TaskError::ConnectionInvalid);
             }
@@ -387,9 +462,10 @@ impl TaskEngine {
         };
         let mut data = spec.apply(id, input, secrets)?;
         data.id = None;
-        self.test(plugin, None, Some(data)).await
+        self.test(plugin, None, Credential::Draft(Box::new(data), source))
+            .await
     }
-    async fn test(&self, plugin: &str, id: Option<i64>, data: Option<Credentials>) -> Result<Task> {
+    async fn test(&self, plugin: &str, id: Option<i64>, data: Credential) -> Result<Task> {
         let action = &self
             .host
             .clients
@@ -410,6 +486,7 @@ impl Store {
     pub async fn edit(&mut self, change: Edit) -> Result<SavedConnection> {
         let mut tx = self.db.begin().await?;
         let (target, event) = match &change {
+            Edit::Resolve { id, version, .. } => (Some((*id, *version)), "credential.resolved"),
             Edit::Delete { i, version } => (Some((*i, *version)), "connection.deleted"),
             Edit::Save {
                 version: Some(version),
@@ -432,11 +509,43 @@ impl Store {
             if c.version != version {
                 return Err(TaskError::ConnectionConflict);
             }
+            if c.rotation_task.is_some() && !matches!(change, Edit::Resolve { .. }) {
+                return Err(TaskError::Pending);
+            }
             Some(c)
         } else {
             None
         };
         let (result, fields) = match change {
+            Edit::Resolve { id, staged, .. } => {
+                idle(&mut tx, id).await?;
+                let side = if staged { "staged" } else { "current" };
+                let rotation = existing
+                    .and_then(|c| c.rotation_task)
+                    .ok_or(TaskError::ConnectionConflict)?;
+                let state: Option<String> = sqlx::query_scalar(
+                    "SELECT state FROM tasks WHERE connection_id=? AND id>? AND credential_test=?
+                     ORDER BY id DESC LIMIT 1",
+                )
+                .bind(id)
+                .bind(rotation)
+                .bind(side)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if state.as_deref() != Some("succeeded") {
+                    return Err(TaskError::Untested);
+                }
+                choose(&mut tx, id, staged).await?;
+                (
+                    summary(
+                        sqlx::query(&format!("{SELECT} WHERE c.id=?"))
+                            .bind(id)
+                            .fetch_one(&mut *tx)
+                            .await?,
+                    )?,
+                    vec![],
+                )
+            }
             Edit::Delete { i, .. } => {
                 let tasks = sqlx::query_scalar(
                     "SELECT id FROM tasks WHERE connection_id=? AND state IN ('queued','running')",
@@ -563,4 +672,245 @@ impl Store {
         tx.commit().await?;
         Ok(result)
     }
+}
+
+#[derive(Default)]
+pub(super) enum Credential {
+    #[default]
+    Normal,
+    Draft(Box<Credentials>, Option<(i64, i64)>),
+
+    Stage {
+        version: i64,
+        values: Secrets,
+        key: Arc<MasterKey>,
+        _lease: tokio::sync::OwnedRwLockWriteGuard<()>,
+    },
+    Probe(i64, bool),
+}
+
+async fn idle(db: &mut SqliteConnection, id: i64) -> Result<()> {
+    let busy: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE (connection_id=?1 OR draft_source=?1)
+         AND state IN ('queued','running'))",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await?;
+    if busy {
+        return Err(TaskError::ConnectionBusy);
+    }
+    Ok(())
+}
+
+impl Credential {
+    // 和入队共用写事务，不能仅凭接口入口读取的快照判断。
+    pub(super) async fn check(
+        &self,
+        db: &mut SqliteConnection,
+        id: Option<i64>,
+        version: Option<i64>,
+    ) -> Result<(Option<&'static str>, Option<i64>)> {
+        let source = if let Self::Draft(_, s) = self {
+            *s
+        } else {
+            None
+        };
+        if let Some(i) = id.or(source.map(|s| s.0)) {
+            let (rotation, current): (Option<i64>, i64) =
+                sqlx::query_as("SELECT rotation_task,version FROM connections WHERE id=?")
+                    .bind(i)
+                    .fetch_optional(&mut *db)
+                    .await?
+                    .ok_or(TaskError::ConnectionMissing)?;
+            if source.is_some_and(|s| s.1 != current) {
+                return Err(TaskError::ConnectionConflict);
+            }
+            if let Self::Probe(expected, staged) = self {
+                if rotation != Some(*expected) {
+                    return Err(TaskError::ConnectionConflict);
+                }
+                idle(db, i).await?;
+                return Ok((Some(if *staged { "staged" } else { "current" }), None));
+            }
+            if rotation.is_some() {
+                return Err(TaskError::Pending);
+            }
+            if let Self::Stage { version: v, .. } = self {
+                if Some(*v) != version {
+                    return Err(TaskError::ConnectionConflict);
+                }
+                idle(db, i).await?;
+            }
+        }
+        Ok((None, source.map(|s| s.0)))
+    }
+}
+
+impl TaskEngine {
+    pub async fn rotate(
+        &self,
+        id: i64,
+        values: Secrets,
+        input: Value,
+        confirm: Option<Confirmation>,
+    ) -> Result<Task> {
+        let old = Snapshot::read(&mut *self.readers.acquire().await?, id).await?;
+        if old.data.rotation_task.is_some() {
+            return Err(TaskError::Pending);
+        }
+        let plugin = &old.data.plugin;
+        let spec = schema(&self.host, plugin)?;
+        if values.is_empty()
+            || values
+                .iter()
+                .any(|(k, v)| !spec.sensitive.contains(k) || v.expose().is_empty())
+        {
+            return Err(invalid("/secrets", "writeOnly"));
+        }
+        let mut secrets = old.decrypt(&self.keys).await?;
+        secrets.extend(values.clone());
+        spec.validate(&Credentials {
+            id: Some(id),
+            name: old.data.name,
+            config: old.data.config,
+            secrets,
+            staged: None,
+        })?;
+        let action = self
+            .host
+            .clients
+            .get(plugin)
+            .ok_or(TaskError::Unknown)?
+            .plugin
+            .manifest
+            .actions
+            .iter()
+            .find(|a| a.implements.as_deref() == Some("credential.rotate/v1"))
+            .ok_or(TaskError::Unknown)?;
+        self.queue(
+            plugin,
+            &action.id,
+            input,
+            Some(id),
+            Credential::Stage {
+                version: old.data.version,
+                values,
+                key: self.keys.get().await?,
+                _lease: self
+                    .views
+                    .gate(id)?
+                    .try_write_owned()
+                    .map_err(|_| TaskError::ConnectionBusy)?,
+            },
+            confirm,
+        )
+        .await
+    }
+    pub async fn probe(&self, id: i64, staged: bool) -> Result<Task> {
+        let c = self.connection(id).await?;
+        self.test(
+            &c.plugin,
+            Some(id),
+            Credential::Probe(
+                c.rotation_task.ok_or(TaskError::ConnectionConflict)?,
+                staged,
+            ),
+        )
+        .await
+    }
+    pub async fn resolve_rotation(
+        &self,
+        id: i64,
+        staged: bool,
+        version: Option<i64>,
+    ) -> Result<SavedConnection> {
+        let version = match version {
+            Some(v) => v,
+            None => self.connection(id).await?.version,
+        };
+        self.edit(Edit::Resolve {
+            id,
+            version,
+            staged,
+        })
+        .await
+    }
+}
+
+pub(super) async fn stage(
+    db: &mut SqliteConnection,
+    t: &Task,
+    values: &Secrets,
+    key: &MasterKey,
+) -> Result<()> {
+    let id = t
+        .summary
+        .connection_id
+        .ok_or(TaskError::ConnectionMissing)?;
+    let account: String = sqlx::query_scalar("SELECT account FROM master_keys WHERE version=1")
+        .fetch_one(&mut *db)
+        .await?;
+    sqlx::query("UPDATE master_keys SET verifier=? WHERE version=1 AND verifier IS NULL")
+        .bind(crypto::verifier(key, &account))
+        .execute(&mut *db)
+        .await?;
+    for (field, value) in values {
+        let (nonce, bytes) = crypto::encrypt(key, id, field, value)?;
+        sqlx::query("INSERT INTO staged_secrets VALUES(?,?,?,?,?)")
+            .bind(id)
+            .bind(field)
+            .bind(crypto::VERSION)
+            .bind(nonce.to_vec())
+            .bind(bytes)
+            .execute(&mut *db)
+            .await?;
+    }
+    sqlx::query("UPDATE connections SET rotation_task=? WHERE id=?")
+        .bind(t.summary.id)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn choose(db: &mut SqliteConnection, id: i64, staged: bool) -> Result<()> {
+    let (plugin, name): (String, String) = sqlx::query_as(
+        "UPDATE connections SET rotation_task=NULL,version=version+1
+         WHERE id=? AND rotation_task IS NOT NULL RETURNING plugin,name",
+    )
+    .bind(id)
+    .fetch_one(&mut *db)
+    .await?;
+    let record = audit::Record {
+        plugin: Some(&plugin),
+        connection_id: Some(id),
+        connection_name: Some(&name),
+        ..Default::default()
+    };
+    if staged {
+        // 两表使用相同的连接编号、字段名和密钥版本，直接移动密文。
+        let fields:Vec<String>=sqlx::query_scalar(
+            "INSERT OR REPLACE INTO connection_secrets(connection_id,field,key_version,nonce,ciphertext)
+             SELECT connection_id,field,key_version,nonce,ciphertext FROM staged_secrets WHERE connection_id=? RETURNING field"
+        ).bind(id).fetch_all(&mut *db).await?;
+        if fields.is_empty() {
+            return Err(TaskError::Cipher);
+        }
+        for field in fields {
+            record.write(db, "secret.changed", &field).await?;
+        }
+    }
+    sqlx::query("DELETE FROM staged_secrets WHERE connection_id=?")
+        .bind(id)
+        .execute(&mut *db)
+        .await?;
+    record
+        .write(
+            db,
+            "credential.selected",
+            if staged { "staged" } else { "current" },
+        )
+        .await?;
+    Ok(())
 }

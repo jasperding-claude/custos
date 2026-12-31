@@ -98,6 +98,8 @@ pub fn router(
                 .delete(delete_connection),
         )
         .route("/api/connections/{id}/test", post(test_saved))
+        .route("/api/connections/{id}/rotate", post(rotate))
+        .route("/api/connections/{id}/resolve", post(resolve))
         .route("/api/connections/test", post(test_unsaved))
         .route("/api/audit", get(audit))
         .route("/api/views/{plugin}/{view}", post(query_view))
@@ -184,9 +186,11 @@ impl IntoResponse for ApiError {
                 Status::CONFLICT,
                 json!({"code":code,"message":"连接仍被引用","tasks":tasks,"presets":presets}),
             ),
-            TaskError::ConnectionConflict | TaskError::ConnectionExists => {
-                error(Status::CONFLICT, code, &self.0.to_string())
-            }
+            TaskError::Pending
+            | TaskError::ConnectionBusy
+            | TaskError::Untested
+            | TaskError::ConnectionConflict
+            | TaskError::ConnectionExists => error(Status::CONFLICT, code, &self.0.to_string()),
             TaskError::ConnectionMissing => error(Status::NOT_FOUND, code, &self.0.to_string()),
             TaskError::ConnectionInvalid => {
                 error(Status::UNPROCESSABLE_ENTITY, code, &self.0.to_string())
@@ -732,8 +736,71 @@ async fn delete_connection(
     app.engine.delete_connection(id, v.version).await?;
     Ok(Status::NO_CONTENT)
 }
-async fn test_saved(State(app): State<Shared>, Path(id): Path<i64>) -> Reply<impl IntoResponse> {
-    Ok((Status::CREATED, Json(app.engine.test_saved(id).await?)))
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Side {
+    Current,
+    Staged,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Probe {
+    r#use: Option<Side>,
+}
+
+async fn test_saved(
+    State(app): State<Shared>,
+    Path(id): Path<i64>,
+    Query(q): Query<Probe>,
+) -> Reply<impl IntoResponse> {
+    let task = match q.r#use {
+        Some(side) => app.engine.probe(id, matches!(side, Side::Staged)).await?,
+        None => app.engine.test_saved(id).await?,
+    };
+    Ok((Status::CREATED, Json(task)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rotate {
+    secrets: custos_protocol::Secrets,
+    input: Value,
+    confirm: Option<Value>,
+}
+
+async fn rotate(
+    State(app): State<Shared>,
+    Path(id): Path<i64>,
+    Json(r): Json<Rotate>,
+) -> Reply<impl IntoResponse> {
+    let confirm = r.confirm.map(|v| Confirmation {
+        name: v["name"].as_str().map(str::to_owned),
+        preview_task: v["preview_task"].as_i64(),
+    });
+    Ok((
+        Status::CREATED,
+        Json(app.engine.rotate(id, r.secrets, r.input, confirm).await?),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Resolve {
+    r#use: Side,
+    version: Option<i64>,
+}
+
+async fn resolve(
+    State(app): State<Shared>,
+    Path(id): Path<i64>,
+    Json(r): Json<Resolve>,
+) -> Reply<impl IntoResponse> {
+    Ok(Json(
+        app.engine
+            .resolve_rotation(id, matches!(r.r#use, Side::Staged), r.version)
+            .await?,
+    ))
 }
 async fn test_unsaved(
     State(app): State<Shared>,

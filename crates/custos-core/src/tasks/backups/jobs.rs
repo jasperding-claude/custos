@@ -118,7 +118,7 @@ impl TaskEngine {
             input: params.input,
             connection_id: connection,
             backup_id: None,
-            transient: None,
+            credential: Default::default(),
             risk: Risk::Caution,
             title,
             preview: None,
@@ -140,7 +140,7 @@ impl TaskEngine {
             backup_id: Some(id),
             input: json!({"backup_id":id}),
             connection_id: None,
-            transient: None,
+            credential: Default::default(),
             risk: Risk::Safe,
             title: "校验备份".into(),
             preview: None,
@@ -645,7 +645,7 @@ mod tests {
             sqlx::query_scalar::<_, i64>("PRAGMA user_version")
                 .fetch_one(&pool)
                 .await?,
-            8
+            9
         );
         let unknown = root_path.join(".partial-unknown");
         tokio::task::spawn_blocking(move || fs::create_dir(unknown)).await??;

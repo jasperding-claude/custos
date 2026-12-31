@@ -555,3 +555,102 @@ async fn retention() -> Test {
     pool.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn resume_after_rotation() -> Test {
+    for manual in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let times = Times::new();
+        let (mut host, mut rx) = connected()?;
+        let client = Arc::get_mut(&mut host)
+            .ok_or("shared")?
+            .clients
+            .get_mut("test")
+            .ok_or("client")?;
+        let plugin = Arc::get_mut(&mut client.plugin).ok_or("shared")?;
+        for action in ["rotate_preview", "rotate"] {
+            plugin.schemas.insert(
+                action.into(),
+                jsonschema::validator_for(&json!({"type":"object"}))?,
+            );
+        }
+        let e = open(&dir.path().join("db"), host, &times).await?;
+        let id = e.create_connection("test", input("db")).await?.id;
+        let bound = |name, catch_up| ScheduleInput {
+            connection_id: Some(id),
+            input: json!({}),
+            catch_up,
+            ..plan(name, "0 2 * * *")
+        };
+        let strict = e
+            .create_schedule("test", "test_connection", bound("strict", false))
+            .await?
+            .id;
+        let lenient = e
+            .create_schedule("test", "test_connection", bound("lenient", true))
+            .await?
+            .id;
+        let preview = e
+            .create_with_connection("test", "rotate_preview", json!({}), Some(id))
+            .await?
+            .summary
+            .id;
+        reply(call(&mut rx, preview).await?, success())?;
+        finished(&e, preview).await?;
+        let rotation = e
+            .rotate(
+                id,
+                [(
+                    "password".into(),
+                    custos_protocol::Secret::new("replacement".into()),
+                )]
+                .into(),
+                json!({}),
+                Some(Confirmation {
+                    name: Some("db".into()),
+                    preview_task: Some(preview),
+                }),
+            )
+            .await?
+            .summary
+            .id;
+        let c = call(&mut rx, rotation).await?;
+        times.pass(FIRST + HOUR);
+        settle(&e, &times).await?;
+        for s in [strict, lenient] {
+            assert!(runs(&e, s).await?.is_empty());
+            assert!(e.schedule(s).await?.next_at.is_none());
+        }
+        reply(
+            c,
+            if manual {
+                Err(Error::Exited)
+            } else {
+                success()
+            },
+        )?;
+        finished(&e, rotation).await?;
+        if manual {
+            let probe = e.probe(id, false).await?.summary.id;
+            reply(call(&mut rx, probe).await?, success())?;
+            finished(&e, probe).await?;
+            e.resolve_rotation(id, false, None).await?;
+        }
+        // 不再发送唤醒调度的请求，在周期检查前就应收到补跑。
+        let Some(Command::Invoke(c)) = timeout(Duration::from_secs(8), rx.recv()).await? else {
+            return Err("missing catch-up".into());
+        };
+        reply(c, success())?;
+        assert_eq!(
+            runs(&e, strict).await?,
+            [entry("scheduled", "missed", FIRST)]
+        );
+        assert_eq!(
+            runs(&e, lenient).await?,
+            [entry("catch_up", "started", FIRST)]
+        );
+        assert_eq!(e.schedule(lenient).await?.next_at, Some(FIRST + DAY));
+        stop(e, rx).await?;
+    }
+    Ok(())
+}

@@ -463,6 +463,10 @@ mod tests {
             "tasks?limit=100&before=3",
             "views/custos.test/list.v1",
             "tasks/12/cancel",
+            "connections/42/rotate",
+            "connections/42/resolve",
+            "connections/42/test?use=current",
+            "connections/42/test?use=staged",
             "tasks/1/events?after=0&limit=1",
             "audit?event=task.created&connection_id=1",
         ] {
@@ -493,6 +497,51 @@ mod tests {
         ] {
             assert!(check(bad).is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn rotation_transport_error_omits_body()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::AsyncReadExt;
+        let dir = tempfile::tempdir()?;
+        let service = Service::new(
+            dir.path().into(),
+            dir.path().into(),
+            Duration::from_secs(10),
+        )
+        .map_err(|_| "client")?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        service.cache(Some(Endpoint {
+            port: listener.local_addr()?.port(),
+            token: "test".into(),
+            version: VERSION.into(),
+        }));
+        let secret = "test-secret-for-rotation";
+        let body = serde_json::json!({"secrets":{"password":secret}}).to_string();
+        // 读完请求后断开，不返回响应，触发真实转发错误。
+        let receive = async {
+            let (mut socket, _) = listener.accept().await?;
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(body.as_bytes()) {
+                if socket.read_buf(&mut bytes).await? == 0 {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+            }
+            Ok::<_, io::Error>(())
+        };
+        let (result, received) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                service.request("POST", "connections/42/rotate", Some(body.clone())),
+                receive
+            )
+        })
+        .await?;
+        received?;
+        let error = result.err().ok_or("expected failure")?;
+        assert_eq!(error, Service::offline());
+        assert!(!serde_json::to_string(&error)?.contains(secret));
+        assert!(error.log.is_none());
+        Ok(())
     }
 
     #[test]

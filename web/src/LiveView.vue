@@ -16,7 +16,9 @@ const tab = useTab(),
   session = useSession()
 const saved = computed(() => workspace.connection(props.connection))
 const version = computed(() =>
-  saved.value?.plugin === props.plugin ? saved.value.version : undefined,
+  saved.value?.plugin === props.plugin && !saved.value.rotation_task
+    ? saved.value.version
+    : undefined,
 )
 const active = ref(true),
   visible = ref(!document.hidden)
@@ -152,7 +154,12 @@ watch(() => tab.refresh, refresh)
 </script>
 <template>
   <section class="live">
-    <p v-if="workspace.connections && !version" class="error">
+    <p v-if="saved?.rotation_task" class="warn">
+      ◆ 密码修改中或待确认，已暂停刷新。<RouterLink :to="'/connections/' + connection"
+        >处理连接</RouterLink
+      >
+    </p>
+    <p v-else-if="workspace.connections && !version" class="error">
       连接已删除或不适用于该插件，请从左侧选择其他连接。
     </p>
     <template v-else>

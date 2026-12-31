@@ -15,6 +15,8 @@ const events: Record<string, string> = {
   'connection.updated': '修改连接',
   'connection.deleted': '删除连接',
   'connection.test': '测试连接',
+  'credential.selected': '选定密码',
+  'credential.resolved': '人工确认密码',
   'secret.changed': '修改敏感字段',
   'preset.deleted': '删除已存配置',
   'schedule.created': '新建计划',

@@ -19,7 +19,7 @@ fn submission(plugin: &str) -> Submission {
         action: "run".into(),
         input: json!("x"),
         connection_id: None,
-        transient: None,
+        credential: Default::default(),
         risk: Risk::Caution,
         title: "run".into(),
         preview: None,
@@ -1156,3 +1156,5 @@ async fn exercise_views() -> Test {
 }
 
 mod schedules;
+
+mod rotation;

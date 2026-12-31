@@ -2,7 +2,7 @@
 import TaskOutput from './TaskOutput.vue'
 import { computed, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { pretty, type Saved, type Summary, type Task } from './api'
+import { pretty, type CredentialSide, type Saved, type Summary, type Task } from './api'
 import { environments, explain, split, visible } from './connections'
 import { useSession } from './session'
 import { useTab, useWorkspace } from './workspace'
@@ -14,6 +14,7 @@ const tab = useTab(),
   workspace = useWorkspace()
 const session = useSession(),
   router = useRouter()
+const rotation = shallowRef<Task>()
 const saved = shallowRef<Saved>(),
   tasks = shallowRef<Summary[]>([]),
   test = shallowRef<Task>(),
@@ -31,6 +32,12 @@ async function load() {
       session.api.tasks(undefined, props.id),
     ])
     if (n !== version) return
+    const failure =
+      c.rotation_task && !c.rotation_active
+        ? await session.api.task(c.rotation_task).catch(() => undefined)
+        : undefined
+    if (n !== version) return
+    rotation.value = failure
     saved.value = c
     error.value = ''
     tasks.value = page.items.slice(0, 10)
@@ -74,6 +81,43 @@ async function run(work: () => Promise<void>) {
     busy.value = false
   }
 }
+const sides = { current: '原密码', staged: '新密码' } as const
+const checks = ref<Partial<Record<CredentialSide, Task>>>({})
+watch(
+  () => workspace.connection(props.id),
+  (next) => {
+    if (
+      next?.rotation_task !== saved.value?.rotation_task ||
+      next?.rotation_active !== saved.value?.rotation_active
+    )
+      void load()
+  },
+)
+watch(
+  () => saved.value?.rotation_task,
+  () => {
+    checks.value = {}
+    test.value = undefined
+  },
+)
+function probe(side: CredentialSide) {
+  return run(async () => {
+    const rotation = saved.value?.rotation_task
+    delete checks.value[side]
+    const { id } = await session.api.testConnection(props.id, side)
+    tab.output = id
+    const task = await session.settled(id, () => alive)
+    if (rotation === saved.value?.rotation_task) checks.value[side] = task
+  })
+}
+function choose(side: CredentialSide) {
+  return run(async () => {
+    if (!saved.value || checks.value[side]?.state !== 'succeeded') return
+    saved.value = await session.api.resolveRotation(props.id, side, saved.value.version)
+    await workspace.loadConnections()
+    await load()
+  })
+}
 const tryOut = () =>
   run(async () => {
     test.value = undefined
@@ -101,7 +145,38 @@ const remove = () =>
   <template v-else>
     <h1>{{ saved.name }} · {{ environments[saved.environment] }}</h1>
     <section class="panel">
-      <div class="spread">
+      <template v-if="saved.rotation_task">
+        <h2 class="warn">◆ {{ saved.rotation_active ? '正在修改密码' : '密码待确认' }}</h2>
+        <p>
+          任务、计划与视图已暂停。查看
+          <RouterLink :to="'/tasks/' + saved.rotation_task"
+            >改密任务 #{{ saved.rotation_task }}</RouterLink
+          >。 即使任务失败，密码也可能已经改变。
+        </p>
+        <template v-if="!saved.rotation_active">
+          <p v-if="rotation?.error_message" class="error rotation-error">
+            {{ rotation.error_message }}
+          </p>
+          <p>
+            请分别测试，避免反复尝试导致账号锁定。选定可用密码后，另一份将从本地删除，计划恢复执行。
+          </p>
+          <div v-for="(label, side) in sides" :key="side" class="buttons recovery">
+            <button :disabled="busy || !plugin" @click="probe(side)">测试{{ label }}</button>
+            <StateLabel v-if="checks[side]" :state="checks[side]!.state" />
+            <button
+              class="push"
+              :disabled="busy || checks[side]?.state !== 'succeeded'"
+              @click="choose(side)"
+            >
+              选用{{ label }}
+            </button>
+            <span v-if="checks[side]?.error_message" class="error">{{
+              checks[side]?.error_message
+            }}</span>
+          </div>
+        </template>
+      </template>
+      <div v-else class="spread">
         <LastTest :test="saved.last_test" />
         <span class="buttons">
           <button :disabled="busy || !plugin" @click="tryOut">
@@ -132,8 +207,8 @@ const remove = () =>
     <p v-if="session.catalog && !plugin" class="error">
       此连接所属的插件未安装：{{ saved.plugin }}
     </p>
-    <h2>可执行的动作</h2>
-    <div class="action-list">
+    <h2 v-if="!saved.rotation_task">可执行的动作</h2>
+    <div v-if="!saved.rotation_task" class="action-list">
       <RouterLink
         v-for="a in actions"
         :key="a.id"
@@ -149,8 +224,8 @@ const remove = () =>
       <p v-if="!tasks.length">还没有使用此连接执行过任务</p>
       <p v-for="t in tasks" :key="t.id" class="spread">
         <RouterLink :to="'/tasks/' + t.id">#{{ t.id }} · {{ title(t.action) }}</RouterLink>
-        <span
-          ><StateLabel :state="t.state" />
+        <span class="buttons">
+          <StateLabel :state="t.state" />
           <small>{{ new Date(t.created_at).toLocaleString() }}</small></span
         >
       </p>
@@ -158,3 +233,12 @@ const remove = () =>
   </template>
   <TaskOutput v-if="tab.output" :key="tab.output" :id="tab.output" />
 </template>
+<style scoped>
+.recovery {
+  max-width: 32rem;
+  margin: 8px 0;
+}
+.recovery .error {
+  flex-basis: 100%;
+}
+</style>

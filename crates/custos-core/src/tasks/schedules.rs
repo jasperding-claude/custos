@@ -155,7 +155,7 @@ impl Code {
     }
 }
 
-const SELECT: &str = "SELECT s.*,COALESCE(c.name,s.connection_name) AS current_name,
+const SELECT: &str = "SELECT s.*,c.rotation_task IS NOT NULL AS frozen,COALESCE(c.name,s.connection_name) AS current_name,
     r.id AS run_id,r.kind,r.outcome,r.scheduled_at,r.until_at,r.created_at AS run_at,r.task_id,r.detail,t.state
     FROM schedules s LEFT JOIN connections c ON c.id=s.connection_id
     LEFT JOIN schedule_runs r ON r.id=(SELECT max(id) FROM schedule_runs WHERE schedule_id=s.id)
@@ -192,13 +192,23 @@ fn read(r: &SqliteRow) -> Result<Schedule> {
         catch_up: r.try_get("catch_up")?,
         keep_count: r.try_get("keep_count")?,
         keep_days: r.try_get("keep_days")?,
-        next_at: r.try_get("next_at")?,
-        problem: r
-            .try_get::<Option<String>, _>("problem")?
-            .map(|code| Problem {
-                message: Code::message(&code),
-                code,
-            }),
+        next_at: if r.try_get("frozen")? {
+            None
+        } else {
+            r.try_get("next_at")?
+        },
+        problem: if r.try_get("frozen")? {
+            Some(Problem {
+                code: "credential_pending".into(),
+                message: "密码修改中或待确认，已暂停执行",
+            })
+        } else {
+            r.try_get::<Option<String>, _>("problem")?
+                .map(|code| Problem {
+                    message: Code::message(&code),
+                    code,
+                })
+        },
         failures: r.try_get("failures")?,
         version: r.try_get("version")?,
         created_at: r.try_get("created_at")?,
@@ -408,20 +418,24 @@ impl Store {
     }
 
     async fn enabled(&mut self) -> Result<Vec<Schedule>> {
-        let rows = sqlx::query(&format!("{SELECT} WHERE s.enabled ORDER BY s.id"))
-            .fetch_all(&mut self.db)
-            .await?;
+        let rows = sqlx::query(&format!(
+            "{SELECT} WHERE s.enabled AND c.rotation_task IS NULL ORDER BY s.id"
+        ))
+        .fetch_all(&mut self.db)
+        .await?;
         rows.iter().map(read).collect()
     }
 
     async fn due(&mut self, now: i64) -> Result<Vec<Schedule>> {
-        let sql = format!("{SELECT} WHERE s.next_at<=? ORDER BY s.next_at,s.id");
+        let sql = format!(
+            "{SELECT} WHERE c.rotation_task IS NULL AND s.next_at<=? ORDER BY s.next_at,s.id"
+        );
         let rows = sqlx::query(&sql).bind(now).fetch_all(&mut self.db).await?;
         rows.iter().map(read).collect()
     }
 
     async fn next_due(&mut self) -> Result<Option<i64>> {
-        Ok(sqlx::query_scalar("SELECT min(next_at) FROM schedules")
+        Ok(sqlx::query_scalar("SELECT min(next_at) FROM schedules s LEFT JOIN connections c ON s.connection_id=c.id WHERE c.rotation_task IS NULL")
             .fetch_one(&mut self.db)
             .await?)
     }
@@ -675,7 +689,7 @@ async fn prepare(host: &PluginHost, s: &Schedule) -> Result<Submission> {
         action: params.action,
         input: params.input,
         connection_id: s.connection_id,
-        transient: None,
+        credential: Default::default(),
         risk: action.risk,
         title: action.title.clone(),
         preview: None,

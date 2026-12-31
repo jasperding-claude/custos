@@ -44,6 +44,7 @@ impl Store {
             include_str!("006.sql"),
             include_str!("007.sql"),
             include_str!("008.sql"),
+            include_str!("009.sql"),
         ];
         // 数据库由更新的版本创建时拒绝打开，避免破坏数据。
         let pending = usize::try_from(applied)
@@ -105,7 +106,7 @@ impl Store {
         }
         let ids = sqlx::query_scalar(
             "UPDATE tasks SET state='interrupted', ended_at=CAST(unixepoch('subsec')*1000 AS INTEGER)
-             WHERE state='running' RETURNING id",
+             WHERE state='running' OR (state='queued' AND (credential_test IS NOT NULL OR id IN (SELECT rotation_task FROM connections))) RETURNING id",
         ).fetch_all(&mut *tx).await?;
         for id in ids {
             state_event(&mut tx, id, "interrupted").await?;
@@ -151,20 +152,28 @@ impl Store {
             .await?
             .unzip();
         let preview = s.check(tx, name.as_deref(), version, &clock).await?;
+        let (test, source) = s.credential.check(tx, s.connection_id, version).await?;
         let risk = match s.risk {
             Risk::Safe => "safe",
             Risk::Caution => "caution",
             Risk::Dangerous => "dangerous",
         };
+        let draft = match &s.credential {
+            Credential::Draft(c, _) => Some(c.name.as_str()),
+            _ => None,
+        };
         let row = sqlx::query(
-            "INSERT INTO tasks(plugin,plugin_version,action,input,connection_id,connection_name,transient,state,created_at,risk,connection_version,connection_test,backup_id,backup_before,schedule_id,source)
-             VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?) RETURNING *")
+            "INSERT INTO tasks(plugin,plugin_version,action,input,connection_id,connection_name,transient,state,created_at,risk,connection_version,connection_test,backup_id,backup_before,schedule_id,source,credential_test,draft_source)
+             VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?,?) RETURNING *")
             .bind(&s.plugin).bind(&s.version).bind(&s.action).bind(s.input.to_string())
-            .bind(s.connection_id).bind(name.as_deref().or_else(||s.transient.as_ref().map(|c|c.name.as_str())))
-            .bind(s.transient.is_some()).bind(clock().0).bind(risk).bind(version).bind(s.test).bind(s.backup_id).bind(before)
-            .bind(s.schedule).bind(if s.automatic { "schedule" } else { "local" })
+            .bind(s.connection_id).bind(name.as_deref().or(draft))
+            .bind(draft.is_some()).bind(clock().0).bind(risk).bind(version).bind(s.test).bind(s.backup_id).bind(before)
+            .bind(s.schedule).bind(if s.automatic { "schedule" } else { "local" }).bind(test).bind(source)
             .fetch_one(&mut *tx).await?;
         let task = detail(row)?;
+        if let Credential::Stage { values, key, .. } = &s.credential {
+            connections::stage(tx, &task, values, key).await?;
+        }
         if let Some(id) = preview {
             sqlx::query("UPDATE tasks SET preview_used_by=? WHERE id=? AND preview_used_by IS NULL RETURNING id")
                 .bind(task.summary.id).bind(id).fetch_one(&mut *tx).await?;
@@ -241,6 +250,14 @@ impl Store {
             }
             Self::tally(&mut tx, id, end.state).await?;
             if end.state == "succeeded" {
+                if let Some(connection) =
+                    sqlx::query_scalar("SELECT id FROM connections WHERE rotation_task=?")
+                        .bind(id)
+                        .fetch_optional(&mut *tx)
+                        .await?
+                {
+                    connections::choose(&mut tx, connection, true).await?;
+                }
                 sqlx::query("DELETE FROM preview_times WHERE tick<?")
                     .bind(tick - confirm::TTL)
                     .execute(&mut *tx)
@@ -321,6 +338,7 @@ fn detail(r: SqliteRow) -> Result<Task> {
         backup_id: r.try_get("backup_id")?,
         backup_before: r.try_get("backup_before")?,
         risk: r.try_get("risk")?,
+        credential_test: r.try_get("credential_test")?,
         connection_version: r.try_get("connection_version")?,
         summary: summary(&r)?,
         input: serde_json::from_str(r.try_get("input")?)?,
