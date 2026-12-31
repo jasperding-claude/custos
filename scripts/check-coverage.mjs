@@ -68,23 +68,13 @@ function git(...args) {
   return execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 })
 }
 
-function previousFloor(base) {
-  try {
-    return JSON.parse(
-      execFileSync('git', ['show', `${base}:${FLOOR}`], { cwd: root, stdio: 'pipe' }),
-    )
-  } catch {
-    return undefined
-  }
-}
-
 function main(kind, report, base) {
   const directory = kind === 'frontend' ? path.join(root, 'web') : root
   const files = parseLcov(readFileSync(report, 'utf8'), (name) =>
     path.relative(root, path.resolve(directory, name)).replaceAll('\\', '/'),
   )
   const floor = JSON.parse(readFileSync(path.join(root, FLOOR), 'utf8'))[kind]
-  const previous = base && previousFloor(base)
+  const previous = base ? JSON.parse(git('show', `${base}:${FLOOR}`)) : undefined
   const result = evaluate(files, {
     floor,
     previous: previous?.[kind],
