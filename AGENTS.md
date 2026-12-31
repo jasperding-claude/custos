@@ -79,7 +79,16 @@ Custos 是项目现场运维工具。本文件面向代码实施者（Codex）�
 
 ## 检查
 
-PR 由 GitHub Actions 验证（`.github/workflows/ci.yml`），在 macOS、Linux、Windows 上编译和测试，在 macOS 与 Linux 上用真实 MySQL 测试。仅改动文档时跳过代码检查。工作流只读仓库，不使用密钥，也不得加入需要密钥的步骤。macOS 没有分到机器时不阻止合并，但须在 PR 中写明没有验证。合并到 `main` 后每半小时自动重排一次，直到得出结果（`.github/workflows/retry-macos.yml`）；`main` 上的 macOS 测试失败须优先修复。
+PR 由 GitHub Actions 验证（`.github/workflows/ci.yml`），在 Linux 与 Windows 上编译和测试，在 Linux 上用真实 MySQL 测试。仅改动文档时跳过代码检查。工作流只读仓库，不使用密钥，也不得加入需要密钥的步骤。
+
+CI 不运行 macOS 测试，只在 Linux 上对不含 C 代码的 crate 做 macOS 编译检查（`scripts/check-macos.sh`）。以下改动须由仓库所有者在 Mac 上运行 `scripts/verify.sh` 验证通过后才能合并，PR 中写明需要验证的内容：
+
+- `custos-platform`、各插件的 `platform` 模块、`apps/desktop`，以及其他只在 macOS 上编译或行为不同的代码。
+- 含 C 等原生代码的依赖，工具链版本。
+- 进程、文件、钥匙串、网络等依赖系统行为的功能。
+- `scripts/` 中在 macOS 上运行的脚本。
+
+其他改动不单独验证，在每个阶段结束时集中验证一次。
 
 提交 PR 前在本地按改动范围检查，不必全跑：
 

@@ -6,7 +6,7 @@
 
 ## 范围
 
-- **CI**：拆分为 lint、Linux 测试与覆盖率、Windows、macOS、前端、依赖六项，由 `required` 汇总。macOS 的两项合并为一项，减少排队。
+- **CI**：拆分为 lint、Linux 测试与覆盖率、Windows、前端、依赖五项，由 `required` 汇总。macOS 由仓库所有者按需在本地验证。
 - **合并顺序**：`merge-order` 状态检查目标分支、编号顺序与是否落后 `main`，任一 PR 合并或关闭后重新计算全部未合并的 PR。
 - **删除全部注释**，约 1130 处。注释中解释「为什么」的内容先转为命名、测试或文档，再删除：
   - 设计原因写入 `docs/implementation-notes.md`，按模块分节，只收录代码看不出、误改会出问题的内容。

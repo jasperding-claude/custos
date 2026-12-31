@@ -71,6 +71,10 @@ jobs:
         run: ./scripts/lint.sh
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
+      - name: Check macOS code paths
+        run: |
+          rustup target add aarch64-apple-darwin
+          ./scripts/check-macos.sh
 
   test-linux:
     needs: changes
@@ -129,35 +133,6 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
       - run: cargo test --workspace --locked --no-fail-fast
 
-  test-macos:
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: macos-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: macos-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: macos-
-      - name: Install MySQL
-        run: |
-          brew install mysql@8.4
-          prefix=$(brew --prefix mysql@8.4)
-          {
-            echo "CUSTOS_TEST_MYSQLD=$prefix/bin/mysqld"
-            echo "CUSTOS_TEST_MYSQL_TOOLS=$prefix/bin"
-          } >> "$GITHUB_ENV"
-      - run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
-      - name: Test
-        run: |
-          cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
-          if grep -q '^SKIPPED' test.log; then exit 1; fi
-
   web:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -194,7 +169,7 @@ jobs:
 
   required:
     if: always()
-    needs: [changes, lint, test-linux, test-windows, test-macos, web, dependencies]
+    needs: [changes, lint, test-linux, test-windows, web, dependencies]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every check to pass
@@ -202,9 +177,4 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          if [ "$(jq -r '."test-macos".result' <<< "$RESULTS")" = abandoned ]; then
-            echo "::warning::macOS 没有分到机器，本次没有验证"
-          fi
-          jq -e 'to_entries | all(
-            .value.result == "success" or .value.result == "skipped"
-            or (.key == "test-macos" and .value.result == "abandoned"))' <<< "$RESULTS"
+          jq -e 'all(.[]; .result == "success" or .result == "skipped")' <<< "$RESULTS"
