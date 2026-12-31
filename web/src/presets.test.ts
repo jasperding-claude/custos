@@ -139,3 +139,47 @@ it('导出后重新导入得到等价配置，重名自动编号', async () => {
     expect(root.querySelector('dialog')!.textContent).toContain(why)
   }
 })
+it('删除失焦取消确认，载入时重新核对配置所属动作', async () => {
+  await type('[aria-label="配置名称"]', '机房')
+  await click('保存')
+  await click('删除')
+  Array.from(root.querySelectorAll('button'))
+    .find((b) => b.textContent?.trim() === '确认删除')!
+    .dispatchEvent(new Event('blur'))
+  await flush()
+  expect(root.textContent).not.toContain('确认删除')
+  api.preset.mockResolvedValueOnce(stored[0])
+  await click('载入')
+  expect(root.textContent).toContain('已存配置不存在或不适用于此动作')
+  expect(loaded).not.toHaveBeenCalled()
+})
+it('复制导出内容，拒绝访问时选中全部并提示快捷键', async () => {
+  const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error())
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  try {
+    await type('[aria-label="配置名称"]', '机房')
+    await click('保存')
+    await click('导出')
+    await click('复制')
+    const area = root.querySelector('textarea')!
+    expect(writeText).toHaveBeenCalledWith(area.value)
+    expect(root.textContent).toContain('已复制')
+    await click('复制')
+    expect(root.textContent).toContain('无法自动复制，内容已选中')
+    expect(area.selectionEnd - area.selectionStart).toBe(area.value.length)
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+it('导入文件后保留服务返回的字段路径和提示', async () => {
+  await click('导入')
+  const file = root.querySelector('[aria-label="选择配置文件"]')!
+  const text = JSON.stringify({ plugin: 'p', action: 'a', name: '导入项', input: {} })
+  Object.defineProperty(file, 'files', { value: [{ text: async () => text }] })
+  file.dispatchEvent(new Event('change'))
+  await flush()
+  expect(root.querySelector('textarea')!.value).toBe(text)
+  api.createPreset.mockRejectedValueOnce(new ApiError(422, 'invalid_input', '缺少字段', '/input/x'))
+  await click('确认导入')
+  expect(root.textContent).toContain('/input/x 缺少字段')
+})

@@ -9,7 +9,7 @@ export function object(v: unknown): v is Fields {
 export const pointer = (base: string, key: string | number) =>
   base + '/' + String(key).replaceAll('~', '~0').replaceAll('/', '~1')
 export function supported(s: Schema, value?: unknown, depth = 0): boolean {
-  if (isTopology(s)) return depth === 1 && (value === undefined || isGraph(value))
+  if (isTopology(s)) return (depth === 0 || depth === 1) && (value === undefined || isGraph(value))
   if (s?.format === 'custos-backup' && s.type === 'integer') {
     const { format: _, ...rest } = s
     return depth === 1 && supported(rest, value, depth)

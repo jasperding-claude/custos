@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onActivated, onDeactivated, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { decode, type Action, type View, type Entry } from './api'
-import { object, prepare, validate } from './schema'
+import { isTopology, object, prepare, validate } from './schema'
 import { useTab, useWorkspace } from './workspace'
 import { useSession } from './session'
 import { explain } from './connections'
@@ -208,7 +208,7 @@ watch(() => tab.refresh, refresh)
           <label v-if="nested"><input type="checkbox" v-model="hierarchy" /> 层级关系</label>
         </template>
         <button
-          v-if="fields.length || prepared.raw"
+          v-if="fields.length || prepared.raw || isTopology(schema)"
           @click="parameters = !parameters"
           :aria-expanded="parameters"
         >
