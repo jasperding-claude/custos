@@ -80,28 +80,7 @@ async fn failed(engine: &TaskEngine, id: i64, code: &str) -> Result {
 }
 
 async fn exercise(host: Arc<PluginHost>, path: PathBuf) -> Result {
-    assert!(host.load_errors().is_empty(), "{:?}", host.load_errors());
-    let (a, b) = tokio::join!(echo(&host, "first"), echo(&host, "second"));
-    a?;
-    b?;
-    let (tx, mut rx) = mpsc::channel(4);
-    host.invoke(
-        ID,
-        params("order", "count", json!({"count":1,"interval_ms":0})),
-        tx,
-    )
-    .await?;
-    for expected in [0, 100] {
-        assert!(matches!(rx.try_recv()?,Event::Progress(p) if p.percent==Some(expected)));
-    }
-    let (discard, receiver) = mpsc::channel(1);
-    drop(receiver);
-    host.invoke(
-        ID,
-        params("discard", "count", json!({"count":4,"interval_ms":0})),
-        discard,
-    )
-    .await?;
+    check_notifications(&host).await?;
     let task = |id: &'static str, action: &'static str| {
         let host = host.clone();
         let (tx, rx) = mpsc::channel(1);
@@ -117,35 +96,11 @@ async fn exercise(host: Arc<PluginHost>, path: PathBuf) -> Result {
     };
     let (count, mut events) = task("long", "count");
     assert!(events.recv().await.is_some());
-    let oversized = host
-        .invoke(
-            ID,
-            params(
-                "oversized",
-                "echo",
-                json!({"text":"\n".repeat(2*1024*1024)}),
-            ),
-            mpsc::channel(1).0,
-        )
-        .await;
-    assert!(
-        matches!(oversized,Err(Error::InvalidInput{path,rule}) if path.is_empty() && rule.contains("4 MiB"))
-    );
-    echo(&host, "still-running").await?;
-    for _ in 0..2 {
-        host.cancel(ID, "long").await?;
-    }
-    assert!(matches!(count.await?,Err(Error::Action(e)) if e.code==code::CANCELLED));
-    host.cancel(ID, "long").await?;
+    oversized_input(&host).await?;
+    cancel_count(&host, count).await?;
 
     let engine = TaskEngine::open(&path, host.clone(), None).await?;
-    assert!(matches!(
-        engine.create(ID, "hang", json!({})).await,
-        Err(TaskError::ConfirmationRequired("confirm"))
-    ));
-    assert!(
-        matches!(host.invoke(ID,params("direct","hang",json!({})),mpsc::channel(1).0).await,Err(Error::InvalidInput{rule,..}) if rule=="confirmation_required")
-    );
+    confirm_required(&host, &engine).await?;
     for crash in [true, false] {
         let hang = confirmed(&engine, "hang", "挂起").await?;
         let (other, mut more) = task("other", "count");
@@ -163,16 +118,7 @@ async fn exercise(host: Arc<PluginHost>, path: PathBuf) -> Result {
         }
         echo(&host, "recovered").await?;
     }
-    let hung = confirmed(&engine, "hang", "挂起").await?;
-    wait_for(&engine, hung, "progress").await?;
-    host.shutdown().await;
-    failed(&engine, hung, "closed").await?;
-    engine.shutdown().await?;
-    assert!(matches!(
-        host.invoke(ID, params("closed", "hang", json!({})), mpsc::channel(1).0)
-            .await,
-        Err(Error::Closed)
-    ));
+    shutdown(&host, &engine).await?;
     Ok(())
 }
 
@@ -315,4 +261,91 @@ async fn engine_count_and_cancel() -> Result {
         .await?
     })
     .await?
+}
+
+async fn confirm_required(host: &PluginHost, engine: &TaskEngine) -> Result {
+    assert!(matches!(
+        engine.create(ID, "hang", json!({})).await,
+        Err(TaskError::ConfirmationRequired("confirm"))
+    ));
+    assert!(
+        matches!(host.invoke(ID,params("direct","hang",json!({})),mpsc::channel(1).0).await,Err(Error::InvalidInput{rule,..}) if rule=="confirmation_required")
+    );
+
+    Ok(())
+}
+
+async fn oversized_input(host: &PluginHost) -> Result {
+    let oversized = host
+        .invoke(
+            ID,
+            params(
+                "oversized",
+                "echo",
+                json!({"text":"\n".repeat(2*1024*1024)}),
+            ),
+            mpsc::channel(1).0,
+        )
+        .await;
+    assert!(
+        matches!(oversized,Err(Error::InvalidInput{path,rule}) if path.is_empty() && rule.contains("4 MiB"))
+    );
+    echo(host, "still-running").await?;
+
+    Ok(())
+}
+
+async fn check_notifications(host: &PluginHost) -> Result {
+    assert!(host.load_errors().is_empty(), "{:?}", host.load_errors());
+    let (a, b) = tokio::join!(echo(host, "first"), echo(host, "second"));
+    a?;
+    b?;
+    let (tx, mut rx) = mpsc::channel(4);
+    host.invoke(
+        ID,
+        params("order", "count", json!({"count":1,"interval_ms":0})),
+        tx,
+    )
+    .await?;
+    for expected in [0, 100] {
+        assert!(matches!(rx.try_recv()?,Event::Progress(p) if p.percent==Some(expected)));
+    }
+    let (discard, receiver) = mpsc::channel(1);
+    drop(receiver);
+    host.invoke(
+        ID,
+        params("discard", "count", json!({"count":4,"interval_ms":0})),
+        discard,
+    )
+    .await?;
+
+    Ok(())
+}
+
+async fn shutdown(host: &PluginHost, engine: &TaskEngine) -> Result {
+    let hung = confirmed(engine, "hang", "挂起").await?;
+    wait_for(engine, hung, "progress").await?;
+    host.shutdown().await;
+    failed(engine, hung, "closed").await?;
+    engine.shutdown().await?;
+    assert!(matches!(
+        host.invoke(ID, params("closed", "hang", json!({})), mpsc::channel(1).0)
+            .await,
+        Err(Error::Closed)
+    ));
+
+    Ok(())
+}
+
+async fn cancel_count(
+    host: &PluginHost,
+    count: tokio::task::JoinHandle<std::result::Result<custos_protocol::InvokeResult, Error>>,
+) -> Result {
+    for _ in 0..2 {
+        host.cancel(ID, "long").await?;
+    }
+    assert!(matches!(count.await?,Err(Error::Action(e)) if e.code==code::CANCELLED));
+    host.cancel(ID, "long").await?;
+
+    Ok(())
 }

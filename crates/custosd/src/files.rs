@@ -109,7 +109,6 @@ impl Config {
     }
 }
 
-// tempfile 在 Unix 以 0600 创建，同目录发布避免跨文件系统复制。
 fn staged(dir: &Path, bytes: &[u8]) -> io::Result<NamedTempFile> {
     let mut file = NamedTempFile::new_in(dir)?;
     file.write_all(bytes)?;

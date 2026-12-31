@@ -1,5 +1,7 @@
-//! 直接驱动插件进程。每个测试文件只使用其中一部分。
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "Each integration test binary uses a different subset of shared helpers"
+)]
 use custos_test_mysql::Result;
 use mysql_async::{Conn, OptsBuilder, Row, prelude::Queryable};
 use serde_json::{Value, json};
@@ -25,6 +27,14 @@ pub struct Plugin {
 
 impl Drop for Plugin {
     fn drop(&mut self) {
+        let _ = self.send(json!({"id":0,"method":"shutdown","params":{}}));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -102,7 +112,6 @@ impl Plugin {
     ) -> Result {
         self.begin_with(action, input, connection, json!({"workspace":workspace}))
     }
-    /// `extra` 为核心附加的其他参数。
     pub fn begin_with(
         &mut self,
         action: &str,
@@ -159,7 +168,6 @@ pub fn connection(port: u16, user: &str, password: &str, tls: &str) -> Value {
         "secrets":{"password":password},"staged":null})
 }
 
-/// 键值结果中某一项的内容。
 pub fn field(output: &Value, label: &str) -> String {
     let items = output["items"].as_array().into_iter().flatten();
     items
@@ -182,7 +190,6 @@ pub async fn connect(port: u16, user: &str, password: &str) -> Result<Conn> {
     Ok(Conn::new(opts).await?)
 }
 
-/// 9.0 起移除了 mysql_native_password。
 pub fn native(version: &str) -> bool {
     let major = version
         .split('.')
@@ -191,7 +198,6 @@ pub fn native(version: &str) -> bool {
     major.is_some_and(|v| v < 9)
 }
 
-/// 8.0 起的默认认证方式，5.7 没有。
 pub fn plugin_for(version: &str) -> &'static str {
     if version.starts_with("5.7") {
         "mysql_native_password"
@@ -200,7 +206,6 @@ pub fn plugin_for(version: &str) -> &'static str {
     }
 }
 
-/// 库中全部内容的文本形式，用于比较。
 pub async fn snapshot(conn: &mut Conn, database: &str) -> Result<Vec<String>> {
     let quoted = format!("`{}`", database.replace('`', "``"));
     conn.query_drop(format!("USE {quoted}")).await?;
@@ -238,20 +243,16 @@ pub async fn snapshot(conn: &mut Conn, database: &str) -> Result<Vec<String>> {
     for sql in show {
         let rows: Vec<Row> = conn.query(&sql).await?;
         for row in rows {
-            // 触发器的创建时间不随备份保留。
             let trigger = sql.contains("TRIGGER");
-            // 调试格式会截断内容，因此转为完整的 SQL 字面量。
             let values: Vec<_> = row
                 .unwrap()
                 .into_iter()
                 .take(if trigger { 6 } else { 99 })
                 .map(|v| v.as_sql(true))
                 .collect();
-            // 是否写出列的字符集不影响含义。
             all.push(
                 format!("{sql} => {values:?}")
                     .replace("text CHARACTER SET utf8mb4 ", "text ")
-                    // mysqldump 会去掉这个只影响 GRANT 的旧标志。
                     .replace("NO_AUTO_CREATE_USER,", ""),
             );
         }
@@ -259,7 +260,6 @@ pub async fn snapshot(conn: &mut Conn, database: &str) -> Result<Vec<String>> {
     Ok(all)
 }
 
-/// 逐项比较，只列出不同之处。
 pub fn same(left: &[String], right: &[String]) -> Result {
     assert_eq!(left.len(), right.len());
     let differ: Vec<_> = left.iter().zip(right).filter(|(a, b)| a != b).collect();
@@ -269,7 +269,6 @@ pub fn same(left: &[String], right: &[String]) -> Result {
     Err(format!("{differ:#?}").into())
 }
 
-/// 使用选项文件运行着的客户端工具的命令行。Windows 上不检查。
 pub fn processes() -> Result<String> {
     if cfg!(windows) {
         return Ok(String::new());

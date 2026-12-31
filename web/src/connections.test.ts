@@ -46,7 +46,14 @@ const catalog: Catalog = {
         { ...base, id: 'check', title: '检查', risk: 'safe', input_schema: none },
         { ...base, id: 'view', title: '概况', risk: 'safe', input_schema: none },
         { ...base, id: 'kill_preview', title: '预览终止', risk: 'safe', input_schema: kill },
-        { ...base, id: 'kill', title: '终止', risk: 'dangerous', preview: 'kill_preview', input_schema: kill },
+        {
+          ...base,
+          id: 'kill',
+          title: '终止',
+          risk: 'dangerous',
+          preview: 'kill_preview',
+          input_schema: kill,
+        },
       ],
     },
   ],
@@ -63,25 +70,44 @@ let seen: Draft[]
 
 function record(c: Partial<Saved>): Saved {
   return {
-    environment: 'production', id: 1, name: '生产库', plugin: 'db', version: 1,
+    environment: 'production',
+    id: 1,
+    name: '生产库',
+    plugin: 'db',
+    version: 1,
     config: { host: 'h1', port: 3306, user: 'ops', tls: 'preferred' },
-    secrets: ['password'], last_test: null, ...c,
+    secrets: ['password'],
+    last_test: null,
+    ...c,
   }
 }
-/** 任务立即结束，结果为文本。 */
 function done(plugin: string, action: string, input: unknown, extra: Partial<Task> = {}) {
   const t = {
-    id: tasks.length + 1, plugin, action, input, plugin_version: '1', state: 'succeeded',
-    created_at: 1, started_at: 1, ended_at: 2, error_code: null, error_message: null,
-    result: { text: action + ' 的结果' }, ...extra,
+    id: tasks.length + 1,
+    plugin,
+    action,
+    input,
+    plugin_version: '1',
+    state: 'succeeded',
+    created_at: 1,
+    started_at: 1,
+    ended_at: 2,
+    error_code: null,
+    error_message: null,
+    result: { text: action + ' 的结果' },
+    ...extra,
   } as Task
   tasks.push(t)
   return t
 }
 beforeEach(() => {
   localStorage.clear()
-  HTMLDialogElement.prototype.showModal = function () { this.open = true }
-  HTMLDialogElement.prototype.close = function () { this.open = false }
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true
+  }
+  HTMLDialogElement.prototype.close = function () {
+    this.open = false
+  }
   saved = [record({})]
   tasks = []
   seen = []
@@ -146,7 +172,7 @@ async function open(path: string) {
     routes: [
       { path: '/', component: Home },
       { path: '/action/:plugin/:action', component: Home },
-    { path: '/views/:plugin/:view/:id', component: Home },
+      { path: '/views/:plugin/:view/:id', component: Home },
       { path: '/connections', component: Connections },
       { path: '/connections/new', component: ConnectionForm },
       { path: '/connections/:id', component: ConnectionPage, props: id },
@@ -174,7 +200,9 @@ async function type(label: string, value: string) {
   await nextTick()
 }
 const button = (text: string) =>
-  Array.from(root.querySelectorAll<HTMLButtonElement>('main button,dialog[open] button')).find((b) => b.textContent?.trim() === text)
+  Array.from(root.querySelectorAll<HTMLButtonElement>('main button,dialog[open] button')).find(
+    (b) => b.textContent?.trim() === text,
+  )
 async function click(text: string) {
   const el = button(text)
   if (!el) throw new Error('没有按钮 ' + text)
@@ -200,7 +228,6 @@ it('新增：先测试再保存，密码只提交给接口，保存后清除', a
   await type('密码', SECRET)
   expect(field('密码').type).toBe('password')
   expect(field('密码').autocomplete).toBe('new-password')
-  // 测试不要求名称，结果显示在本页，已填写的密码仍可用于保存。
   await click('测试连接')
   expect(root.textContent).toContain('check 的结果')
   expect(seen[0].secrets).toEqual({ password: SECRET })
@@ -212,14 +239,14 @@ it('新增：先测试再保存，密码只提交给接口，保存后清除', a
   expect(seen.at(-1)).toMatchObject({ name: '测试库', plugin: 'db', secrets: { password: SECRET } })
   expect(String((seen.at(-1)!.config as Record<string, unknown>).port)).toBe('3306')
   expect(router.currentRoute.value.path).toBe('/connections/2')
-  // 路由、页面、浏览器存储和控制台中都没有密码。
   expect(router.currentRoute.value.fullPath + root.innerHTML).not.toContain(SECRET)
   for (const el of root.querySelectorAll('input')) expect(el.value).not.toContain(SECRET)
   expect(sessionStorage.length).toBe(0)
   expect(Object.keys(localStorage).sort()).toEqual(['custos.current', 'custos.tabs'])
   expect(localStorage.getItem('custos.current')).toBe('/connections/2')
   expect(JSON.parse(localStorage.getItem('custos.tabs')!)).toEqual([
-    { path: '/' }, { path: '/connections/2' },
+    { path: '/' },
+    { path: '/connections/2' },
   ])
   expect(JSON.stringify(localStorage)).not.toContain(SECRET)
   for (const log of logs) expect(JSON.stringify(log.mock.calls)).not.toContain(SECRET)
@@ -248,7 +275,8 @@ it('编辑：留空不修改密码，可清除，版本冲突后载入最新内�
 it('删除需再次确认，被引用时说明原因', async () => {
   vi.mocked(api.deleteConnection).mockRejectedValueOnce(
     new ApiError(409, 'connection_referenced', '仍被引用', undefined, undefined, {
-      tasks: [7], presets: [1, 2],
+      tasks: [7],
+      presets: [1, 2],
     }),
   )
   await open('/connections/1')
@@ -271,7 +299,9 @@ it('详情列出动作并带入连接，不单独显示预览动作', async () =
   expect(cards.map((c) => c.querySelector('strong')!.textContent)).toEqual(['概况', '终止'])
   cards[0].click()
   await settle()
-  expect(root.querySelector<HTMLSelectElement>('main select')!.selectedOptions[0].textContent).toContain('测试库')
+  expect(
+    root.querySelector<HTMLSelectElement>('main select')!.selectedOptions[0].textContent,
+  ).toContain('测试库')
   await click('执行动作')
   expect(api.create).toHaveBeenCalledWith('db', 'view', {}, 2, undefined)
 })
@@ -294,11 +324,15 @@ it('危险操作：预览、名称完全一致后执行，参数固定为预览�
   expect(vi.mocked(api.create).mock.calls[0].slice(0, 2)).toEqual(['db', 'kill_preview'])
   expect(root.textContent).toContain('kill_preview 的结果')
   expect(field('确认名称').value).toBe('')
-  for (const [name, ok] of [['', false], ['生产', false], ['生产库 ', false], ['生产库', true]] as const) {
+  for (const [name, ok] of [
+    ['', false],
+    ['生产', false],
+    ['生产库 ', false],
+    ['生产库', true],
+  ] as const) {
     await type('确认名称', name)
     expect(button('终止')!.disabled).toBe(!ok)
   }
-  // 修改参数后预览作废。
   await type('编号', '6')
   expect(field('确认名称')).toBeNull()
   await click('预览影响')
@@ -358,22 +392,29 @@ it('从结果行进入后续动作，带入参数和连接，忽略未知动作'
   saved.push(record({ id: 2, name: '测试库' }))
   const row = (n: number, id: string) => ({ n, actions: [{ id, input: { n } }] })
   tasks.push({
-    ...done('db', 'view', {}), id: 2, connection_id: 2,
+    ...done('db', 'view', {}),
+    id: 2,
+    connection_id: 2,
     result: { columns: [{ key: 'n', title: '编号' }], rows: [row(5, 'missing'), row(7, 'kill')] },
   })
   vi.mocked(api.plugins).mockResolvedValue({
     ...catalog,
     plugins: catalog.plugins.map((p) => ({
-      ...p, actions: p.actions.map((a) => (a.id === 'view' ? { ...a, result_view: 'table' } : a)),
+      ...p,
+      actions: p.actions.map((a) => (a.id === 'view' ? { ...a, result_view: 'table' } : a)),
     })),
   })
   await open('/tasks/2')
-  expect(Array.from(root.querySelectorAll('tbody tr')).map((r) => r.children.length)).toEqual([2, 2])
+  expect(Array.from(root.querySelectorAll('tbody tr')).map((r) => r.children.length)).toEqual([
+    2, 2,
+  ])
   expect(root.querySelectorAll('tbody button')).toHaveLength(1)
   await click('终止')
   expect(router.currentRoute.value.path).toBe('/action/db/kill')
   expect(field('编号').value).toBe('7')
-  expect(root.querySelector<HTMLSelectElement>('main select')!.selectedOptions[0].textContent).toContain('测试库')
+  expect(
+    root.querySelector<HTMLSelectElement>('main select')!.selectedOptions[0].textContent,
+  ).toContain('测试库')
 })
 
 it('事件到达后立即取得结果，不等待下次轮询', async () => {
@@ -388,8 +429,17 @@ it('事件到达后立即取得结果，不等待下次轮询', async () => {
 
 it('审计按条件筛选并翻页', async () => {
   const entry = {
-    id: 9, created_at: 1, source: 'local', event: 'task.finished', plugin: 'db', action: 'kill',
-    connection_id: 1, connection_name: '生产库', task_id: 3, risk: 'dangerous', result: 'failed',
+    id: 9,
+    created_at: 1,
+    source: 'local',
+    event: 'task.finished',
+    plugin: 'db',
+    action: 'kill',
+    connection_id: 1,
+    connection_name: '生产库',
+    task_id: 3,
+    risk: 'dangerous',
+    result: 'failed',
     detail: 'error -32006',
   }
   vi.mocked(api.audit).mockResolvedValue({ items: [entry], next: 9 })

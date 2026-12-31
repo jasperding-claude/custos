@@ -1,4 +1,3 @@
--- 非空即冻结连接。任务结束也不解除，直到验证成功或用户选定。
 ALTER TABLE connections ADD COLUMN rotation_task INTEGER REFERENCES tasks(id);
 CREATE UNIQUE INDEX rotating ON connections(rotation_task) WHERE rotation_task IS NOT NULL;
 CREATE TABLE staged_secrets (

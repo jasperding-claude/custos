@@ -1,10 +1,8 @@
-//! 网络图的构造。节点与连线结构见 docs/protocol.md。
 use super::*;
 use std::{collections::HashMap, net::Ipv4Addr};
 
 pub const LOCAL: &str = "local";
 
-/// 按 ID 去重并保持插入顺序。
 #[derive(Default)]
 pub struct Graph {
     nodes: Vec<Value>,
@@ -23,7 +21,6 @@ impl Graph {
         graph
     }
 
-    /// 节点已存在时只补充字段，但不把主机或网关降级为普通路由跳。
     pub fn node(&mut self, id: &str, fields: Value) {
         let i = *self.index.entry(id.into()).or_insert_with(|| {
             self.nodes.push(json!({"id":id}));
@@ -32,7 +29,6 @@ impl Graph {
         merge(&mut self.nodes[i], fields);
     }
 
-    /// 同一 ID 的连线保留先写入的字段。
     pub fn edge(&mut self, id: &str, source: &str, target: &str, fields: Value) {
         let i = *self.links.entry(id.into()).or_insert_with(|| {
             self.edges
@@ -46,13 +42,11 @@ impl Graph {
         self.edge(&format!("{source}>{target}"), source, target, fields);
     }
 
-    /// 与本机同网段，无需经过路由。
     pub fn direct(&mut self, host: Ipv4Addr) {
         let fields = json!({"protocol":"route","status":"ok","message":"与本机同网段"});
         self.link(LOCAL, &host.to_string(), fields);
     }
 
-    /// 合并一条到 `host` 的路径，返回 `host` 之前最后一个已知节点。
     pub fn path(&mut self, host: Ipv4Addr, hops: &[icmp::Hop]) -> String {
         let mut last = LOCAL.to_string();
         let mut silent: Vec<u64> = vec![];
@@ -75,7 +69,6 @@ impl Graph {
         if let Some(hop) = hops.get(end) {
             self.span(&last, &target, &silent, hop_metrics(hop));
         } else {
-            // 目标由其他方式确认存活，只是路由追踪没有到达。
             let message = match silent.first() {
                 Some(n) => format!("路由追踪从第 {n} 跳起无响应"),
                 None => "路由追踪未到达目标".into(),
@@ -86,8 +79,6 @@ impl Graph {
         last
     }
 
-    // 不响应的跳没有地址。以前后两个已知节点和跳数共同标识，
-    // 位置不同的未知跳不会合并，两端相同的才视为同一个。
     fn span(&mut self, from: &str, to: &str, silent: &[u64], fields: Value) {
         let mut last = from.to_string();
         for n in silent {
@@ -103,7 +94,6 @@ impl Graph {
         self.link(&last, to, fields);
     }
 
-    /// 未单独追踪的主机。只根据同网段代表主机推测，不能当作事实。
     pub fn assumed(&mut self, from: &str, host: Ipv4Addr, message: &str) {
         let fields = json!({"protocol":"route","status":"unverified","message":message});
         self.link(from, &host.to_string(), fields);
@@ -114,7 +104,6 @@ impl Graph {
     }
 }
 
-/// 从质量指标中取出连线所需的部分，省略没有数值的项。
 pub fn metrics(row: &Value) -> Value {
     let mut out = json!({});
     let keys = [
@@ -184,7 +173,6 @@ mod tests {
             g.node(host, json!({"label":host,"address":host,"kind":"host"}));
         }
         g.direct(ip("10.0.0.9"));
-        // 共享首跳，且同一未知跳两端相同时合并。
         for _ in 0..2 {
             let last = g.path(
                 ip("10.1.0.8"),
@@ -196,7 +184,6 @@ mod tests {
             g.path(ip("10.2.0.8"), &hops(&["10.0.0.1", "*", "10.2.0.8"])),
             "10.0.0.1"
         );
-        // 未到达目标，尾部未知跳不产生节点。
         assert_eq!(
             g.path(ip("10.3.0.8"), &hops(&["10.0.0.1", "*", "*"])),
             "10.0.0.1"
@@ -236,7 +223,6 @@ mod tests {
                 .as_str()
                 .is_some_and(|m| m.contains("第 2 跳"))
         );
-        // 所有连线的端点都存在。
         for e in &edges {
             for end in ["source", "target"] {
                 assert!(nodes.iter().any(|n| e[end] == n.as_str()), "{e}");

@@ -40,7 +40,6 @@ pub struct InvokeParams {
     pub workspace: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<Artifact>,
-    /// 执行前自动备份的编号与摘要。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_before: Option<BackupBefore>,
 }
@@ -70,7 +69,6 @@ pub struct CancelParams {
     pub task_id: String,
 }
 
-/// shutdown 无参数，单元类型编码为 JSON null。
 pub type ShutdownResult = ();
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]

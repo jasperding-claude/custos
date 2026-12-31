@@ -1,4 +1,3 @@
-//! 备份与导出。调用官方 mysqldump，边传输边压缩和计算校验值。
 use super::{Result, item};
 use crate::{
     client::{Db, Fault, QUERY, count, named, text},
@@ -26,9 +25,7 @@ use tokio::{
 
 const CATALOG: Duration = Duration::from_secs(60);
 const CHUNK: usize = 256 * 1024;
-/// 长时间没有任何数据，通常是网络已断开而对端没有通知。
 const STALL: Duration = Duration::from_secs(2 * 3600);
-/// 协议限制单条消息为 4 MiB，表过多时不在摘要中逐个列出。
 const SUMMARY: usize = 1536 * 1024;
 
 #[derive(Default)]
@@ -53,12 +50,10 @@ struct Table {
 
 struct Plan {
     databases: BTreeMap<String, Database>,
-    /// 导出时为所选的表，备份时为空。
     tables: Vec<String>,
     structure: bool,
     data: bool,
     lock: bool,
-    /// 视图、触发器等的所有者账号，恢复时须存在。
     definers: BTreeSet<String>,
     binlog: Option<Value>,
     notes: Vec<String>,
@@ -111,7 +106,6 @@ pub fn size(bytes: u64) -> String {
 pub const SYSTEM: [&str; 4] = ["information_schema", "performance_schema", "sys", "ndbinfo"];
 
 impl Plan {
-    /// 核对对象存在、权限足够，并记录备份前的状态。
     async fn new(db: &mut Db, name: &str, input: &Value) -> Result<Self> {
         let all: Vec<_> = db
             .rows("SHOW DATABASES", (), QUERY)
@@ -139,7 +133,6 @@ impl Plan {
             )));
         }
         if wanted.is_empty() {
-            // 看不到的库不会出现在列表中，不能当作已备份全部。
             if !grants.global("SHOW DATABASES") && !grants.global("SELECT") {
                 return Err(denied(
                     "当前账号没有 SHOW DATABASES 权限，无法确认是否列出了全部数据库。请授权，或明确选择要备份的库",
@@ -180,7 +173,6 @@ impl Plan {
             plan.routines(db).await?;
         }
         plan.engines(db, input, &grants).await?;
-        // 仅供参考：读取时尚未开始备份的事务。
         let sql = if db.number >= (8, 2, 0) {
             "SHOW BINARY LOG STATUS"
         } else {
@@ -307,7 +299,6 @@ impl Plan {
         Ok(())
     }
 
-    /// 缺少这些权限时 mysqldump 会略过对象却仍然成功，必须事先拒绝。
     fn permissions(&self, grants: &Grants) -> Result<()> {
         for name in self.databases.keys() {
             let mut missing = vec![];
@@ -381,7 +372,6 @@ impl Plan {
         let safe: Vec<_> = rows.iter().filter_map(|r| text(r, 0)).collect();
         let mut others = vec![];
         for (name, d) in &self.databases {
-            // 系统库的统计与日志表使用其他引擎，不影响业务数据。
             for (table, t) in d.tables.iter().filter(|_| name != "mysql") {
                 if !safe.iter().any(|e| e.eq_ignore_ascii_case(&t.engine)) {
                     others.push(format!("{name}.{table}（{}）", t.engine));
@@ -417,9 +407,7 @@ impl Plan {
         Ok(())
     }
 
-    /// 见 [`Tool::misreads`]。无法修正时，只允许全部为 ASCII 的名称和条件。
     async fn encoding(&self, db: &mut Db, tool: &Tool, input: &Value) -> Result<()> {
-        // Windows 版的工具按系统代码页读取命令行参数，其他字符会变成问号。
         if cfg!(windows)
             && let Some(name) = self.arguments().into_iter().find(|a| !a.is_ascii())
         {
@@ -513,10 +501,8 @@ impl Plan {
         o
     }
 
-    /// 库名和表名放在 `--` 之后，不会被当作选项。
     fn arguments(&self) -> Vec<&str> {
         let mut args = vec![];
-        // 单个库的输出不含库名，恢复时可以换用其他库名。
         if self.databases.len() > 1 {
             args.push("--databases");
         }
@@ -594,7 +580,6 @@ impl Write for Output {
     }
 }
 
-/// 在阻塞线程中压缩并写入。没有收到结束标记时放弃。
 fn write(path: PathBuf, mut parts: mpsc::Receiver<Part>) -> std::io::Result<Written> {
     let output = Output {
         file: File::options().write(true).create_new(true).open(path)?,
@@ -619,7 +604,6 @@ fn write(path: PathBuf, mut parts: mpsc::Receiver<Part>) -> std::io::Result<Writ
     })
 }
 
-/// 收集标准错误。始终读完，避免管道写满后阻塞工具。
 pub async fn errors(mut from: impl AsyncRead + Unpin) -> Vec<u8> {
     let mut kept = vec![];
     let mut buf = [0; 8192];
@@ -630,7 +614,6 @@ pub async fn errors(mut from: impl AsyncRead + Unpin) -> Vec<u8> {
     kept
 }
 
-/// 区分警告与错误。无法识别的内容一律视为错误。
 fn diagnose(raw: &[u8]) -> (Vec<String>, Vec<String>) {
     String::from_utf8_lossy(raw)
         .lines()
@@ -695,7 +678,6 @@ struct Progress<'a> {
     plan: &'a mut Plan,
     database: String,
     table: Option<String>,
-    /// 估算的总字节数、已完成的表所占部分、当前表已输出的部分。
     total: u64,
     done: u64,
     current: u64,
@@ -743,7 +725,6 @@ impl Progress<'_> {
                 self.database = name;
             }
             Event::Table(name) => {
-                // 结构与数据各有一次标记。
                 if self.table.as_ref() != Some(&name) {
                     self.finish_table().await;
                     self.table = Some(name);
@@ -769,7 +750,6 @@ impl Progress<'_> {
         self.reported = Instant::now();
         let limit = self.entry().map_or(0, |t| t.bytes);
         let done = self.done + self.current.min(limit);
-        // 数据大小是服务端的估算值，结束前不显示 100%。
         let percent = (done as f64 / self.total.max(1) as f64 * 100.0).min(99.0) as u8;
         let speed = self.bytes as f64 / self.began.elapsed().as_secs_f64();
         let message = format!(
@@ -783,7 +763,6 @@ impl Progress<'_> {
     }
 }
 
-/// 读取工具输出并交给写入线程，直到进程结束。
 async fn pump(
     progress: &mut Progress<'_>,
     child: &mut Child,
@@ -820,7 +799,6 @@ async fn pump(
                     continue;
                 }
             };
-            // 有输出说明已读完选项并登录，密码文件不再需要。
             options.take();
             idle = Duration::ZERO;
             if n == 0 {
@@ -831,7 +809,6 @@ async fn pump(
                 progress.event(event).await;
             }
             progress.report(n).await;
-            // 写入线程出错时已关闭接收端，由调用方取得原因。
             parts
                 .send(Part::Data(data))
                 .await
@@ -839,7 +816,6 @@ async fn pump(
         }
         Ok(())
     };
-    // 输出失败时立即返回，由调用方终止进程，不再等待标准错误结束。
     let ((), raw) = tokio::try_join!(output, async { Ok(errors(stderr).await) })?;
     let status = child.wait().await.map_err(|_| lost())?;
     progress.finish_table().await;
@@ -854,7 +830,6 @@ async fn pump(
         .map_err(|_| Fault::new("write_failed", "无法写入备份文件"))
 }
 
-/// 任何一项不符都不能算作备份成功。
 fn verify(status: ExitStatus, errors: &[String], completed: bool, plan: &Plan) -> Result<()> {
     if !errors.is_empty() {
         return Err(explain(errors));
@@ -871,7 +846,6 @@ fn verify(status: ExitStatus, errors: &[String], completed: bool, plan: &Plan) -
     let mut missing = vec![];
     for (name, d) in plan.databases.iter().filter(|(n, _)| *n != "mysql") {
         for (table, t) in &d.tables {
-            // 注释中的换行会被替换，此类名称无法核对。
             if (!t.seen || (plan.data && t.rows.is_none())) && !table.contains(['\n', '\r']) {
                 missing.push(format!("{name}.{table}"));
             }
@@ -898,16 +872,7 @@ pub async fn run(ctx: &Context, name: &str, input: &Value) -> Result {
         .workspace()
         .ok_or_else(|| invalid("缺少备份目录"))?
         .to_owned();
-    let prepare = async {
-        let mut db = Db::open(ctx).await?;
-        let tool = tools::select(ctx, &db).await?;
-        let plan = Plan::new(&mut db, name, input).await?;
-        plan.encoding(&mut db, &tool, input).await?;
-        let options =
-            tools::options(ctx, &db, "mysqldump", plan.options(&db, &tool, input)).await?;
-        db.close().await;
-        Ok::<_, Fault>((db, tool, plan, options))
-    };
+    let prepare = prepare_dump(ctx, name, input);
     let (db, tool, mut plan, options) = tokio::select! {
         biased;
         _ = ctx.cancelled() => return Err(cancelled()),
@@ -925,7 +890,6 @@ pub async fn run(ctx: &Context, name: &str, input: &Value) -> Result {
         format!("使用 {}（{}）", tool.path.display(), tool.label()),
     )
     .await;
-    // 文件名供下载时识别，仅使用安全字符，前缀避免系统保留名。
     let only = plan.databases.keys().next().filter(|n| {
         plan.databases.len() == 1
             && n.bytes()
@@ -970,10 +934,8 @@ pub async fn run(ctx: &Context, name: &str, input: &Value) -> Result {
     };
     let raw = progress.bytes;
     if result.is_err() {
-        // 返回前确认进程已结束，不留下仍在读取数据库的工具。
         let _ = child.kill().await;
     }
-    // 发送端已关闭，写入线程一定会结束。它的错误是根本原因，优先报告。
     let written = writer
         .await
         .map_err(|_| Fault::new("internal", "写入线程异常退出"))?;
@@ -1022,6 +984,20 @@ pub async fn run(ctx: &Context, name: &str, input: &Value) -> Result {
         "artifacts":[{"path":file,"size":written.size,"sha256":written.sha256}],
         "summary":plan.summary(&db,&tool,started,input),
     }))
+}
+
+async fn prepare_dump(
+    ctx: &Context,
+    name: &str,
+    input: &Value,
+) -> Result<(Db, tools::Tool, Plan, tools::Options)> {
+    let mut db = Db::open(ctx).await?;
+    let tool = tools::select(ctx, &db).await?;
+    let plan = Plan::new(&mut db, name, input).await?;
+    plan.encoding(&mut db, &tool, input).await?;
+    let options = tools::options(ctx, &db, "mysqldump", plan.options(&db, &tool, input)).await?;
+    db.close().await;
+    Ok::<_, Fault>((db, tool, plan, options))
 }
 
 #[cfg(test)]

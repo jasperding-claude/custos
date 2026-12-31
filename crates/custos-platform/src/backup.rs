@@ -1,5 +1,7 @@
-//! 备份存储的同步操作。调用方在阻塞线程中传入规范绝对路径。
-#![allow(unsafe_code)]
+#![allow(
+    unsafe_code,
+    reason = "Native handles are required for link-safe traversal and durable file publication"
+)]
 pub use os::*;
 use std::{
     fs::{self, File},
@@ -22,13 +24,15 @@ mod os {
     pub fn available(path: &Path) -> io::Result<u64> {
         let path = CString::new(path.as_os_str().as_bytes())?;
         let mut info = std::mem::MaybeUninit::uninit();
-        // 安全性：路径以零结尾，成功后才读取完整结构。
         unsafe {
             if libc::statvfs(path.as_ptr(), info.as_mut_ptr()) != 0 {
                 return Err(io::Error::last_os_error());
             }
             let info = info.assume_init();
-            #[allow(clippy::unnecessary_cast)]
+            #[allow(
+                clippy::unnecessary_cast,
+                reason = "statvfs field widths vary across Unix targets"
+            )]
             Ok((info.f_bavail as u64).saturating_mul(info.f_frsize as u64))
         }
     }
@@ -51,7 +55,6 @@ mod os {
         }
         let last = parts.len().saturating_sub(1);
         for (i, part) in parts.iter().enumerate() {
-            // 上级目录可能只有进入权限，例如 0711 的 /home，不能要求可读。
             dir = child(&dir, part, true, i < last)?;
         }
         Ok((dir, CString::new(name.as_bytes())?))
@@ -68,7 +71,6 @@ mod os {
             | libc::O_NONBLOCK
             | libc::O_NOCTTY
             | if directory { libc::O_DIRECTORY } else { 0 };
-        // 安全性：父目录句柄在调用期间有效，新描述符仅转交一次。
         unsafe {
             let fd = libc::openat(dir.as_raw_fd(), name.as_ptr(), flags);
             if fd < 0 {
@@ -81,7 +83,6 @@ mod os {
         let (dir, name) = parent(path)?;
         let f = child(&dir, &name, directory, false)?;
         let m = f.metadata()?;
-        // 安全性：geteuid 不接收指针。
         if m.uid() != unsafe { libc::geteuid() }
             || (!directory && (!m.is_file() || (seal && m.nlink() != 1)))
         {
@@ -105,7 +106,6 @@ mod os {
     }
     pub fn remove(path: &Path, directory: bool) -> io::Result<()> {
         let (dir, name) = parent(path)?;
-        // 安全性：目录句柄和名称均在调用期间有效，unlinkat 不跟随末级链接。
         if unsafe {
             libc::unlinkat(
                 dir.as_raw_fd(),
@@ -125,7 +125,6 @@ mod os {
                 Some(libc::EINVAL | libc::ENOTSUP | libc::ENOTTY)
             )
     }
-    // exFAT、SMB 等文件系统不支持目录同步，只能依赖其自身的写入顺序。
     fn flush_dir(dir: &File) -> io::Result<()> {
         match dir.sync_all() {
             Err(e) if unsupported(&e) => Ok(()),
@@ -135,11 +134,9 @@ mod os {
     pub fn sync_dir(path: &Path) -> io::Result<()> {
         flush_dir(&File::open(path)?)
     }
-    /// macOS 的完整落盘不被部分文件系统支持，此时退回普通 fsync。
     pub fn sync_file(f: &File) -> io::Result<()> {
         match f.sync_all() {
             Err(e) if unsupported(&e) => {
-                // 安全性：描述符在调用期间有效。
                 if unsafe { libc::fsync(f.as_raw_fd()) } == 0 {
                     Ok(())
                 } else {
@@ -171,7 +168,6 @@ mod os {
     }
     pub fn available(path: &Path) -> io::Result<u64> {
         let mut bytes = 0;
-        // 安全性：路径以零结尾，输出参数在调用期间有效。
         if unsafe { GetDiskFreeSpaceExW(wide(path).as_ptr(), &mut bytes, null_mut(), null_mut()) }
             == 0
         {
@@ -181,7 +177,6 @@ mod os {
     }
     fn info(f: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
         let mut m = BY_HANDLE_FILE_INFORMATION::default();
-        // 安全性：借用已打开的句柄和对应大小的输出结构。
         if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut m) } == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -190,7 +185,6 @@ mod os {
     fn handle_matches(file: &File, path: &Path) -> io::Result<bool> {
         let mut name = wide(path);
         let mut actual = vec![0; name.len()];
-        // 安全性：返回值不含末尾零，缓冲区不够时返回所需的长度。
         let len = unsafe {
             GetFinalPathNameByHandleW(
                 file.as_raw_handle(),
@@ -215,7 +209,6 @@ mod os {
         } else {
             windows_sys::core::w!("D:P(A;;FRSDWD;;;OW)")
         };
-        // 安全性：ACL 借自描述符，在系统复制完成之后释放。
         unsafe {
             if ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl,
@@ -303,12 +296,10 @@ mod os {
     pub fn sync_file(f: &File) -> io::Result<()> {
         f.sync_all()
     }
-    // Win32 无通用目录 fsync，使用同步写穿改名发布。
     pub fn sync_dir(_: &Path) -> io::Result<()> {
         Ok(())
     }
     pub fn publish(from: &Path, to: &Path) -> io::Result<()> {
-        // 安全性：两个 UTF-16 缓冲区均以零结尾且在调用期间有效。
         if unsafe {
             MoveFileExW(
                 wide(from).as_ptr(),

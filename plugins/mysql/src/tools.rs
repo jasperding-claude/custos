@@ -1,4 +1,3 @@
-//! 查找官方客户端工具，并以临时选项文件传递密码。
 use super::{Result, item};
 use crate::client::{Db, Fault, Tls, address};
 use custos_plugin_sdk::Context;
@@ -30,7 +29,6 @@ impl Tool {
         format!("mysqldump {a}.{b}.{c}")
     }
 
-    /// 同一目录中的 mysql 客户端。
     pub fn client(&self) -> Result<PathBuf> {
         self.path
             .parent()
@@ -48,13 +46,10 @@ impl Tool {
             })
     }
 
-    /// 8.0 起的工具以新的排序规则登录，5.7 不认识，会改用 latin1 解释收到的语句：
-    /// 中文名称找不到，中文条件则静默匹配不到数据。8.4 起可以登录后再行设置。
     pub fn misreads(&self, server: Version) -> bool {
         server.0 < 8 && self.version >= (8, 0, 0) && !self.initial()
     }
 
-    /// 是否支持 `--init-command`。
     pub fn initial(&self) -> bool {
         self.version >= (8, 4, 0)
     }
@@ -64,7 +59,6 @@ fn executable(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}{}", env::consts::EXE_SUFFIX))
 }
 
-/// 从图形界面启动时 PATH 很短，因此另查常见安装位置。
 fn directories() -> Vec<PathBuf> {
     let mut dirs = vec![];
     for prefix in ["/opt/homebrew/opt", "/usr/local/opt"] {
@@ -89,7 +83,6 @@ fn directories() -> Vec<PathBuf> {
         ]
         .map(PathBuf::from),
     );
-    // 以版本号命名的目录。
     let mut roots = vec![];
     for (variable, tail) in [
         ("HOME", ".local/share/mise/installs/mysql"),
@@ -127,7 +120,6 @@ fn version(output: &str) -> Option<(Version, bool)> {
     Some(((next()?, next()?, next()?), output.contains("MariaDB")))
 }
 
-/// 不读取用户的配置、登录路径和环境变量，避免连接到其他服务端或改变备份内容。
 pub fn command(path: &Path, options: &Path) -> Command {
     let mut c = Command::new(path);
     for (key, _) in env::vars_os() {
@@ -148,7 +140,6 @@ pub fn command(path: &Path, options: &Path) -> Command {
     c
 }
 
-/// 返回能运行的工具。连接中指定了目录时只使用该目录。
 async fn find(ctx: &Context) -> Result<Vec<Tool>> {
     let chosen = ctx
         .connection()
@@ -170,7 +161,6 @@ async fn find(ctx: &Context) -> Result<Vec<Tool>> {
         c.args(["--no-defaults", "--version"])
             .stdin(Stdio::null())
             .kill_on_drop(true);
-        // macOS 首次执行会进行安全扫描。
         if let Ok(Ok(out)) = timeout(Duration::from_secs(20), c.output()).await
             && let Some((version, maria)) = version(&String::from_utf8_lossy(&out.stdout))
         {
@@ -205,7 +195,6 @@ fn install() -> String {
     format!("{how}，也可在连接的“客户端工具目录”中指定已有的位置")
 }
 
-/// 选择不低于服务端且最接近的版本。
 fn choose(tools: &[Tool], server: Version) -> Option<&Tool> {
     let series = |v: Version| (v.0, v.1);
     let usable = || {
@@ -284,7 +273,6 @@ pub async fn check(ctx: &Context, db: &Db) -> Result {
     Ok(json!({"items":items}))
 }
 
-/// 选项文件，仅当前用户可读。丢弃时删除；进程崩溃留下的由下次启动清理。
 pub struct Options(tempfile::TempPath);
 
 impl Options {
@@ -293,7 +281,6 @@ impl Options {
     }
 }
 
-/// 选项文件只支持少数转义，其他字符按原样读取。
 fn quote(value: &str) -> Option<String> {
     let mut out = String::from("\"");
     for c in value.chars() {
@@ -309,11 +296,9 @@ fn quote(value: &str) -> Option<String> {
         }
     }
     out.push('"');
-    // 官方工具按 4096 字节读取每一行。
     (out.len() < 4000).then_some(out)
 }
 
-/// 系统提供的公共 CA。官方工具不内置 CA。
 const BUNDLES: [&str; 4] = [
     "/etc/ssl/cert.pem",
     "/etc/ssl/certs/ca-certificates.crt",
@@ -321,7 +306,6 @@ const BUNDLES: [&str; 4] = [
     "/etc/ssl/ca-bundle.pem",
 ];
 
-/// 写入连接信息和 `extra` 中的选项。加密方式与插件实际建立的连接一致，不会降级。
 pub async fn options(
     ctx: &Context,
     db: &Db,
@@ -406,7 +390,6 @@ fn directory(ctx: &Context) -> PathBuf {
     ctx.data_dir().join("options")
 }
 
-/// 每个插件进程首次执行动作时调用一次，清除上次崩溃留下的选项文件。
 pub async fn clean(ctx: &Context) {
     let dir = directory(ctx);
     let _ = tokio::task::spawn_blocking(move || {
@@ -472,7 +455,6 @@ mod tests {
         );
         assert_eq!(pick(&all, (8, 0, 46)), Some((8, 0, 1)));
         assert_eq!(pick(&all, (8, 1, 0)), Some((8, 4, 1)));
-        // 同一主版本中较旧的工具仍可使用，更早的主版本不行。
         assert_eq!(pick(&all[2..], (8, 4, 6)), Some((8, 0, 1)));
         assert_eq!(pick(&all[2..3], (8, 0, 46)), None);
         assert_eq!(pick(&all[4..], (8, 0, 46)), None);

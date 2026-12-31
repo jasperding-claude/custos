@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# 构建桌面 App。macOS 产出 Custos.app；其他系统只编译可执行文件。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

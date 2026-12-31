@@ -9,7 +9,6 @@ import TopologyView from './TopologyView.vue'
 const props = defineProps<{ graph: Graph; logs?: Entry[] }>()
 const session = useSession(),
   router = useRouter()
-// 任何以网络图为输入的动作都可以接收选取的内容，不限定插件。
 const target = computed(() => {
   for (const p of session.catalog?.plugins ?? [])
     for (const a of p.actions)
@@ -38,10 +37,5 @@ function create(ids: Set<string>) {
   <p v-for="(note, i) in graph.summary?.notes" :key="i" class="muted">
     {{ note }}
   </p>
-  <TopologyView
-    :graph="graph"
-    :logs="logs"
-    :pickable="!!target"
-    @pick="create"
-  />
+  <TopologyView :graph="graph" :logs="logs" :pickable="!!target" @pick="create" />
 </template>

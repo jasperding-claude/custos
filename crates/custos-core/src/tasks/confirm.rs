@@ -6,7 +6,6 @@ pub struct Confirmation {
     pub preview_task: Option<i64>,
 }
 
-// 保留十进制原文，比较符号、有效数字和指数，避免把大整数转为浮点数。
 fn decimal(n: &serde_json::Number) -> Option<(bool, String, i64)> {
     let s = n.as_str();
     let (mantissa, exp) = match s.split_once(['e', 'E']) {
@@ -96,7 +95,6 @@ impl Submission {
         if row.try_get::<Option<i64>, _>("preview_used_by")?.is_some() {
             return Err(Missing("preview_used"));
         }
-        // 墙钟向前跳或倒退到完成前均拒绝；单调钟限制实际时长，重启后须重新预览。
         let (now, tick) = clock();
         let valid = |now: i64, then: Option<i64>| {
             then.is_some_and(|t| (0..=TTL).contains(&now.saturating_sub(t)))

@@ -1,4 +1,3 @@
-//! 审计只接受元数据。任务事件由 004.sql 的触发器从任务快照生成。
 use super::*;
 use sqlx::{QueryBuilder, Row, SqliteConnection};
 
@@ -34,7 +33,6 @@ pub struct AuditEntry {
 }
 
 impl TaskEngine {
-    /// 时间范围两端均包含，按编号倒序。
     pub async fn audit(&self, filter: &AuditFilter) -> Result<Vec<AuditEntry>> {
         let mut q = QueryBuilder::new("SELECT * FROM audit WHERE id < ");
         q.push_bind(filter.before.unwrap_or(i64::MAX));
@@ -81,7 +79,6 @@ impl TaskEngine {
 
 #[derive(Default)]
 pub(super) struct Record<'a> {
-    /// 缺省为本机用户。
     pub source: Option<&'a str>,
     pub plugin: Option<&'a str>,
     pub action: Option<&'a str>,
@@ -112,7 +109,6 @@ impl Store {
             tx.commit().await?;
             return Ok(());
         }
-        // SQLite 的 DDL 也在事务内。其他连接始终看到保护触发器，失败或崩溃会恢复原状。
         let guard: String = sqlx::query_scalar(
             "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='audit_no_delete'",
         )
@@ -126,7 +122,9 @@ impl Store {
             .execute(&mut *tx)
             .await?
             .rows_affected();
-        sqlx::query(&guard).execute(&mut *tx).await?;
+        sqlx::query(sqlx::AssertSqlSafe(guard))
+            .execute(&mut *tx)
+            .await?;
         if count > 0 {
             Record::default()
                 .write(&mut tx, "audit.cleanup", &format!("deleted {count}"))
@@ -148,7 +146,6 @@ impl Store {
         Ok(())
     }
 
-    // 取消请求和最终结果分开记录。插件可能已经完成，也可能取消超时。
     pub async fn cancel_requested(&mut self, id: i64) -> Result<()> {
         sqlx::query("INSERT INTO audit(created_at,event,plugin,action,connection_id,connection_name,task_id,risk,result,detail)
             SELECT CAST(unixepoch('subsec')*1000 AS INTEGER),'task.cancel_requested',plugin,action,

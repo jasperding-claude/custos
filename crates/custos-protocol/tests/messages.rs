@@ -145,7 +145,6 @@ async fn secrets() -> Test {
 
 #[test]
 fn wire_ids_and_unknown_fields_round_trip() -> Test {
-    // 从原始 JSON 读取，覆盖 untagged 编号和 flatten 扩展字段共存的情况。
     for id in ["null", r#""42""#, "-1", "18446744073709551615", "1.25"] {
         let wire = format!(
             r#"{{"jsonrpc":"2.0","extra":{{"n":[1.25,42]}},"id":{id},"method":"future","params":{{"items":[3.5]}}}}"#

@@ -1,4 +1,3 @@
-//! 连接、查询与错误归类。驱动的报错可能含 SQL 或数据，一律不原样输出。
 use super::Result;
 use custos_plugin_sdk::Context;
 use custos_protocol::{LogLevel, RpcError, code};
@@ -10,15 +9,12 @@ use tokio::time::{Duration, Instant, timeout};
 
 const CONNECT: Duration = Duration::from_secs(10);
 pub const QUERY: Duration = Duration::from_secs(10);
-/// 服务端应先于客户端中止查询，这样连接仍然可用。
 const GRACE: Duration = Duration::from_secs(2);
 
-/// 账号不存在时，8.0 起的服务端会随机伪装一种认证方式，因此须同时提示检查用户名。
 const UNSUPPORTED: &str = "登录失败：用户名可能不正确，或该账号的认证方式不受支持（支持 caching_sha2_password 和 mysql_native_password）";
 
 #[derive(Debug, Clone)]
 pub struct Fault {
-    /// 稳定的英文标识。
     pub reason: &'static str,
     pub message: String,
 }
@@ -156,7 +152,6 @@ fn tls(e: &rustls::Error) -> Fault {
     }
 }
 
-/// 只给出错误编号，不附原文，因为原文可能含 SQL 或数据。
 fn server(number: u16, state: &str) -> Fault {
     let (reason, text) = match number {
         1045 | 1698 => (
@@ -221,7 +216,6 @@ pub struct Db {
     pub encrypted: bool,
     pub login: Duration,
     pub version: String,
-    /// MariaDB 的版本号与 MySQL 不可比，另行标记。
     pub number: (u16, u16, u16),
     pub maria: bool,
 }
@@ -275,7 +269,6 @@ impl Db {
             "disabled" => Tls::Disabled,
             _ => return Err(Fault::new("invalid_input", "加密方式不正确")),
         };
-        // 先自行解析，以便区分域名错误与网络错误。
         let ips = resolve(host, port).await?;
         let mut opts = OptsBuilder::default()
             .ip_or_hostname(host)
@@ -283,16 +276,13 @@ impl Db {
             .resolved_ips(Some(ips))
             .user(text("user"))
             .pass(c.secrets.get("password").map(|p| p.expose().as_str()))
-            // 不改用本机套接字，否则实际链路与用户填写的不同。
             .prefer_socket(false)
             .stmt_cache_size(0);
-        // 不设置 local_infile_handler，驱动会拒绝服务端读取本地文件的请求。
         opts = match mode {
             Tls::Disabled => opts,
             Tls::Verify => {
                 let ssl = SslOpts::default();
                 opts.ssl_opts(match text("ca_file") {
-                    // 指定 CA 时只信任它，不再信任公共 CA。
                     Some(path) => ssl
                         .with_disable_built_in_roots(true)
                         .with_root_certs(vec![ca(path).await?.into()]),
@@ -350,7 +340,6 @@ impl Db {
                 .map_err(|_| connect_timeout())
         };
         let mut result = attempt(self.opts.clone()).await?;
-        // 仅当服务端明确声明不支持 TLS 时才退回明文，协商失败不降级。
         if self.mode == Tls::Preferred
             && matches!(
                 result,
@@ -374,7 +363,6 @@ impl Db {
         Ok(())
     }
 
-    /// 普通任务的独立分项可以换新连接继续查询。
     pub async fn reopen(&mut self) -> Result<()> {
         *self = Self::open(&self.ctx).await?;
         Ok(())
@@ -388,7 +376,6 @@ impl Db {
         self.conn.as_ref().map(Conn::id)
     }
 
-    /// 执行查询并取回全部行。超时或断线后整次调用不再使用此连接。
     pub async fn rows(
         &mut self,
         sql: &str,
@@ -410,12 +397,10 @@ impl Db {
         let params = params.into();
         let start = Instant::now();
         let work = async {
-            // 不支持该变量的旧版本仍有客户端时限。
             match conn.query_drop(guard).await {
                 Err(e) if e.is_fatal() => return Err(e),
                 _ => (),
             }
-            // 预编译协议不支持部分 SHOW 语句，没有参数时使用文本协议。
             if matches!(params, Params::Empty) {
                 conn.query(sql).await
             } else {
@@ -441,7 +426,6 @@ impl Db {
     }
 
     pub async fn one(&mut self, sql: &str) -> Result<Option<String>> {
-        // connect 会调用此方法，因此不能经由 rows 再次连接。
         let Some(conn) = self.conn.as_mut() else {
             return Err(disconnected());
         };
@@ -519,7 +503,6 @@ pub fn numbers(version: &str) -> (u16, u16, u16) {
     (next(), next(), next())
 }
 
-/// 取列的文本形式。非 UTF-8 字节替换显示，不使动作失败。
 pub fn text(row: &Row, index: usize) -> Option<String> {
     use mysql_async::Value;
     match row.as_ref(index)? {
@@ -529,18 +512,15 @@ pub fn text(row: &Row, index: usize) -> Option<String> {
         Value::UInt(n) => Some(n.to_string()),
         Value::Float(n) => Some(n.to_string()),
         Value::Double(n) => Some(n.to_string()),
-        // 查询中的时间均已转换为秒数。
         _ => None,
     }
 }
 
 pub fn count(row: &Row, index: usize) -> Option<u64> {
     let text = text(row, index)?;
-    // SUM 返回 DECIMAL。
     text.split('.').next()?.parse().ok()
 }
 
-/// 按列名取值，不区分大小写。用于各版本列名不同的 SHOW 语句。
 pub fn named(row: &Row, names: &[&str]) -> Option<String> {
     let index = row
         .columns_ref()
@@ -550,7 +530,6 @@ pub fn named(row: &Row, names: &[&str]) -> Option<String> {
 }
 
 impl Db {
-    // 不调用 trace，也不把驱动错误原文带出此处。
     pub async fn alter(&mut self, sql: &str, rules: &str) -> Result<()> {
         let conn = self.conn.as_mut().ok_or_else(disconnected)?;
         let result = timeout(QUERY, conn.query_drop(sql))
@@ -578,7 +557,6 @@ impl Db {
     }
 
     pub async fn verify_password(&self, password: &str, account: &str) -> Result<()> {
-        // 复用首次协商后的配置和 CA，不复用会话，也不再次降级 TLS。
         let mut conn = timeout(CONNECT, Conn::new(self.opts.clone().pass(Some(password))))
             .await
             .map_err(|_| connect_timeout())?

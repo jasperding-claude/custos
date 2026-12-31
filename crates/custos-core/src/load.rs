@@ -39,7 +39,6 @@ impl Catalog {
                     }
                     Ok(plugin) => {
                         let m = &plugin.manifest;
-                        // 同一优先级使用构建元数据稳定消歧。损坏版本保留诊断，不覆盖可用版本。
                         if catalog
                             .plugins
                             .get(&m.id)
@@ -159,7 +158,6 @@ fn load(dir: &Path) -> io::Result<Plugin> {
     })
 }
 
-// 编译器可能延迟处理未使用的定义。只允许文档内片段引用。
 fn external_ref(v: &Value) -> bool {
     match v {
         Value::Array(a) => a.iter().any(external_ref),

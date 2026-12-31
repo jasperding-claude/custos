@@ -1,12 +1,5 @@
-import {
-  ApiError,
-  decode,
-  type Entry,
-  type Observer,
-  type Transport,
-} from './api'
+import { ApiError, decode, type Entry, type Observer, type Transport } from './api'
 import { stringify } from 'lossless-json'
-/** 与 fetch 语义相同，path 不含 /api/ 前缀。桌面端由 Rust 侧转发。 */
 export type Fetcher = (path: string, init?: RequestInit) => Promise<Response>
 async function checked(send: Fetcher, path: string, init?: RequestInit) {
   try {
@@ -26,11 +19,7 @@ async function checked(send: Fetcher, path: string, init?: RequestInit) {
     throw new ApiError(0, 'offline', '无法连接服务')
   }
 }
-async function request<T>(
-  send: Fetcher,
-  path: string,
-  init?: RequestInit,
-): Promise<T> {
+async function request<T>(send: Fetcher, path: string, init?: RequestInit): Promise<T> {
   const response = await checked(send, path, init)
   try {
     const raw = await response.text()
@@ -77,8 +66,7 @@ function subscribe(send: Fetcher, observer: Observer) {
     stopped = false,
     resetting = false,
     delay = 1000
-  let active: AbortController | undefined,
-    retry: ReturnType<typeof setTimeout> | undefined
+  let active: AbortController | undefined, retry: ReturnType<typeof setTimeout> | undefined
   async function connect() {
     if (stopped || active) return
     const controller = (active = new AbortController())
@@ -135,7 +123,7 @@ function subscribe(send: Fetcher, observer: Observer) {
       active = undefined
       if (!stopped) {
         observer.status('正在重连')
-        retry = setTimeout(connect, delay)
+        retry = setTimeout(() => void connect(), delay)
         delay = Math.min(30000, delay * 2)
       }
     }
@@ -176,12 +164,9 @@ export function createTransport(send: Fetcher): Transport {
     backup: (id) => request(send, 'backups/' + id),
     patchBackup: (id, version, changes) =>
       request(send, 'backups/' + id, json('PATCH', { version, ...changes })),
-    deleteBackup: (id, name) =>
-      request(send, 'backups/' + id, json('DELETE', { name })),
-    verifyBackup: (id) =>
-      request(send, 'backups/' + id + '/verify', { method: 'POST' }),
+    deleteBackup: (id, name) => request(send, 'backups/' + id, json('DELETE', { name })),
+    verifyBackup: (id) => request(send, 'backups/' + id + '/verify', { method: 'POST' }),
     async download(id, index, signal) {
-      // 同源代理负责鉴权。交给浏览器下载管理器，页面无法追踪后续保存与取消。
       const path = 'backups/' + id + '/files/' + index
       await checked(send, path, { method: 'HEAD', signal })
       signal.throwIfAborted()
@@ -202,42 +187,27 @@ export function createTransport(send: Fetcher): Transport {
       request(send, 'schedules/' + id + '?version=' + version, {
         method: 'DELETE',
       }),
-    runSchedule: (id) =>
-      request(send, 'schedules/' + id + '/run', { method: 'POST' }),
-    runs: (id, before) =>
-      request(send, 'schedules/' + id + '/runs' + query({ before })),
+    runSchedule: (id) => request(send, 'schedules/' + id + '/run', { method: 'POST' }),
+    runs: (id, before) => request(send, 'schedules/' + id + '/runs' + query({ before })),
     view: (plugin, view, connection_id, input, signal) =>
       request(send, 'views/' + plugin + '/' + view, {
         ...json('POST', { connection_id, input }),
         signal,
       }),
     plugins: () => request(send, 'plugins'),
-    tasks: (before, connection_id) =>
-      request(send, 'tasks' + query({ before, connection_id })),
+    tasks: (before, connection_id) => request(send, 'tasks' + query({ before, connection_id })),
     task: (id) => request(send, 'tasks/' + id),
     create: (plugin, action, input, connection_id, confirm) =>
-      request(
-        send,
-        'tasks',
-        json('POST', { plugin, action, input, connection_id, confirm }),
-      ),
-    cancel: (id) =>
-      request(send, 'tasks/' + id + '/cancel', { method: 'POST' }),
+      request(send, 'tasks', json('POST', { plugin, action, input, connection_id, confirm })),
+    cancel: (id) => request(send, 'tasks/' + id + '/cancel', { method: 'POST' }),
     history: (id, after, limit) =>
-      request(
-        send,
-        'tasks/' + id + '/events?after=' + after + '&limit=' + limit,
-      ),
+      request(send, 'tasks/' + id + '/events?after=' + after + '&limit=' + limit),
     presets: () => request(send, 'presets'),
     preset: (id) => request(send, 'presets/' + id),
     createPreset: (content, connection_id) =>
       request(send, 'presets', json('POST', { ...content, connection_id })),
     updatePreset: (id, version, name, input, connection_id) =>
-      request(
-        send,
-        'presets/' + id,
-        json('PUT', { version, name, input, connection_id }),
-      ),
+      request(send, 'presets/' + id, json('PUT', { version, name, input, connection_id })),
     deletePreset: (id, version) =>
       request(send, 'presets/' + id + '?version=' + version, {
         method: 'DELETE',
@@ -246,8 +216,7 @@ export function createTransport(send: Fetcher): Transport {
       request(send, 'connections/' + id + '/metrics?hours=' + hours, { signal }),
     connections: () => request(send, 'connections'),
     connection: (id) => request(send, 'connections/' + id),
-    createConnection: (draft) =>
-      request(send, 'connections', json('POST', draft)),
+    createConnection: (draft) => request(send, 'connections', json('POST', draft)),
     updateConnection: (id, version, { environment, name, config, secrets, metrics_enabled }) =>
       request(
         send,
@@ -266,8 +235,7 @@ export function createTransport(send: Fetcher): Transport {
       request(send, 'connections/' + id + '/rotate', json('POST', { secrets, input, confirm })),
     resolveRotation: (id, side, version) =>
       request(send, 'connections/' + id + '/resolve', json('POST', { use: side, version })),
-    testDraft: (draft, id) =>
-      request(send, 'connections/test', json('POST', { ...draft, id })),
+    testDraft: (draft, id) => request(send, 'connections/test', json('POST', { ...draft, id })),
     audit: (filter) => request(send, 'audit' + query({ ...filter })),
     subscribe: (observer) => subscribe(send, observer),
   }

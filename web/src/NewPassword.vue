@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, onBeforeUnmount } from 'vue'
 
-// 只在确认弹窗内持有，不进入动作参数、工作区或已存配置。
 const first = ref(''),
   second = ref(''),
   visible = ref(false)
@@ -20,7 +19,6 @@ const strength = computed(() => {
 })
 function generate() {
   const alphabet = classes.join('')
-  // 拒绝采样，避免取模偏差，并确保各类字符至少出现一次。
   let value = ''
   do {
     value = ''
@@ -77,8 +75,9 @@ defineExpose({ valid, take })
   <template v-if="visible">
     <small class="warn">仅显示这一次，请现在复制并妥善保管。</small>
     <div class="spread">
-      <code class="generated">{{ first }}</code
-      ><button type="button" @click="visible = false">隐藏</button>
+      <code class="generated">{{ first }}</code><button type="button" @click="visible = false">
+        隐藏
+      </button>
     </div>
   </template>
 </template>

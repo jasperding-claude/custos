@@ -27,7 +27,6 @@ const box = ref<HTMLElement>(),
   follow = ref(true),
   selected = shallowRef<Entry>()
 function scroll() {
-  // 标签切走后，已排队的滚动事件仍会触发，此时元素已卸载。
   const el = box.value
   if (!el) return
   start.value = Math.max(0, Math.floor(el.scrollTop / line.value) - 2)

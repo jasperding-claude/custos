@@ -1,7 +1,6 @@
 import { ApiError, type Plugin, type Saved, type Schema } from './api'
 import { object } from './schema'
 
-/** 将连接 schema 拆成普通字段和敏感字段。敏感字段只能是顶层字符串。 */
 export function split(schema: Schema) {
   const entries = Object.entries(schema.properties ?? {})
   const secrets = entries
@@ -21,13 +20,11 @@ export function split(schema: Schema) {
   return { plain, secrets }
 }
 
-/** 不含仅用于预览的动作，它们随对应的危险动作执行。 */
 export function visible(plugin: Plugin) {
   const previews = new Set(plugin.actions.map((a) => a.preview))
   return plugin.actions.filter((a) => !previews.has(a.id) && a.id !== plugin.metrics)
 }
 
-/** 按 schema 的顺序摘要必填字段，便于辨认连接。 */
 export function brief(c: Saved, plugin?: Plugin) {
   const required = plugin?.connection?.schema.required ?? []
   return required
@@ -36,7 +33,6 @@ export function brief(c: Saved, plugin?: Plugin) {
     .join(' · ')
 }
 
-/** 把服务返回的错误转为说明，path 为出错字段。 */
 export function explain(e: unknown): string {
   if (!(e instanceof ApiError)) return String(e)
   if (e.code === 'connection_referenced') {
@@ -63,7 +59,14 @@ export const environments = { production: '生产环境', test: '测试环境' }
 export function address(c: Saved) {
   const { host, port, user } = c.config
   if (!host) return c.name
-  return (user ? user + '@' : '') + host + (port ? ':' + port : '')
+  return (
+    (user ? addressPart(user) + '@' : '') +
+    addressPart(host) +
+    (port ? ':' + addressPart(port) : '')
+  )
+}
+function addressPart(value: unknown) {
+  return String(value)
 }
 
 export function marker(c: Saved) {

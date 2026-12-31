@@ -7,7 +7,6 @@ const format = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
 export const number = (value?: number | null) =>
   value == null ? '不可用' : format.format(Number(value))
 
-// 保留真实的时间间距，断点两侧分别起笔。单点也要可见。
 export function segments(series: Series, now: number, hours: number, mini: boolean) {
   const values = series.points.flatMap(([, v]) => (v == null ? [] : [Number(v)]))
   const low = mini && values.length ? Math.min(...values) : Math.min(0, ...values)
@@ -88,7 +87,8 @@ export function useHistory(targets: Ref<Saved[]>, hours: () => number, paused = 
           const h = next[c.id]
           return h && (h.waiting_unlock || h.auth_failed || !h.series.length)
         })
-        if (!paused() && targets.value.length) timer = setTimeout(load, waiting ? 5000 : 30000)
+        if (!paused() && targets.value.length)
+          timer = setTimeout(() => void load(), waiting ? 5000 : 30000)
       }
       void load()
     },

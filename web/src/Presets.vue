@@ -15,9 +15,7 @@ const props = defineProps<{
   preset?: number
   plugin: string
   action: string
-  /** 返回已校验的当前输入，不合格时返回 undefined。 */
   read: () => unknown
-  /** 当前选择的连接，随配置保存。 */
   connection?: number
 }>()
 const emit = defineEmits<{ load: [input: unknown, connection?: number] }>()
@@ -30,7 +28,6 @@ const items = shallowRef<PresetSummary[]>([]),
   failed = ref(false),
   busy = ref(false),
   removing = ref<number>()
-// 名称未改时更新已载入的配置，改名则另存为新配置。
 const updating = computed(() => current.value && current.value.name === name.value.trim())
 function tell(text: string, error = false) {
   message.value = text
@@ -89,7 +86,6 @@ const save = () =>
   })
 const remove = (p: PresetSummary) =>
   run(async () => {
-    // 首次点击只要求确认，避免误删。
     if (removing.value !== p.id) {
       removing.value = p.id
       return
@@ -163,7 +159,6 @@ async function importPreset() {
       tell('已导入「' + saved.name + '」')
       return
     } catch (e) {
-      // 重名时自动编号，其他错误交给用户处理。
       if (e instanceof ApiError && e.code === 'preset_exists' && i < 50) continue
       const where = e instanceof ApiError && e.path ? e.path + ' ' : ''
       problem.value = where + (e instanceof Error ? e.message : String(e))

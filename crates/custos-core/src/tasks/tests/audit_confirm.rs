@@ -89,46 +89,11 @@ async fn confirm_cases() -> Test {
     let failed = run_preview(&e, &mut rx, a, v.clone(), Err(Error::Exited)).await?;
     let p = run_preview(&e, &mut rx, a, v.clone(), success()).await?;
     let apply = || create(a, same.clone(), danger("prod", p));
-    for (id, name, preview, reason) in [
-        (a, "prod", failed, "preview_state"),
-        (a, "prod", 999, "preview_task"),
-        (a, "prod ", p, "name"),
-        (b, "backup", p, "preview_connection"),
-    ] {
-        assert_eq!(
-            create(id, v.clone(), danger(name, preview)).await.err(),
-            Some(Missing(reason))
-        );
-    }
-    let mut changed = v.clone();
-    changed["a"][1]["n"] = json!(9007199254740992_u64);
-    assert_eq!(
-        create(a, changed, danger("prod", p)).await.err(),
-        Some(Missing("preview_input"))
-    );
-    for (field, wrong, correct, reason) in [
-        ("plugin", "other", "test", "preview_plugin"),
-        ("plugin_version", "2.0.0", "0.1.0", "preview_plugin_version"),
-        ("action", "hang_preview", "crash_preview", "preview_action"),
-    ] {
-        let sql = format!("UPDATE tasks SET {field}=? WHERE id=?");
-        sqlx::query(&sql)
-            .bind(wrong)
-            .bind(p)
-            .execute(&mut control.db)
-            .await?;
-        assert_eq!(apply().await.err(), Some(Missing(reason)));
-        sqlx::query(&sql)
-            .bind(correct)
-            .bind(p)
-            .execute(&mut control.db)
-            .await?;
-    }
-    // 任一后续写入失败都不能留下任务或消耗预览。
+    reject_invalid_previews(&e, &mut control, (a, b), failed, p, &v, &apply).await?;
     for table in ["audit", "events"] {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE TRIGGER fail BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT,'full'); END"
-        ))
+        )))
         .execute(&mut control.db)
         .await?;
         assert_eq!(apply().await.err(), Some(TaskError::Storage));
@@ -146,57 +111,8 @@ async fn confirm_cases() -> Test {
         _ => return Err("preview not consumed exactly once".into()),
     };
     let id = task.summary.id;
-    let c = call(&mut rx, id).await?;
-    sqlx::query("CREATE TRIGGER fail BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT,'full'); END")
-        .execute(&mut control.db)
-        .await?;
-    let mut signal = e.signal.clone();
-    c.reply
-        .send(Err(Error::Action(RpcError {
-            code: -32006,
-            message: "private-message".into(),
-            data: None,
-        })))
-        .map_err(|_| "reply")?;
-    drop(c.events);
-    signal.wait_for(|s| *s == Status::Retrying).await?;
-    assert_eq!(e.get(id).await?.summary.state, "running");
-    sqlx::query("DROP TRIGGER fail")
-        .execute(&mut control.db)
-        .await?;
-    assert_eq!(finished(&e, id).await?.summary.state, "failed");
-    let entries = e.audit(&AuditFilter::default()).await?;
-    assert_eq!(entries[0].detail, "error -32006");
-    assert_eq!(entries[1].event, "task.created");
-    assert_eq!(entries[1].risk.as_deref(), Some("dangerous"));
-    let encoded = serde_json::to_string(&entries)?;
-    for private in ["private-message", "private-input", "secret-prod"] {
-        assert!(!encoded.contains(private));
-    }
-    let p = run_preview(&e, &mut rx, a, v.clone(), success()).await?;
-    let apply = || create(a, v.clone(), danger("prod", p));
-    wall.fetch_sub(1, SeqCst);
-    assert_eq!(apply().await.err(), Some(Missing("preview_expired")));
-    wall.fetch_add(2, SeqCst);
-    elapsed.fetch_add(confirm::TTL + 1, SeqCst);
-    assert_eq!(apply().await.err(), Some(Missing("preview_expired")));
-    wall.fetch_add(confirm::TTL, SeqCst);
-    assert_eq!(apply().await.err(), Some(Missing("preview_expired")));
-    for version in 1..=2 {
-        let p = run_preview(&e, &mut rx, a, v.clone(), success()).await?;
-        let mut edit = input("prod");
-        edit.config = json!({"host":"changed"});
-        if version == 1 {
-            edit.secrets.clear();
-        } else {
-            edit.secrets = input("new").secrets;
-        }
-        e.update_connection(a, version, edit).await?;
-        assert_eq!(
-            create(a, v.clone(), danger("prod", p)).await.err(),
-            Some(Missing("preview_connection_version"))
-        );
-    }
+    check_audit_retry(&e, &mut rx, &mut control, id).await?;
+    check_expiry(&e, &mut rx, a, &v, &wall, &elapsed).await?;
     drop(rx);
     e.shutdown().await?;
     pool.close().await;
@@ -421,4 +337,124 @@ async fn edits_and_queued_danger_are_fail_closed() -> Test {
         Test::Ok(())
     })
     .await?
+}
+
+async fn check_expiry(
+    e: &TaskEngine,
+    rx: &mut Inbox,
+    a: i64,
+    v: &Value,
+    wall: &std::sync::atomic::AtomicI64,
+    elapsed: &std::sync::atomic::AtomicI64,
+) -> Test {
+    let p = run_preview(e, rx, a, v.clone(), success()).await?;
+    use std::sync::atomic::Ordering::SeqCst;
+    let create = |id, input, confirm| e.create_confirmed("test", "crash", input, Some(id), confirm);
+    let apply = || create(a, v.clone(), danger("prod", p));
+    wall.fetch_sub(1, SeqCst);
+    assert_eq!(apply().await.err(), Some(Missing("preview_expired")));
+    wall.fetch_add(2, SeqCst);
+    elapsed.fetch_add(confirm::TTL + 1, SeqCst);
+    assert_eq!(apply().await.err(), Some(Missing("preview_expired")));
+    wall.fetch_add(confirm::TTL, SeqCst);
+    assert_eq!(apply().await.err(), Some(Missing("preview_expired")));
+    for version in 1..=2 {
+        let p = run_preview(e, rx, a, v.clone(), success()).await?;
+        let mut edit = input("prod");
+        edit.config = json!({"host":"changed"});
+        if version == 1 {
+            edit.secrets.clear();
+        } else {
+            edit.secrets = input("new").secrets;
+        }
+        e.update_connection(a, version, edit).await?;
+        assert_eq!(
+            create(a, v.clone(), danger("prod", p)).await.err(),
+            Some(Missing("preview_connection_version"))
+        );
+    }
+
+    Ok(())
+}
+
+async fn check_audit_retry(e: &TaskEngine, rx: &mut Inbox, control: &mut Store, id: i64) -> Test {
+    let c = call(rx, id).await?;
+    sqlx::query("CREATE TRIGGER fail BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT,'full'); END")
+        .execute(&mut control.db)
+        .await?;
+    let mut signal = e.signal.clone();
+    c.reply
+        .send(Err(Error::Action(RpcError {
+            code: -32006,
+            message: "private-message".into(),
+            data: None,
+        })))
+        .map_err(|_| "reply")?;
+    drop(c.events);
+    signal.wait_for(|s| *s == Status::Retrying).await?;
+    assert_eq!(e.get(id).await?.summary.state, "running");
+    sqlx::query("DROP TRIGGER fail")
+        .execute(&mut control.db)
+        .await?;
+    assert_eq!(finished(e, id).await?.summary.state, "failed");
+    let entries = e.audit(&AuditFilter::default()).await?;
+    assert_eq!(entries[0].detail, "error -32006");
+    assert_eq!(entries[1].event, "task.created");
+    assert_eq!(entries[1].risk.as_deref(), Some("dangerous"));
+    let encoded = serde_json::to_string(&entries)?;
+    for private in ["private-message", "private-input", "secret-prod"] {
+        assert!(!encoded.contains(private));
+    }
+
+    Ok(())
+}
+
+async fn reject_invalid_previews<F: Future<Output = Result<Task>>>(
+    e: &TaskEngine,
+    control: &mut Store,
+    ids: (i64, i64),
+    failed: i64,
+    p: i64,
+    v: &Value,
+    apply: &impl Fn() -> F,
+) -> Test {
+    let (a, b) = ids;
+    let create = |id, input, confirm| e.create_confirmed("test", "crash", input, Some(id), confirm);
+    for (id, name, preview, reason) in [
+        (a, "prod", failed, "preview_state"),
+        (a, "prod", 999, "preview_task"),
+        (a, "prod ", p, "name"),
+        (b, "backup", p, "preview_connection"),
+    ] {
+        assert_eq!(
+            create(id, v.clone(), danger(name, preview)).await.err(),
+            Some(Missing(reason))
+        );
+    }
+    let mut changed = v.clone();
+    changed["a"][1]["n"] = json!(9007199254740992_u64);
+    assert_eq!(
+        create(a, changed, danger("prod", p)).await.err(),
+        Some(Missing("preview_input"))
+    );
+    for (field, wrong, correct, reason) in [
+        ("plugin", "other", "test", "preview_plugin"),
+        ("plugin_version", "2.0.0", "0.1.0", "preview_plugin_version"),
+        ("action", "hang_preview", "crash_preview", "preview_action"),
+    ] {
+        let sql = format!("UPDATE tasks SET {field}=? WHERE id=?");
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(wrong)
+            .bind(p)
+            .execute(&mut control.db)
+            .await?;
+        assert_eq!(apply().await.err(), Some(Missing(reason)));
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(correct)
+            .bind(p)
+            .execute(&mut control.db)
+            .await?;
+    }
+
+    Ok(())
 }

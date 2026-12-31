@@ -1,4 +1,3 @@
-//! MySQL 插件。只为只读视图保留连接。
 mod cache;
 use client::{Db, Fault};
 use custos_plugin_sdk::{Context, Plugin};
@@ -21,7 +20,6 @@ mod tools;
 
 type Result<T = Value> = std::result::Result<T, Fault>;
 
-/// 单个动作的总时限。各查询另有更短的时限。
 const LIMIT: Duration = Duration::from_secs(120);
 
 fn item(label: &str, value: impl Into<Value>) -> Value {
@@ -42,7 +40,6 @@ fn table(columns: &[(&str, &str)], rows: Vec<Value>, notes: Vec<String>) -> Valu
     json!({"columns":columns,"rows":rows,"notes":notes})
 }
 
-/// 秒数转为便于阅读的时长。
 fn duration(seconds: u64) -> String {
     let (d, h, m, s) = (
         seconds / 86400,
@@ -99,7 +96,6 @@ async fn run(
         };
     }
     if matches!(name, "backup" | "export") {
-        // 用时随数据量增长，不设总时限，由其自行处理取消。
         return Ok(dump::run(&ctx, name, &input).await?);
     }
     match name {
@@ -156,21 +152,18 @@ async fn run(
     };
     let (db, output) = tokio::select! {
         biased;
-        // 放弃连接会关闭套接字，查询在服务端另有执行时限。
         _ = ctx.cancelled() => return Err(ctx.cancelled_error()),
         result = tokio::time::timeout(LIMIT, work) => {
             result.map_err(|_| Fault::timeout()).flatten().map_err(custos_protocol::RpcError::from)?
         }
     };
     if name == "kill_session" {
-        // 指令一旦发出便无法撤回，此后不响应取消，返回真实结果。
         return Ok(sessions::kill(db, output).await?);
     }
     Ok(output)
 }
 
 fn main() -> std::result::Result<(), custos_protocol::Error> {
-    // SDK 仅启用了计时器。所有调用共用插件自己的 I/O 驱动。
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

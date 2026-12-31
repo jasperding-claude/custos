@@ -16,7 +16,6 @@ for manifest in plugins/*/plugin.toml; do
     dest="$data/plugins/${id:?}/${version:?}"
     mkdir -p "$dest/bin"
     cp -R "$manifest" "$dir/schemas" "$dest/"
-    # macOS 按 inode 缓存签名，替换文件时须使用新 inode。
     binary="custos-$(basename "$dir")"
     staged=$(mktemp "$dest/bin/.install.XXXXXX")
     cp "${CARGO_TARGET_DIR:-target}/debug/$binary" "$staged"
@@ -30,7 +29,6 @@ cleanup() {
     kill "$daemon" 2>/dev/null || true
     wait || true
 }
-# 将服务放入独立进程组，由清理函数发送一次终止信号。
 set -m
 "${CARGO_TARGET_DIR:-target}/debug/custosd" --data-dir "$data" --port 0 --key-store file &
 daemon=$!

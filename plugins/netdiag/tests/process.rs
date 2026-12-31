@@ -173,7 +173,10 @@ fn inspect_invalid_certificates() -> Result {
         }
         let key = KeyPair::generate()?;
         let cert = params.self_signed(&key)?;
-        #[allow(deprecated)]
+        #[allow(
+            deprecated,
+            reason = "Match the ring provider used by the diagnostic client"
+        )]
         let provider = rustls::crypto::ring::default_provider();
         let config = ServerConfig::builder_with_provider(provider.into())
             .with_safe_default_protocol_versions()?
@@ -240,7 +243,6 @@ fn legacy_protocol_alert() -> Result {
         socket.read_exact(&mut header)?;
         let size = u16::from_be_bytes([header[3], header[4]]);
         socket.read_exact(&mut vec![0; size.into()])?;
-        // 模拟旧服务拒绝协商时发送的致命 protocol_version 告警。
         socket.write_all(&[21, 3, 1, 0, 2, 2, 70])
     });
     let mut p = Process::start()?;
@@ -285,7 +287,6 @@ fn ordered_results_and_precision() -> Result {
 type Outcome = (Vec<(String, String)>, Vec<u64>, Value);
 
 impl Process {
-    /// 返回日志（级别与内容）、进度百分比和最终响应。
     fn collect(&self) -> Result<Outcome> {
         let (mut logs, mut progress) = (vec![], vec![]);
         loop {
@@ -354,7 +355,6 @@ fn discovers_loopback() -> Result {
         assert_eq!(edge["protocol"], "tcp");
         assert_eq!(edge["status"], "ok");
         assert_eq!(edge["metrics"]["loss_percent"], 0.0);
-        // 每次探测都有日志：扫描一次，稳定性两次。
         let count = logs
             .iter()
             .filter(|(level, m)| level == "info" && m.starts_with(&format!("127.0.0.1:{port} ")))
@@ -386,7 +386,6 @@ fn cancelled_discovery_reports_findings() -> Result {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     let mut p = Process::start()?;
-    // 稳定性测量的间隔很长，任务停在这一阶段等待取消。
     p.invoke(
         "discover",
         json!({"networks":["127.0.0.1"],"ports":port.to_string(),"count":20,"interval_ms":5000}),
@@ -529,7 +528,6 @@ fn verifies_topology() -> Result {
         (&output["summary"]["ok"], &output["summary"]["failed"]),
         (&json!(1), &json!(2))
     );
-    // 每次探测都有日志，并标明所属连线。
     let probes = logs
         .iter()
         .filter(|(_, m)| m.starts_with(&format!("[本机 → 服务:{open}]")) && m.contains("连通"))
@@ -541,7 +539,6 @@ fn verifies_topology() -> Result {
     );
     assert!(progress.is_sorted() && progress.last() == Some(&100));
 
-    // 输出可以直接作为下一次的输入；按时长探测时忽略次数。
     let mut again = output.clone();
     again["edges"] = json!([again["edges"][0]]);
     let start = Instant::now();
@@ -585,7 +582,6 @@ fn verifies_topology() -> Result {
     p.finish()
 }
 
-/// 启动监听，返回配对码。端口由系统分配。
 fn listening(p: &mut Process, input: Value) -> Result<(u16, String)> {
     p.invoke("bandwidth_listen", input)?;
     loop {
@@ -598,7 +594,6 @@ fn listening(p: &mut Process, input: Value) -> Result<(u16, String)> {
             return Ok((port.parse()?, code.into()));
         }
         assert!(message["method"].is_string(), "{message}");
-        // 配对码不得写入日志。
         assert!(!text.contains("配对码"), "{text}");
     }
 }
@@ -632,7 +627,6 @@ fn measures_bandwidth_on_loopback() -> Result {
     for row in rows {
         let rate = row["available"].as_f64().ok_or("rate")?;
         assert!((42.5..57.5).contains(&rate), "{reply}");
-        // Windows 不统计回环网卡的流量。
         for key in ["used", "peer_used"] {
             assert_eq!(row[key].is_number(), !cfg!(windows), "{row}");
         }
@@ -664,7 +658,6 @@ fn measures_bandwidth_on_loopback() -> Result {
             .iter()
             .any(|(_, m)| m.contains(&code) || m.contains(&code.replace('-', "")))
     );
-    // 配对码一次有效，完成后端口关闭。
     assert!(closed(port));
     client.finish()?;
     server.finish()
@@ -674,7 +667,6 @@ fn measures_bandwidth_on_loopback() -> Result {
 fn bandwidth_pairing_failures() -> Result {
     let (mut server, mut client) = (Process::start()?, Process::start()?);
     let (port, code) = listening(&mut server, json!({"port":0,"wait_s":60}))?;
-    // 只连接不配对的一方只能收到一行随机数，也不计入失败次数。
     for _ in 0..8 {
         use std::io::Read;
         let mut socket = std::net::TcpStream::connect(("127.0.0.1", port))?;
@@ -707,7 +699,6 @@ fn bandwidth_pairing_failures() -> Result {
     );
     assert!(closed(port));
 
-    // 无人连接时自动关闭。
     let (port, _) = listening(&mut server, json!({"port":0,"wait_s":1}))?;
     let (_, _, reply) = server.collect()?;
     assert!(
@@ -718,7 +709,6 @@ fn bandwidth_pairing_failures() -> Result {
     );
     assert!(closed(port));
 
-    // 取消后立即释放端口。
     let (port, _) = listening(&mut server, json!({"port":0}))?;
     server.send(json!({"method":"action.cancel","params":{"task_id":"t"}}))?;
     assert_eq!(server.collect()?.2["error"]["code"], -32001);
@@ -742,7 +732,6 @@ fn bandwidth_peer_disconnects() -> Result {
             break;
         }
     }
-    // 测试进行中，同一配对码不能再次使用。
     let mut other = Process::start()?;
     other.invoke("bandwidth_test", start)?;
     let (_, _, reply) = other.collect()?;

@@ -73,12 +73,14 @@ const columns = computed(() => {
               <span v-if="!workspace.plugin(c.plugin)?.metrics">—</span>
               <span v-else-if="!c.metrics_enabled">采集已关闭</span>
               <span v-else-if="c.rotation_task">采集已暂停</span>
-              <span v-else-if="data[c.id]?.auth_failed" class="warn">认证失败，测试连接成功或重新保存后恢复采集</span>
-              <span v-else-if="data[c.id]?.waiting_unlock">等待解锁凭据：执行一次连接测试后开始采集</span>
-              <span v-else-if="errors[c.id]" class="warn">指标不可用</span>
-              <span v-else-if="data[c.id]?.failed" class="warn"
-                >采集不可用，请检查连接</span
+              <span v-else-if="data[c.id]?.auth_failed" class="warn"
+                >认证失败，测试连接成功或重新保存后恢复采集</span
               >
+              <span v-else-if="data[c.id]?.waiting_unlock"
+                >等待解锁凭据：执行一次连接测试后开始采集</span
+              >
+              <span v-else-if="errors[c.id]" class="warn">指标不可用</span>
+              <span v-else-if="data[c.id]?.failed" class="warn">采集不可用，请检查连接</span>
               <span v-else>等待首次采集</span>
             </td>
             <td v-else v-for="title in columns" :key="title" :data-label="title">

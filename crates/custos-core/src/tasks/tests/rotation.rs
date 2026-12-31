@@ -6,7 +6,6 @@ use sqlx::{Row, SqliteConnection};
 const OLD: &str = "original-credential";
 const NEW: &str = "replacement-credential";
 
-// 构造真实的第八版数据库，包含主密钥校验值和密文。
 async fn upgrade(path: &Path, key: &MasterKey) -> Test<Store> {
     let mut db = SqliteConnection::connect_with(
         &sqlx::sqlite::SqliteConnectOptions::new()
@@ -62,9 +61,11 @@ async fn check(store: &mut Store, key: &MasterKey, current: &str, staged: Option
         ("connection_secrets", Some(current)),
         ("staged_secrets", staged),
     ] {
-        let rows = sqlx::query(&format!("SELECT * FROM {table} WHERE connection_id=1"))
-            .fetch_all(&mut store.db)
-            .await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT * FROM {table} WHERE connection_id=1"
+        )))
+        .fetch_all(&mut store.db)
+        .await?;
         assert_eq!(rows.len(), usize::from(expected.is_some()));
         if let Some(value) = expected {
             let row = &rows[0];
@@ -123,7 +124,6 @@ async fn upgrade_and_transaction_boundaries() -> Test {
     let key = Arc::new(MasterKey::new([77; 32]));
     let mut store = upgrade(&path, &key).await?;
     let s = confirmed(&mut store, key.clone()).await?;
-    // 预览后另一个任务抢先入队，不能在它持有原密码期间改密。
     let mut other = submission("test");
     other.connection_id = Some(1);
     other.risk = Risk::Safe;
@@ -135,7 +135,6 @@ async fn upgrade_and_transaction_boundaries() -> Test {
     store
         .finish(other, "queued", &End::plain("cancelled"))
         .await?;
-    // 模拟暂存落库后、消费预览前写失败。预览仍可使用。
     sqlx::raw_sql("CREATE TEMP TRIGGER reject BEFORE UPDATE OF preview_used_by ON tasks BEGIN SELECT RAISE(ABORT,'stop'); END;").execute(&mut store.db).await?;
     assert!(matches!(store.insert(&s).await, Err(TaskError::Storage)));
     check(&mut store, &key, OLD, None).await?;
@@ -144,7 +143,6 @@ async fn upgrade_and_transaction_boundaries() -> Test {
         .await?;
     let id = store.insert(&s).await?.summary.id;
     store.dequeue(false).await?;
-    // 最后一个事件写失败，任务状态、密文替换与删除暂存一起回滚。
     sqlx::raw_sql(
         "CREATE TEMP TRIGGER reject BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'stop'); END;",
     )
@@ -189,7 +187,6 @@ async fn dispatch(store: &mut Store) -> Test<Credentials> {
 
 #[tokio::test]
 async fn interruption_matrix() -> Test {
-    // 核心看不到插件内部进度。模拟服务端在发送后、收到响应前两种可能的提交状态。
     for (phase, changed) in [
         ("queued", false),
         ("dispatched", false),
@@ -235,7 +232,6 @@ async fn interruption_matrix() -> Test {
             }
             let mut store = restart(store, &path).await?;
             check(&mut store, &key, OLD, Some(NEW)).await?;
-            // 两次人工测试模拟远端仅接受实际有效的密码。
             for staged in [false, true] {
                 let mut probe = submission("test");
                 probe.connection_id = Some(1);
@@ -264,7 +260,6 @@ async fn interruption_matrix() -> Test {
                 Err(TaskError::Untested)
             ));
             if fault == "crash" {
-                // 人工选定在删除暂存后写审计失败，重启仍能再次选定。
                 sqlx::raw_sql(
                     "CREATE TEMP TRIGGER reject BEFORE INSERT ON audit
                      WHEN NEW.event='credential.resolved' BEGIN SELECT RAISE(ABORT,'stop'); END;",

@@ -1,8 +1,3 @@
-//! 带宽测试：两端配对后互相收发数据，以接收方统计为准。
-//!
-//! 所有连接都由发起端建立。监听端先发送随机数，发起端以配对码为密钥计算应答，
-//! 配对码本身不在网络上传输。配对成功后立即作废，后续数据连接改用由双方随机数派生的密钥。
-//! 未通过验证的连接只会收到一行随机数，不会触发数据发送。
 use super::*;
 use ring::{hmac, rand::SecureRandom};
 use std::{
@@ -19,13 +14,11 @@ use tokio::{
 };
 
 const VERSION: &str = "custos-bandwidth-1";
-/// 去掉易混淆的 I、O、0、1，共 32 个字符。
 const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const MAX_FAILURES: usize = 5;
 const MAX_PENDING: usize = 32;
 const HANDSHAKE: Duration = Duration::from_secs(5);
 const BASELINE: u64 = 5;
-/// 等待对端下一条控制消息的上限。
 const PATIENCE: Duration = Duration::from_secs(20);
 
 type Control = BufReader<TcpStream>;
@@ -44,7 +37,6 @@ async fn send(stream: &mut Control, message: Value) -> Result<()> {
 
 async fn receive(stream: &mut Control, limit: Duration) -> Result<Value> {
     let mut line = vec![];
-    // 限制长度，避免对端不断发送而占满内存。
     let mut bounded = (&mut *stream).take(4096);
     timeout(limit, bounded.read_until(b'\n', &mut line))
         .await
@@ -58,8 +50,6 @@ async fn receive(stream: &mut Control, limit: Duration) -> Result<Value> {
         .filter(Value::is_object)
         .ok_or_else(|| failed("对端不是 Custos 带宽测试服务"))
 }
-
-// ---- 配对 ----
 
 fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
@@ -77,7 +67,6 @@ fn new_code() -> Result<String> {
         .collect())
 }
 
-/// 忽略大小写、空格和连字符。
 fn clean_code(text: &str) -> Option<String> {
     let code: String = text
         .chars()
@@ -121,7 +110,6 @@ struct Link {
     session: hmac::Key,
 }
 
-/// 发起端：以 `secret` 应答监听端，并确认对方同样持有它。
 async fn join(addr: SocketAddr, secret: &hmac::Key, detail: &str) -> Result<Link> {
     let socket = probe::connect(addr, HANDSHAKE)
         .await
@@ -164,13 +152,10 @@ async fn join(addr: SocketAddr, secret: &hmac::Key, detail: &str) -> Result<Link
 
 enum Greeting {
     Accepted(Box<Link>),
-    /// 应答错误，计入失败次数。
     Denied,
-    /// 端口扫描、中途断开等，没有尝试配对。
     Ignored,
 }
 
-/// 监听端：验证一个新连接。
 async fn greet(socket: TcpStream, secret: hmac::Key) -> Greeting {
     let _ = socket.set_nodelay(true);
     let mut stream = BufReader::new(socket);
@@ -210,7 +195,6 @@ async fn greet(socket: TcpStream, secret: hmac::Key) -> Greeting {
     }))
 }
 
-/// 逐个返回通过验证的连接。每个新连接独立验证，恶意或缓慢的连接不会妨碍其他连接。
 struct Gate<'a> {
     listener: &'a TcpListener,
     secret: hmac::Key,
@@ -226,7 +210,6 @@ impl<'a> Gate<'a> {
         }
     }
 
-    /// 应答错误时返回 `None`。
     async fn next(&mut self) -> Option<Link> {
         loop {
             tokio::select! {
@@ -234,7 +217,6 @@ impl<'a> Gate<'a> {
                     Ok((socket, _)) => {
                         self.pending.spawn(greet(socket, self.secret.clone()));
                     }
-                    // 文件描述符暂时耗尽等情况，稍后重试。
                     Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
                 },
                 Some(result) = self.pending.join_next() => match result {
@@ -246,7 +228,6 @@ impl<'a> Gate<'a> {
         }
     }
 
-    /// 收集属于本次会话且用途为 `detail` 的连接。
     async fn collect(&mut self, count: usize, detail: &str) -> Result<Vec<Link>> {
         let mut links = vec![];
         let end = Instant::now() + PATIENCE;
@@ -260,9 +241,6 @@ impl<'a> Gate<'a> {
     }
 }
 
-// ---- 收发 ----
-
-/// 多个连接共用的限速器。允许少量追赶，以抵消定时器的误差。
 struct Pace {
     rate: f64,
     next: tokio::sync::Mutex<Instant>,
@@ -280,7 +258,6 @@ impl Pace {
     }
 }
 
-/// 持续发送，直到返回值被丢弃。内容为随机数，避免链路上的压缩使结果偏高。
 fn pump(links: Vec<Link>, limit: Option<f64>) -> Result<JoinSet<()>> {
     let rate = limit.map(|mbps| mbps * 1e6 / 8.);
     let size = rate.map_or(131072, |r| ((r / 50.) as usize).clamp(1024, 131072));
@@ -325,7 +302,6 @@ impl Sample {
     }
 }
 
-/// 接收并逐秒统计。
 struct Drain {
     count: Arc<AtomicU64>,
     readers: JoinSet<()>,
@@ -358,7 +334,6 @@ impl Drain {
         }
     }
 
-    /// 下一秒的数据。任一连接提前断开即视为失败。
     async fn next(&mut self) -> Result<Sample> {
         tokio::select! {
             _ = self.ticker.tick() => (),
@@ -374,9 +349,6 @@ impl Drain {
     }
 }
 
-// ---- 统计 ----
-
-/// 一个方向的结果。平均、最低和最高值不含第一秒，此时 TCP 仍在提速。
 #[derive(Debug, PartialEq)]
 pub struct Speed {
     pub average: f64,
@@ -403,7 +375,6 @@ pub fn speed(samples: &[Sample]) -> Option<Speed> {
     })
 }
 
-/// 总量及其来源。
 fn total(
     used: Option<f64>,
     available: f64,
@@ -419,26 +390,21 @@ fn total(
     }
 }
 
-/// 测试期间除测试外的流量与测试前相比是否明显变化。
-/// 网卡计数含报文头，约多出 5%，因此以测试速度的 10% 为容差。
 fn shifted(before: f64, during: f64, tested: f64) -> bool {
     (during - before).abs() > tested * 0.1 + 1.
 }
 
-/// 与对端通信所用的网卡。
 pub struct Nic {
     ip: IpAddr,
     name: String,
 }
 
 pub struct Snapshot {
-    /// 依次为接收、发送的字节数。
     counts: [u64; 2],
     at: Instant,
 }
 
 impl Snapshot {
-    /// 到 `later` 为止的平均速率；计数器重置时没有结果。
     fn rate(&self, later: &Self, index: usize) -> Option<f64> {
         let bytes = later.counts[index].checked_sub(self.counts[index])?;
         let seconds = (later.at - self.at).as_secs_f64();
@@ -457,7 +423,6 @@ impl Nic {
         })
     }
 
-    /// 按路由选择访问 `target` 时使用的网卡，不发送任何报文。
     pub async fn towards(target: IpAddr) -> Option<Self> {
         let any: IpAddr = if target.is_ipv4() {
             Ipv4Addr::UNSPECIFIED.into()
@@ -478,7 +443,6 @@ impl Nic {
         })
     }
 
-    /// 测试前的现有流量，依次为接收、发送。
     pub async fn used(&self) -> [Option<f64>; 2] {
         let before = self.read().await;
         tokio::time::sleep(Duration::from_secs(BASELINE)).await;
@@ -490,13 +454,10 @@ impl Nic {
     }
 }
 
-/// 两个方向的名称，以及对应的网卡计数下标（上行为发送）。
 pub const DIRECTIONS: [(&str, usize); 2] = [("上行", 1), ("下行", 0)];
 
-/// 一个方向的测量，供生成结果表格。
 pub struct Measured {
     pub speed: Speed,
-    /// 测试期间扣除测试流量后的其他流量。
     pub background: Option<f64>,
 }
 
@@ -521,10 +482,8 @@ impl Measured {
 
 pub struct Context<'a> {
     pub nic: Option<&'a Nic>,
-    /// 本机和对端测试前的流量，依次为接收、发送。
     pub used: [Option<f64>; 2],
     pub peer: [Option<f64>; 2],
-    /// 用户填写的上行、下行总带宽。
     pub given: [Option<f64>; 2],
     pub limit: Option<f64>,
     pub peer_known: bool,
@@ -575,7 +534,6 @@ pub async fn report(task: &Task, context: Context<'_>, measured: [Measured; 2]) 
         rows.push(json!({
             "direction": name, "used": known(used), "available": available,
             "total": all, "source": source, "min": m.speed.min, "max": m.speed.max,
-            // 对端的接收对应本机的发送。
             "peer_used": known(context.peer[1 - index]),
             "megabytes": m.speed.bytes as f64 / 1e6, "seconds": m.speed.seconds,
             "message": message,
@@ -604,7 +562,6 @@ pub async fn report(task: &Task, context: Context<'_>, measured: [Measured; 2]) 
     output
 }
 
-/// 每秒一条日志和进度，`done` 为此前已完成的秒数。
 pub struct Meter<'a> {
     pub task: &'a Task,
     pub direction: &'a str,
@@ -630,8 +587,6 @@ impl Meter<'_> {
             .await;
     }
 }
-
-// ---- 监听端 ----
 
 pub async fn listen(task: &Task, v: &Value) -> Result {
     let port = integer(v, "port", 0, 65535, 15201)? as u16;
@@ -666,7 +621,6 @@ pub async fn listen(task: &Task, v: &Value) -> Result {
             ),
         )
         .await;
-    // 配对码不写入日志，只通过进度显示。它一次有效，且监听结束后作废。
     task.ctx
         .progress(
             Some(0),
@@ -690,7 +644,6 @@ pub async fn listen(task: &Task, v: &Value) -> Result {
             return Err(failed("连续 5 次配对失败，已关闭监听"));
         }
     };
-    // 从此处起原配对码作废，只接受由本次会话派生的密钥。
     let mut gate = Gate::new(&listener, control.session.clone());
     let peer = control.stream.get_ref().peer_addr().map_err(broken)?.ip();
     let local = control.stream.get_ref().local_addr().map_err(broken)?.ip();
@@ -711,7 +664,6 @@ pub async fn listen(task: &Task, v: &Value) -> Result {
     send(&mut control.stream, json!({"used":used})).await?;
 
     let all = 2 * seconds;
-    // 对端的上行，由本机接收。
     let mut drain = Drain::new(gate.collect(streams, "up").await?);
     let meter = Meter {
         task,
@@ -752,8 +704,6 @@ pub async fn listen(task: &Task, v: &Value) -> Result {
         item("监听端口", format!("{port}（已关闭）")),
     ]}))
 }
-
-// ---- 发起端 ----
 
 pub struct Plan {
     pub seconds: u64,
@@ -926,19 +876,16 @@ mod tests {
             bytes: (mbps * 1e6 / 8.) as u64,
             seconds: 1.,
         };
-        // 第一秒不计入平均、最低和最高，但计入传输总量。
         let s = speed(&[sample(8.), sample(80.), sample(120.)]);
         let s = s.unwrap_or_else(|| unreachable!());
         assert_eq!((s.average, s.min, s.max), (100., 80., 120.));
         assert_eq!((s.bytes, s.seconds), (26_000_000, 3.));
-        // 样本太少时全部计入。
         assert_eq!(speed(&[sample(8.)]).map(|s| s.average), Some(8.));
         assert_eq!(speed(&[]), None);
     }
 
     #[test]
     fn three_numbers() {
-        // 用户填写优先于网卡速率，都没有时为估算。
         assert_eq!(
             total(Some(30.), 60., Some(100.), Some(1000.)),
             (100., "用户填写")
@@ -964,10 +911,8 @@ mod tests {
             bytes: 12_500_000,
             seconds: 1.,
         }; 4];
-        // 网卡共发送 150 Mbit/s，其中测试占 100。
         let m = Measured::new(&samples, Some((snap(0, 0), snap(75_000_000, 4))), 1)?;
         assert_eq!(m.background, Some(50.));
-        // 计数器重置后没有结果，而不是错误的数值。
         let m = Measured::new(&samples, Some((snap(10, 0), snap(5, 4))), 1)?;
         assert_eq!(m.background, None);
         Ok(())

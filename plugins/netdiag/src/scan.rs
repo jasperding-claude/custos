@@ -1,4 +1,3 @@
-//! 网段、端口范围、限速器，以及单次 TCP 和 ICMP 探测。
 use super::*;
 use std::{
     collections::HashMap,
@@ -37,7 +36,6 @@ impl Net {
         self.prefix <= other.prefix && self.contains(other.base.into())
     }
 
-    /// 可用主机地址，除 /31、/32 外不含网络地址和广播地址。
     pub fn hosts(self) -> impl Iterator<Item = Ipv4Addr> {
         let last = self.base | !mask(self.prefix);
         let skip = u32::from(self.prefix < 31);
@@ -49,7 +47,6 @@ impl Net {
         if self.prefix < 31 { all - 2 } else { all }
     }
 
-    /// 拆分为 /24；本身不大于 /24 时返回自身。
     pub fn blocks(self) -> impl Iterator<Item = Self> {
         let count = 1u32 << 24u8.saturating_sub(self.prefix);
         let prefix = self.prefix.max(24);
@@ -72,7 +69,6 @@ impl std::fmt::Display for Net {
 
 impl std::str::FromStr for Net {
     type Err = ();
-    // 只接受规范的 IPv4，IPv6 及映射地址一律拒绝，避免绕过范围检查。
     fn from_str(s: &str) -> std::result::Result<Self, ()> {
         let (ip, prefix) = match s.trim().split_once('/') {
             Some((ip, p)) => (ip, p.parse().ok().filter(|p| *p <= 32).ok_or(())?),
@@ -85,14 +81,10 @@ impl std::str::FromStr for Net {
 #[derive(Debug, PartialEq)]
 pub enum Scope {
     Allowed,
-    /// 公网地址，须由用户显式开启。
     Public,
-    /// 组播、保留及本网络地址，任何情况下都不探测。
     Forbidden,
 }
 
-/// `routes` 为本机路由表中的网段。前缀小于 8 的视为默认路由的变体
-/// （VPN 常以 0.0.0.0/1 覆盖默认路由），不能据此放行公网。
 pub fn scope(net: Net, routes: &[Net]) -> Scope {
     let any = |list: &[(u8, u8, u8)]| {
         list.iter()
@@ -122,7 +114,6 @@ pub fn scope(net: Net, routes: &[Net]) -> Scope {
     }
 }
 
-/// 运维常用端口。名称只依据端口号推测。
 pub const SERVICES: &[(u16, &str)] = &[
     (21, "FTP"),
     (22, "SSH"),
@@ -180,7 +171,6 @@ pub fn service(port: u16) -> Option<&'static str> {
         .map(|(_, name)| *name)
 }
 
-/// 解析 `22,80,8000-8100`，去重并排序。
 pub fn ports(text: &str) -> Option<Vec<u16>> {
     let mut seen = std::collections::BTreeSet::new();
     for part in text.split([',', '，', ' ']).filter(|s| !s.is_empty()) {
@@ -194,7 +184,6 @@ pub fn ports(text: &str) -> Option<Vec<u16>> {
     (!seen.is_empty()).then(|| seen.into_iter().collect())
 }
 
-/// 所有探测共用的限速器，均匀放行。
 pub struct Limiter {
     step: Duration,
     next: tokio::sync::Mutex<Instant>,
@@ -225,12 +214,10 @@ pub enum Reply {
     Refused,
     Silent,
     Unreachable,
-    /// 本机原因导致无法探测，不代表端口关闭。
     Failed,
 }
 
 impl Reply {
-    /// 对端有明确回应，无论端口是否开放。
     pub fn alive(self) -> bool {
         matches!(self, Self::Open(_) | Self::Refused)
     }
@@ -245,7 +232,6 @@ impl Reply {
         }
     }
 
-    /// 单次探测的日志级别：关闭与无响应在批量扫描中属于正常情况。
     pub fn level(self) -> LogLevel {
         match self {
             Self::Open(_) => LogLevel::Info,
@@ -255,7 +241,6 @@ impl Reply {
     }
 }
 
-/// 建立普通 TCP 连接，成功后立即关闭，不收发数据。
 pub async fn connect(limiter: &Limiter, ip: Ipv4Addr, port: u16, limit: Duration) -> Reply {
     for attempt in 0..20 {
         limiter.acquire().await;
@@ -271,7 +256,6 @@ pub async fn connect(limiter: &Limiter, ip: Ipv4Addr, port: u16, limit: Duration
                     "拒绝连接" => Reply::Refused,
                     "连接超时" => Reply::Silent,
                     "无路由或网络不可达" => Reply::Unreachable,
-                    // 对端重置等情况说明有主机响应，但端口不可用。
                     _ if e.kind() == io::ErrorKind::ConnectionReset => Reply::Refused,
                     _ => Reply::Failed,
                 };
@@ -297,7 +281,6 @@ fn echo(sequence: u16) -> [u8; 16] {
     packet
 }
 
-// Linux 只返回 ICMP 部分，macOS 会带上 IP 头。
 fn is_echo_reply(packet: &[u8]) -> bool {
     let body = match packet.first() {
         Some(b) if b >> 4 == 4 => packet.get(usize::from(b & 15) * 4..),
@@ -306,8 +289,6 @@ fn is_echo_reply(packet: &[u8]) -> bool {
     body.is_some_and(|b| b.first() == Some(&0) && b.len() >= 8)
 }
 
-/// 用非特权 ICMP 套接字批量发送回显请求，未响应的重发一次。
-/// 每次有结果时调用 `event`。系统不允许此类套接字时返回错误，由调用方降级。
 pub async fn sweep<F: Future<Output = ()>>(
     limiter: &Limiter,
     targets: &[Ipv4Addr],
@@ -331,14 +312,11 @@ pub async fn sweep<F: Future<Output = ()>>(
             .into_iter();
         let mut next = queue.next();
         let mut deadline = Instant::now() + wait;
-        // 固定住许可，收到响应时不丢弃已排到的发送时刻。
         let mut permit = Box::pin(limiter.acquire());
-        // 发送与接收交替进行，避免大量响应积压在套接字缓冲区中丢失。
         while next.is_some() || (Instant::now() < deadline && alive.len() < targets.len()) {
             tokio::select! {
                 _ = &mut permit, if next.is_some() => {
                     if let Some((i, ip)) = next {
-                        // 发送失败等同于没有响应，后续由 TCP 与邻居表补充判断。
                         let _ = socket.send_to(&echo(i as u16), SocketAddr::from((ip, 0))).await;
                         sent.insert(ip, Instant::now());
                     }
@@ -358,7 +336,6 @@ pub async fn sweep<F: Future<Output = ()>>(
                             event(ip, round, ms).await;
                         }
                     }
-                    // Linux 会把 ICMP 差错作为套接字错误返回，不影响其他目标。
                     Err(_) => tokio::time::sleep(Duration::from_millis(1)).await,
                 },
                 _ = sleep_until(deadline), if next.is_none() => break,

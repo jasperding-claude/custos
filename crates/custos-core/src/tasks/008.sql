@@ -4,7 +4,6 @@ CREATE TABLE schedules(
     plugin TEXT NOT NULL,
     action TEXT NOT NULL,
     connection_id INTEGER,
-    -- 连接删除后仍可显示原名称。
     connection_name TEXT,
     input TEXT NOT NULL,
     cron TEXT NOT NULL,
@@ -13,7 +12,6 @@ CREATE TABLE schedules(
     catch_up INTEGER NOT NULL,
     keep_count INTEGER,
     keep_days INTEGER,
-    -- 仅在已启用且没有问题时有值。
     next_at INTEGER,
     problem TEXT,
     failures INTEGER NOT NULL DEFAULT 0,
@@ -22,21 +20,18 @@ CREATE TABLE schedules(
     updated_at INTEGER NOT NULL
 );
 CREATE INDEX schedules_due ON schedules(next_at) WHERE next_at IS NOT NULL;
--- 计划删除后历史仍保留，因此不设外键。
 CREATE TABLE schedule_runs(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     schedule_id INTEGER NOT NULL,
     kind TEXT NOT NULL CHECK(kind IN ('scheduled','catch_up','manual')),
     outcome TEXT NOT NULL CHECK(outcome IN ('started','skipped','missed','blocked')),
     scheduled_at INTEGER NOT NULL,
-    -- 合并记录错过的多次时，为其中最后一次。
     until_at INTEGER,
     created_at INTEGER NOT NULL,
     task_id INTEGER,
     detail TEXT
 );
 CREATE INDEX schedule_runs_list ON schedule_runs(schedule_id,id);
--- 系统时间回拨后，同一时刻也不会再次触发。错过的除外：时间误调到未来时会记为错过，改回后仍应执行。
 CREATE UNIQUE INDEX schedule_runs_once ON schedule_runs(schedule_id,scheduled_at)
     WHERE kind<>'manual' AND outcome<>'missed';
 ALTER TABLE tasks ADD COLUMN schedule_id INTEGER;

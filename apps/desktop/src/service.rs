@@ -1,4 +1,3 @@
-//! 发现、启动和停止 custosd，并转发对其接口的访问。令牌只存在于本模块。
 mod download;
 use crate::install;
 use futures_util::{Stream, StreamExt};
@@ -15,7 +14,6 @@ use std::{
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// 面向用户的错误。`log` 为可供查看的日志路径。
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct Failure {
     pub code: &'static str,
@@ -37,9 +35,7 @@ pub type Result<T> = std::result::Result<T, Failure>;
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct Status {
     pub running: bool,
-    /// 正在运行的服务版本。
     pub version: Option<String>,
-    /// 随 App 分发的版本，与上者不同时应提示重启服务。
     pub expected: &'static str,
 }
 
@@ -58,11 +54,9 @@ struct Endpoint {
 
 pub struct Service {
     data: PathBuf,
-    /// 随 App 分发的 custosd 和插件所在目录。
     runtime: PathBuf,
     client: Client,
     endpoint: Mutex<Option<Endpoint>>,
-    // 启动与停止互斥，避免界面重复点击造成交错。
     lifecycle: tokio::sync::Mutex<()>,
     timeout: Duration,
 }
@@ -70,7 +64,6 @@ pub struct Service {
 impl Service {
     pub fn new(data: PathBuf, runtime: PathBuf, timeout: Duration) -> Result<Self> {
         let client = Client::builder()
-            // 多个面板并发加载后只保留一条空闲连接，另有一条活动的事件流。
             .pool_max_idle_per_host(1)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -98,13 +91,10 @@ impl Service {
         *self.endpoint.lock().unwrap_or_else(|e| e.into_inner()) = endpoint;
     }
 
-    /// 读取 runtime.json 并确认服务有效。文件可能是异常退出后残留的，
-    /// 端口也可能已被其他程序占用，因此必须通过健康检查和鉴权。
     async fn discover(&self) -> Option<Endpoint> {
         let bytes = fs::read(self.data.join("runtime.json")).ok()?;
         let runtime: Value = serde_json::from_slice(&bytes).ok()?;
         let port = u16::try_from(runtime["port"].as_u64()?).ok()?;
-        // 先确认对方是 custosd，再出示令牌，避免把令牌交给占用该端口的其他程序。
         let health = self
             .client
             .get(url(port, "health"))
@@ -152,7 +142,6 @@ impl Service {
         }
     }
 
-    /// 复用正在运行的服务，没有时安装随包插件并启动。
     pub async fn start(&self) -> Result<Status> {
         let _guard = self.lifecycle.lock().await;
         self.launch().await?;
@@ -169,8 +158,6 @@ impl Service {
             message,
             log: Some(log.to_string_lossy().into_owned()),
         };
-        // 两个 App 可能同时启动。安装插件、启动服务直到就绪的全过程由文件锁保护，
-        // 后来者等前者完成后直接复用。进程退出时系统自动释放锁。
         let data = self.data.clone();
         let _lock = tokio::task::spawn_blocking(move || -> io::Result<_> {
             custos_platform::private_dir(&data)?;
@@ -215,24 +202,20 @@ impl Service {
                 break;
             }
             if exited.is_none() && !matches!(child.try_wait(), Ok(None)) {
-                // 可能有人从命令行启动了服务，本次因单实例锁退出，稍候再查。
                 exited = Some(Instant::now());
             }
             if exited.is_some_and(|at| at.elapsed() > Duration::from_secs(3)) {
                 return Err(fail("服务启动后立即退出，请查看日志".into()));
             }
             if Instant::now() >= deadline {
-                // 仍可能稍后就绪，保留进程，由用户重试时复用。
                 return Err(fail("服务启动超时，请重试或查看日志".into()));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        // 回收子进程，避免 App 运行期间留下僵尸进程。App 退出不影响服务。
         std::thread::spawn(move || child.wait());
         Ok(())
     }
 
-    /// 正在运行和排队的任务数，最多统计最近 1000 个任务。
     pub async fn active(&self) -> Result<usize> {
         let mut count = 0;
         let mut path = "tasks?limit=100".to_string();
@@ -256,7 +239,6 @@ impl Service {
         Ok(count)
     }
 
-    /// 有未完成的任务且未经确认时拒绝，错误码为 `active_tasks`。
     pub async fn stop(&self, confirmed: bool) -> Result<Status> {
         let _guard = self.lifecycle.lock().await;
         self.halt(confirmed).await?;
@@ -288,7 +270,6 @@ impl Service {
         self.send(&endpoint, Method::POST, "shutdown", None)
             .await
             .map_err(|_| failure("stop_failed", "无法连接服务，停止失败"))?;
-        // 服务清理完成后删除 runtime.json，随后释放单实例锁。
         let deadline = Instant::now() + Duration::from_secs(20);
         while self.data.join("runtime.json").exists() || self.reachable(endpoint.port).await {
             if Instant::now() >= deadline {
@@ -332,7 +313,6 @@ impl Service {
         failure("offline", "服务未运行或无法连接")
     }
 
-    /// 可用的服务地址。端口在服务重启后会变化，连接失败时需要重新发现。
     async fn endpoint(&self) -> Result<Endpoint> {
         match self.cached() {
             Some(endpoint) => Ok(endpoint),
@@ -340,7 +320,6 @@ impl Service {
         }
     }
 
-    /// 转发一次接口请求。只转发，不会启动服务。
     pub async fn request(
         &self,
         method: &str,
@@ -351,7 +330,6 @@ impl Service {
             "GET" => Method::GET,
             "POST" => Method::POST,
             "PUT" => Method::PUT,
-            // 目前只有修改备份的备注与锁定使用。
             "PATCH" if path.starts_with("backups/") => Method::PATCH,
             "DELETE" => Method::DELETE,
             _ => return Err(failure("invalid_request", "不支持的请求方法")),
@@ -360,7 +338,6 @@ impl Service {
         let endpoint = self.endpoint().await?;
         let response = match self.send(&endpoint, method, path, body).await {
             Ok(response) => response,
-            // 请求可能已被执行，因此不自动重发，只丢弃失效的地址。
             Err(_) => {
                 self.cache(None);
                 return Err(Self::offline());
@@ -372,7 +349,6 @@ impl Service {
         })
     }
 
-    /// 打开事件流，返回状态码和字节流。丢弃返回值即断开连接。
     pub async fn events(
         &self,
         last: Option<&str>,
@@ -408,20 +384,16 @@ fn url(port: u16, path: &str) -> String {
 fn bearer(token: &str) -> reqwest::header::HeaderValue {
     let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
         .unwrap_or(reqwest::header::HeaderValue::from_static(""));
-    // 避免出现在 Debug 输出中。
     value.set_sensitive(true);
     value
 }
 
-/// 只接受由字母、数字和少量符号组成的相对路径，从根本上排除 `..`、编码绕过、
-/// 反斜杠、绝对地址和控制字符。停止服务与事件流有专门的入口，不能经此访问。
 fn check(path: &str) -> Result<()> {
     let (route, query) = path.split_once('?').unwrap_or((path, ""));
     let plain = |s: &str, extra: &[u8]| {
         s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || extra.contains(&b))
     };
-    // 通用转发会把响应全部读入内存，备份下载须等专用流式通道。
     if matches!(
         route.split('/').collect::<Vec<_>>().as_slice(),
         ["backups", _, "files", _]
@@ -429,7 +401,6 @@ fn check(path: &str) -> Result<()> {
         return Err(failure("invalid_request", "不允许的接口路径"));
     }
     let first = route.split('/').next().unwrap_or_default();
-    // 插件和视图编号允许内部的点，但绝不允许点路径段。
     let valid = |id: &str| {
         id.starts_with(|c: char| c.is_ascii_lowercase()) && !id.ends_with('.') && plain(id, b".")
     };
@@ -518,7 +489,6 @@ mod tests {
         }));
         let secret = "test-secret-for-rotation";
         let body = serde_json::json!({"secrets":{"password":secret}}).to_string();
-        // 读完请求后断开，不返回响应，触发真实转发错误。
         let receive = async {
             let (mut socket, _) = listener.accept().await?;
             let mut bytes = Vec::new();

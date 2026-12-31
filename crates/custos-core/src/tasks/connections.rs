@@ -17,10 +17,8 @@ pub struct SavedConnection {
     pub version: i64,
     pub config: Value,
     pub secrets: Vec<String>,
-    /// 改密任务未结束或结果待确认时有值。
     pub rotation_task: Option<i64>,
     pub rotation_active: bool,
-    /// 最近一次测试。连接修改后，旧的测试结果不再有效。
     pub last_test: Option<LastTest>,
 }
 
@@ -34,7 +32,6 @@ pub struct LastTest {
 
 pub struct ConnectionInput {
     pub metrics_enabled: Option<bool>,
-    /// 仅测试未保存的连接时可省略。
     pub environment: Option<String>,
     pub name: String,
     pub config: Value,
@@ -97,7 +94,6 @@ impl ConnectionSchema {
             }
             config.insert(k.clone(), Value::String(v.expose().clone()));
         }
-        // 只保留规则和清单中的字段名，不把实例或未知属性名拼进错误。
         let result = self.validator.validate(&merged).map_err(|e| {
             let mut path = e.instance_path().to_string();
             if path.is_empty()
@@ -236,7 +232,7 @@ impl Snapshot {
     pub async fn read(db: &mut SqliteConnection, id: i64) -> Result<Self> {
         let mut tx = db.begin().await?;
         let data = summary(
-            sqlx::query(&format!("{SELECT} WHERE c.id=?"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT} WHERE c.id=?")))
                 .bind(id)
                 .fetch_optional(&mut *tx)
                 .await?
@@ -313,7 +309,6 @@ impl Snapshot {
                 match t.credential_test.as_deref() {
                     Some("current") => (),
                     Some("staged") => {
-                        // 不解密另一份被替换的密码，避免其中一份损坏时无法试用另一份。
                         if snapshot.staged.is_empty() {
                             return Err(TaskError::Cipher);
                         }
@@ -347,7 +342,7 @@ impl Snapshot {
 
 impl TaskEngine {
     pub async fn connections(&self) -> Result<Vec<SavedConnection>> {
-        sqlx::query(&format!("{SELECT} ORDER BY c.id"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT} ORDER BY c.id")))
             .fetch_all(&self.readers)
             .await?
             .into_iter()
@@ -356,7 +351,7 @@ impl TaskEngine {
     }
     pub async fn connection(&self, id: i64) -> Result<SavedConnection> {
         summary(
-            sqlx::query(&format!("{SELECT} WHERE c.id=?"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT} WHERE c.id=?")))
                 .bind(id)
                 .fetch_optional(&self.readers)
                 .await?
@@ -507,40 +502,83 @@ impl TaskEngine {
     }
 }
 
+async fn save_connection(
+    db: &mut SqliteConnection,
+    existing: Option<SavedConnection>,
+    data: Box<Credentials>,
+    plugin: String,
+    environment: &str,
+    metrics_enabled: Option<bool>,
+    key: Option<Arc<MasterKey>>,
+) -> Result<i64> {
+    let taken: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM connections WHERE name=? AND id IS NOT ?)")
+            .bind(&data.name)
+            .bind(data.id)
+            .fetch_one(&mut *db)
+            .await?;
+    if taken {
+        return Err(TaskError::ConnectionExists);
+    }
+    let id = if let Some(c) = existing {
+        sqlx::query(
+                        "UPDATE connections SET name=?,config=?,environment=?,metrics_enabled=COALESCE(?,metrics_enabled),version=version+1 WHERE id=?",
+                    )
+                    .bind(data.name)
+                    .bind(data.config.to_string())
+                    .bind(environment)
+                    .bind(metrics_enabled)
+                    .bind(c.id)
+                    .execute(&mut *db)
+                    .await?;
+        sqlx::query("DELETE FROM connection_secrets WHERE connection_id=?")
+            .bind(c.id)
+            .execute(&mut *db)
+            .await?;
+        c.id
+    } else {
+        sqlx::query(
+                        "INSERT INTO connections(name,plugin,config,environment,version,metrics_enabled) VALUES(?,?,?,?,1,?)",
+                    )
+                    .bind(data.name)
+                    .bind(plugin)
+                    .bind(data.config.to_string())
+                    .bind(environment)
+                    .bind(metrics_enabled.unwrap_or(true))
+                    .execute(&mut *db)
+                    .await?
+                    .last_insert_rowid()
+    };
+    if let Some(key) = key {
+        let account: String = sqlx::query_scalar("SELECT account FROM master_keys WHERE version=1")
+            .fetch_one(&mut *db)
+            .await?;
+        sqlx::query("UPDATE master_keys SET verifier=? WHERE version=1 AND verifier IS NULL")
+            .bind(crypto::verifier(&key, &account))
+            .execute(&mut *db)
+            .await?;
+        for (field, value) in data.secrets {
+            let (nonce, bytes) = crypto::encrypt(&key, id, &field, &value)?;
+            sqlx::query(
+                "INSERT INTO connection_secrets(connection_id,field,key_version,nonce,ciphertext)
+                             VALUES(?,?,?,?,?)",
+            )
+            .bind(id)
+            .bind(field)
+            .bind(crypto::VERSION)
+            .bind(nonce.to_vec())
+            .bind(bytes)
+            .execute(&mut *db)
+            .await?;
+        }
+    }
+    Ok(id)
+}
+
 impl Store {
     pub async fn edit(&mut self, change: Edit) -> Result<SavedConnection> {
         let mut tx = self.db.begin().await?;
-        let (target, event) = match &change {
-            Edit::Resolve { id, version, .. } => (Some((*id, *version)), "credential.resolved"),
-            Edit::Delete { i, version } => (Some((*i, *version)), "connection.deleted"),
-            Edit::Save {
-                version: Some(version),
-                data,
-                ..
-            } => (
-                Some((data.id.ok_or(TaskError::ConnectionMissing)?, *version)),
-                "connection.updated",
-            ),
-            Edit::Save { version: None, .. } => (None, "connection.created"),
-        };
-        let existing = if let Some((i, version)) = target {
-            let c = summary(
-                sqlx::query(&format!("{SELECT} WHERE c.id=?"))
-                    .bind(i)
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .ok_or(TaskError::ConnectionMissing)?,
-            )?;
-            if c.version != version {
-                return Err(TaskError::ConnectionConflict);
-            }
-            if c.rotation_task.is_some() && !matches!(change, Edit::Resolve { .. }) {
-                return Err(TaskError::Pending);
-            }
-            Some(c)
-        } else {
-            None
-        };
+        let (existing, event) = check_edit(&mut tx, &change).await?;
         let (result, fields) = match change {
             Edit::Resolve { id, staged, .. } => {
                 idle(&mut tx, id).await?;
@@ -563,7 +601,7 @@ impl Store {
                 choose(&mut tx, id, staged).await?;
                 (
                     summary(
-                        sqlx::query(&format!("{SELECT} WHERE c.id=?"))
+                        sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT} WHERE c.id=?")))
                             .bind(id)
                             .fetch_one(&mut *tx)
                             .await?,
@@ -585,7 +623,6 @@ impl Store {
                 if !tasks.is_empty() || !presets.is_empty() {
                     return Err(TaskError::Referenced { tasks, presets });
                 }
-                // 使用它的计划停止执行，等待用户重新选择。
                 sqlx::query(
                     "UPDATE schedules SET connection_name=(SELECT name FROM connections WHERE id=?1),
                      problem=CASE WHEN enabled THEN 'connection_missing' ELSE problem END,next_at=NULL WHERE connection_id=?1",
@@ -608,74 +645,19 @@ impl Store {
                 fields,
                 ..
             } => {
-                let taken: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM connections WHERE name=? AND id IS NOT ?)",
+                let id = save_connection(
+                    &mut tx,
+                    existing,
+                    data,
+                    plugin,
+                    environment,
+                    metrics_enabled,
+                    key,
                 )
-                .bind(&data.name)
-                .bind(data.id)
-                .fetch_one(&mut *tx)
                 .await?;
-                if taken {
-                    return Err(TaskError::ConnectionExists);
-                }
-                let id = if let Some(c) = existing {
-                    sqlx::query(
-                        "UPDATE connections SET name=?,config=?,environment=?,metrics_enabled=COALESCE(?,metrics_enabled),version=version+1 WHERE id=?",
-                    )
-                    .bind(data.name)
-                    .bind(data.config.to_string())
-                    .bind(environment)
-                    .bind(metrics_enabled)
-                    .bind(c.id)
-                    .execute(&mut *tx)
-                    .await?;
-                    sqlx::query("DELETE FROM connection_secrets WHERE connection_id=?")
-                        .bind(c.id)
-                        .execute(&mut *tx)
-                        .await?;
-                    c.id
-                } else {
-                    sqlx::query(
-                        "INSERT INTO connections(name,plugin,config,environment,version,metrics_enabled) VALUES(?,?,?,?,1,?)",
-                    )
-                    .bind(data.name)
-                    .bind(plugin)
-                    .bind(data.config.to_string())
-                    .bind(environment)
-                    .bind(metrics_enabled.unwrap_or(true))
-                    .execute(&mut *tx)
-                    .await?
-                    .last_insert_rowid()
-                };
-                if let Some(key) = key {
-                    let account: String =
-                        sqlx::query_scalar("SELECT account FROM master_keys WHERE version=1")
-                            .fetch_one(&mut *tx)
-                            .await?;
-                    sqlx::query(
-                        "UPDATE master_keys SET verifier=? WHERE version=1 AND verifier IS NULL",
-                    )
-                    .bind(crypto::verifier(&key, &account))
-                    .execute(&mut *tx)
-                    .await?;
-                    for (field, value) in data.secrets {
-                        let (nonce, bytes) = crypto::encrypt(&key, id, &field, &value)?;
-                        sqlx::query(
-                            "INSERT INTO connection_secrets(connection_id,field,key_version,nonce,ciphertext)
-                             VALUES(?,?,?,?,?)",
-                        )
-                        .bind(id)
-                        .bind(field)
-                        .bind(crypto::VERSION)
-                        .bind(nonce.to_vec())
-                        .bind(bytes)
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                }
                 (
                     summary(
-                        sqlx::query(&format!("{SELECT} WHERE c.id=?"))
+                        sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT} WHERE c.id=?")))
                             .bind(id)
                             .fetch_one(&mut *tx)
                             .await?,
@@ -732,7 +714,6 @@ async fn idle(db: &mut SqliteConnection, id: i64) -> Result<()> {
 }
 
 impl Credential {
-    // 和入队共用写事务，不能仅凭接口入口读取的快照判断。
     pub(super) async fn check(
         &self,
         db: &mut SqliteConnection,
@@ -919,7 +900,6 @@ pub(super) async fn choose(db: &mut SqliteConnection, id: i64, staged: bool) -> 
         ..Default::default()
     };
     if staged {
-        // 两表使用相同的连接编号、字段名和密钥版本，直接移动密文。
         let fields:Vec<String>=sqlx::query_scalar(
             "INSERT OR REPLACE INTO connection_secrets(connection_id,field,key_version,nonce,ciphertext)
              SELECT connection_id,field,key_version,nonce,ciphertext FROM staged_secrets WHERE connection_id=? RETURNING field"
@@ -943,4 +923,43 @@ pub(super) async fn choose(db: &mut SqliteConnection, id: i64, staged: bool) -> 
         )
         .await?;
     Ok(())
+}
+
+async fn check_edit(
+    tx: &mut SqliteConnection,
+    change: &Edit,
+) -> Result<(Option<SavedConnection>, &'static str)> {
+    let (target, event) = match change {
+        Edit::Resolve { id, version, .. } => (Some((*id, *version)), "credential.resolved"),
+        Edit::Delete { i, version } => (Some((*i, *version)), "connection.deleted"),
+        Edit::Save {
+            version: Some(version),
+            data,
+            ..
+        } => (
+            Some((data.id.ok_or(TaskError::ConnectionMissing)?, *version)),
+            "connection.updated",
+        ),
+        Edit::Save { version: None, .. } => (None, "connection.created"),
+    };
+    let existing = if let Some((i, version)) = target {
+        let c = summary(
+            sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT} WHERE c.id=?")))
+                .bind(i)
+                .fetch_optional(tx)
+                .await?
+                .ok_or(TaskError::ConnectionMissing)?,
+        )?;
+        if c.version != version {
+            return Err(TaskError::ConnectionConflict);
+        }
+        if c.rotation_task.is_some() && !matches!(change, Edit::Resolve { .. }) {
+            return Err(TaskError::Pending);
+        }
+        Some(c)
+    } else {
+        None
+    };
+
+    Ok((existing, event))
 }

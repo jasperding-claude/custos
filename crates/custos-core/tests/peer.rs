@@ -1,4 +1,3 @@
-//! 同一测试程序以 plugin 文件名启动时模拟协议对端，无需脚本解释器。
 mod common;
 use common::*;
 use custos_core::{Error, Event, PluginHost, Timeouts};
@@ -51,29 +50,7 @@ fn peer(exe: &Path) -> Result {
             }
             Some("action.invoke") => match name {
                 "leaky" => {
-                    let secret = &params["connection"]["secrets"]["password"];
-                    let raw = secret.as_str().ok_or("missing secret")?;
-                    let task = &params["task_id"];
-                    writeln!(io::stderr(), "{raw}")?;
-                    println!(
-                        "{}",
-                        json!({"jsonrpc":"2.0","method":"task.log","params":{"task_id":task,"level":"info","message":format!("log {raw}")}})
-                    );
-                    println!(
-                        "{}",
-                        json!({"jsonrpc":"2.0","method":"task.progress","params":{"task_id":task,"percent":42,"message":format!("progress {secret}")}})
-                    );
-                    if params["input"]["mode"] == "fail" {
-                        println!(
-                            "{}",
-                            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32003,"message":raw,"data":[secret]}})
-                        );
-                    } else {
-                        println!(
-                            "{}",
-                            json!({"jsonrpc":"2.0","id":id,"result":{"output":[{raw:[secret,"短短短短短"]}]}})
-                        );
-                    }
+                    leak_credentials(params, id)?;
                 }
                 n if n.starts_with("storage_") => println!(
                     "{}",
@@ -117,7 +94,6 @@ fn peer(exe: &Path) -> Result {
                         json!({"jsonrpc":"2.0","method":"task.log","params":{"task_id":params["task_id"],"level":"info","message":"ready"}})
                     );
                     if matches!(name, "blocked" | "also_blocked" | "third_blocked") {
-                        // 确认大请求已开始写入，再停止读取。
                         input.read_exact(&mut [0])?;
                         println!(
                             "{}",
@@ -205,7 +181,6 @@ async fn fill_pipe(
 }
 
 async fn check_initialize_timeout(root: &Path, exe: &Path) -> Result {
-    // 先以空输入运行同一文件，让首次安全扫描在短时限之外完成。
     let status = tokio::process::Command::new(exe)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
@@ -235,72 +210,14 @@ async fn check_initialize_timeout(root: &Path, exe: &Path) -> Result {
 }
 
 async fn check(host: Arc<PluginHost>) -> Result {
-    assert!(host.load_errors().is_empty(), "{:?}", host.load_errors());
-    let (a, b) = tokio::join!(invoke(&host, ID, "a"), invoke(&host, ID, "b"));
-    assert_eq!(a?, b?);
-    assert!(matches!(
-        invoke(&host, "partial", "bad").await,
-        Err(Error::Exited)
-    ));
-    for name in ["invalid", "oversize"] {
-        assert!(matches!(
-            invoke(&host, name, "bad").await,
-            Err(Error::Protocol)
-        ));
-    }
-    assert!(matches!(
-        invoke(&host, "mismatch", "m").await,
-        Err(Error::Mismatch)
-    ));
-    let success = ready(&host, "cancel_success").await?;
-    host.cancel("cancel_success", "wait").await?;
-    assert_eq!(success.await??, true);
-    while host.stderr("cancel_success") != Some(vec![0xff; 65536]) {
-        tokio::task::yield_now().await;
-    }
-    let wait = ready(&host, "blocked").await?;
-    let large = fill_pipe(&host, "blocked").await;
-    host.cancel("blocked", "wait").await?;
-    assert!(matches!(wait.await?, Err(Error::CancelTimeout)));
-    assert!(matches!(large.await?, Err(Error::CancelTimeout)));
-    // 丢弃调用 future 也必须触发取消，超时时同一进程的其他调用一并失败。
-    let abandoned = ready(&host, "blocked").await?;
-    let sibling = fill_pipe(&host, "blocked").await;
-    abandoned.abort();
-    assert!(matches!(sibling.await?, Err(Error::CancelTimeout)));
-    for i in 0..12 {
-        let name = format!("burst{i}");
-        let (tx, mut rx) = mpsc::channel(1);
-        let call = host.invoke(&name, params("burst", "hang_preview", json!({})), tx);
-        let consume = async {
-            for n in 0..500 {
-                tokio::task::yield_now().await;
-                assert!(
-                    matches!(rx.recv().await,Some(Event::Log(log)) if log.message==n.to_string())
-                );
-            }
-        };
-        let (answer, ()) = tokio::join!(call, consume);
-        assert_eq!(answer?.output, true);
-    }
-    let (tx, rx) = mpsc::channel(1);
-    let h = host.clone();
-    let unread = tokio::spawn(async move {
-        h.invoke("unread", params("full", "hang_preview", json!({})), tx)
-            .await
-    });
-    while rx.is_empty() {
-        tokio::task::yield_now().await;
-    }
-    host.cancel("unread", "full").await?;
-    assert!(matches!(unread.await?, Err(Error::CancelTimeout)));
-    drop(rx);
+    protocol_errors(&host).await?;
+    cancellation(&host).await?;
+    backpressure(&host).await?;
     let finish = ready(&host, "finish").await?;
     let mut tasks = Vec::new();
     for plugin in ["blocked", "also_blocked", "third_blocked"] {
         tasks.push((ready(&host, plugin).await?, fill_pipe(&host, plugin).await));
     }
-    // 在所有进程就绪后计时，仍须快于串行关闭三个阻塞进程的 750 ms。
     timeout(Duration::from_millis(650), host.shutdown()).await?;
     assert_eq!(finish.await??, true);
     for (wait, large) in tasks {
@@ -368,7 +285,6 @@ action="test_connection"
                 check_initialize_timeout(isolated.path(), &timeout_exe),
             )
             .await??;
-            // 多个独立入口依次首次启动，复制安装时可能逐个扫描。
             timeout(Duration::from_secs(120), async {
                 let host = Arc::new(load(root.path()).await?);
                 for name in ["storage_a", "storage_b"] {
@@ -484,5 +400,107 @@ async fn check_views(root: &Path) -> Result {
     assert!(engine.list(None, 10).await?.is_empty());
     assert_eq!(engine.max_event_id().await?, 0);
     engine.shutdown().await?;
+    Ok(())
+}
+
+async fn backpressure(host: &Arc<PluginHost>) -> Result {
+    for i in 0..12 {
+        let name = format!("burst{i}");
+        let (tx, mut rx) = mpsc::channel(1);
+        let call = host.invoke(&name, params("burst", "hang_preview", json!({})), tx);
+        let consume = async {
+            for n in 0..500 {
+                tokio::task::yield_now().await;
+                assert!(
+                    matches!(rx.recv().await,Some(Event::Log(log)) if log.message==n.to_string())
+                );
+            }
+        };
+        let (answer, ()) = tokio::join!(call, consume);
+        assert_eq!(answer?.output, true);
+    }
+    let (tx, rx) = mpsc::channel(1);
+    let h = host.clone();
+    let unread = tokio::spawn(async move {
+        h.invoke("unread", params("full", "hang_preview", json!({})), tx)
+            .await
+    });
+    while rx.is_empty() {
+        tokio::task::yield_now().await;
+    }
+    host.cancel("unread", "full").await?;
+    assert!(matches!(unread.await?, Err(Error::CancelTimeout)));
+    drop(rx);
+
+    Ok(())
+}
+
+async fn cancellation(host: &Arc<PluginHost>) -> Result {
+    let success = ready(host, "cancel_success").await?;
+    host.cancel("cancel_success", "wait").await?;
+    assert_eq!(success.await??, true);
+    while host.stderr("cancel_success") != Some(vec![0xff; 65536]) {
+        tokio::task::yield_now().await;
+    }
+    let wait = ready(host, "blocked").await?;
+    let large = fill_pipe(host, "blocked").await;
+    host.cancel("blocked", "wait").await?;
+    assert!(matches!(wait.await?, Err(Error::CancelTimeout)));
+    assert!(matches!(large.await?, Err(Error::CancelTimeout)));
+    let abandoned = ready(host, "blocked").await?;
+    let sibling = fill_pipe(host, "blocked").await;
+    abandoned.abort();
+    assert!(matches!(sibling.await?, Err(Error::CancelTimeout)));
+
+    Ok(())
+}
+
+async fn protocol_errors(host: &PluginHost) -> Result {
+    assert!(host.load_errors().is_empty(), "{:?}", host.load_errors());
+    let (a, b) = tokio::join!(invoke(host, ID, "a"), invoke(host, ID, "b"));
+    assert_eq!(a?, b?);
+    assert!(matches!(
+        invoke(host, "partial", "bad").await,
+        Err(Error::Exited)
+    ));
+    for name in ["invalid", "oversize"] {
+        assert!(matches!(
+            invoke(host, name, "bad").await,
+            Err(Error::Protocol)
+        ));
+    }
+    assert!(matches!(
+        invoke(host, "mismatch", "m").await,
+        Err(Error::Mismatch)
+    ));
+
+    Ok(())
+}
+
+fn leak_credentials(params: &Value, id: &Value) -> Result {
+    let secret = &params["connection"]["secrets"]["password"];
+    let raw = secret.as_str().ok_or("missing secret")?;
+    let task = &params["task_id"];
+    writeln!(io::stderr(), "{raw}")?;
+    println!(
+        "{}",
+        json!({"jsonrpc":"2.0","method":"task.log","params":{"task_id":task,"level":"info","message":format!("log {raw}")}})
+    );
+    println!(
+        "{}",
+        json!({"jsonrpc":"2.0","method":"task.progress","params":{"task_id":task,"percent":42,"message":format!("progress {secret}")}})
+    );
+    if params["input"]["mode"] == "fail" {
+        println!(
+            "{}",
+            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32003,"message":raw,"data":[secret]}})
+        );
+    } else {
+        println!(
+            "{}",
+            json!({"jsonrpc":"2.0","id":id,"result":{"output":[{raw:[secret,"短短短短短"]}]}})
+        );
+    }
+
     Ok(())
 }

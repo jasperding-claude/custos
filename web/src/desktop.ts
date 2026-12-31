@@ -15,8 +15,7 @@ export const service = {
   start: () => invoke<Status>('service_start'),
   status: () => invoke<Status>('service_status'),
   stop: (confirmed: boolean) => invoke<Status>('service_stop', { confirmed }),
-  restart: (confirmed: boolean) =>
-    invoke<Status>('service_restart', { confirmed }),
+  restart: (confirmed: boolean) => invoke<Status>('service_restart', { confirmed }),
 }
 export function failure(e: unknown): Failure {
   return typeof e === 'object' && e !== null && 'message' in e
@@ -29,7 +28,6 @@ interface Opened {
   body: string
   id: number | null
 }
-// 把 Rust 侧转发的数据块还原为标准的流式响应，重连、续传和去重沿用浏览器端的实现。
 async function events(init?: RequestInit) {
   const signal = init?.signal
   let id: number | null = null,
@@ -56,8 +54,7 @@ async function events(init?: RequestInit) {
   }
   const last = new Headers(init?.headers).get('Last-Event-ID')
   const opened = await invoke<Opened>('open_events', { last, channel })
-  if (opened.status !== 200)
-    return new Response(opened.body, { status: opened.status })
+  if (opened.status !== 200) return new Response(opened.body, { status: opened.status })
   if (!done) id = opened.id
   function abort() {
     if (done) return
@@ -108,7 +105,12 @@ transport.download = async (id, index, signal) => {
   }
   signal.addEventListener('abort', cancel, { once: true })
   try {
-    await invoke('download_backup', { id, index, offset: -new Date().getTimezoneOffset(), cancellation })
+    await invoke('download_backup', {
+      id,
+      index,
+      offset: -new Date().getTimezoneOffset(),
+      cancellation,
+    })
     return '文件已保存，SHA-256 校验通过'
   } catch (e) {
     throw new Error(failure(e).message)

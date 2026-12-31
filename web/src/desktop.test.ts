@@ -71,7 +71,6 @@ it('事件流断开后续传，取消订阅时释放连接', async () => {
   await vi.advanceTimersByTimeAsync(1000)
   const opened = core.invoke.mock.calls.filter((c) => c[0] === 'open_events')
   expect(opened.map((c) => c[1].last)).toEqual([null, '7'])
-  // 正常结束的流不需要关闭，正在使用的流必须关闭。
   expect(core.invoke).not.toHaveBeenCalledWith('close_events', { id: 1 })
   stop()
   await vi.advanceTimersByTimeAsync(0)
@@ -140,7 +139,6 @@ it('版本不同时提示，有任务时确认后才重启', async () => {
   expect(root.textContent).toContain('应用')
   await click('取消')
   expect(dialog.open).toBe(false)
-  // 页面没有被重新挂载，填写中的内容得以保留。
   expect(root.querySelector('.page')).toBe(page)
   expect(core.invoke).toHaveBeenLastCalledWith('service_restart', {
     confirmed: false,

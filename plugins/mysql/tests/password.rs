@@ -1,4 +1,3 @@
-//! 独立服务端上验证改密、双密码及服务端日志改写。
 mod common;
 use common::*;
 use custos_test_mysql::{Certs, Result, Template, find};
@@ -51,62 +50,7 @@ async fn password_rotation() -> Result {
     assert!(field(&preview, "目标").starts_with("ops@%"));
     assert!(field(&preview, "同名账号").contains("ops@192.0.2.1"));
     assert!(field(&preview, "同名会话及来源").contains(" · "));
-    admin.query_drop("CREATE DATABASE shop").await?;
-    admin
-        .query_drop("GRANT SELECT ON shop.* TO limited@'%'")
-        .await?;
-    let hash: String = admin
-        .query_first("SELECT authentication_string FROM mysql.user WHERE User='limited'")
-        .await?
-        .ok_or("hash")?;
-    p.begin("change_password_preview", json!({}), &limited)?;
-    let (result, logs) = p.end()?;
-    let result = result.map_err(|_| "limited preview")?;
-    assert!(!hash.is_empty() && !result.to_string().contains(&hash) && !logs.contains(&hash));
-    assert_eq!(field(&result, "同名账号"), "无权查看");
-    assert!(
-        result["command"]
-            .as_str()
-            .is_some_and(|s| s.ends_with("BY '<新密码>';"))
-    );
-    let mut change = limited.clone();
-    change["staged"] = request["staged"].clone();
-    if dual {
-        let preview = p.ok("change_password_preview", json!({"retain":true}), &limited)?;
-        assert_eq!(
-            preview["command"],
-            "ALTER USER CURRENT_USER() IDENTIFIED BY '<新密码>' RETAIN CURRENT PASSWORD;"
-        );
-        let error = p
-            .call("change_password", json!({"retain":true}), &change)?
-            .err()
-            .ok_or("permission")?;
-        assert_eq!(error["data"]["reason"], "permission_denied");
-        assert!(!error.to_string().contains(&hash));
-        assert!(
-            error["message"]
-                .as_str()
-                .is_some_and(|s| s.contains("请先测试原密码"))
-        );
-        admin
-            .query_drop("SET GLOBAL password_require_current=ON")
-            .await?;
-    }
-    p.begin("change_password", json!({}), &change)?;
-    let (result, logs) = p.end()?;
-    assert!(!logs.contains(&hash) && !logs.contains("ALTER USER"));
-    result.map_err(|e| format!("limited rotation: {e}"))?;
-    p.fail("test_connection", json!({}), &limited, "auth_failed")?;
-    p.ok(
-        "test_connection",
-        json!({}),
-        &connection(server.port, "limited", WRONG, "required"),
-    )?;
-    if dual {
-        admin
-            .query_drop("SET GLOBAL password_require_current=OFF")
-            .await?;
-    }
+    limited_rotation(&mut admin, &mut p, limited, &request, dual, server.port).await?;
     admin.query_drop("SET GLOBAL read_only=ON").await?;
     p.fail("change_password", json!({}), &request, "read_only")?;
     admin.query_drop("SET GLOBAL read_only=OFF").await?;
@@ -164,21 +108,7 @@ async fn password_rotation() -> Result {
                 .as_str()
                 .is_some_and(|m| m.contains("password_history=3") && m.contains("请先测试原密码"))
         );
-        // 另测默认认证方式和校验服务端证书的连接。
-        admin
-            .query_drop("CREATE USER secure_ops@'%' IDENTIFIED WITH caching_sha2_password")
-            .await?;
-        admin
-            .query_drop("GRANT ALL ON *.* TO secure_ops@'%'")
-            .await?;
-        let mut secure = connection(server.port, "secure_ops", "", "verify");
-        secure["config"]["ca_file"] = json!(certs.path("ca.pem"));
-        secure["staged"] = new["secrets"].clone();
-        p.ok("change_password", json!({}), &secure)?;
-        let auth: Option<String> = admin
-            .query_first("SELECT plugin FROM mysql.user WHERE User='secure_ops'")
-            .await?;
-        assert_eq!(auth.as_deref(), Some("caching_sha2_password"));
+        secure_rotation(&mut admin, &mut p, &certs, &new, server.port).await?;
     }
     let logged: Vec<String> = admin
         .query("SELECT argument FROM mysql.general_log WHERE argument LIKE 'ALTER USER %'")
@@ -189,5 +119,98 @@ async fn password_rotation() -> Result {
             .iter()
             .all(|s| !s.contains(WRONG) && !s.contains("T016-私密"))
     );
+    Ok(())
+}
+
+async fn secure_rotation(
+    admin: &mut mysql_async::Conn,
+    p: &mut Plugin,
+    certs: &Certs,
+    new: &serde_json::Value,
+    port: u16,
+) -> Result {
+    admin
+        .query_drop("CREATE USER secure_ops@'%' IDENTIFIED WITH caching_sha2_password")
+        .await?;
+    admin
+        .query_drop("GRANT ALL ON *.* TO secure_ops@'%'")
+        .await?;
+    let mut secure = connection(port, "secure_ops", "", "verify");
+    secure["config"]["ca_file"] = json!(certs.path("ca.pem"));
+    secure["staged"] = new["secrets"].clone();
+    p.ok("change_password", json!({}), &secure)?;
+    let auth: Option<String> = admin
+        .query_first("SELECT plugin FROM mysql.user WHERE User='secure_ops'")
+        .await?;
+    assert_eq!(auth.as_deref(), Some("caching_sha2_password"));
+
+    Ok(())
+}
+
+async fn limited_rotation(
+    admin: &mut mysql_async::Conn,
+    p: &mut Plugin,
+    limited: serde_json::Value,
+    request: &serde_json::Value,
+    dual: bool,
+    port: u16,
+) -> Result {
+    admin.query_drop("CREATE DATABASE shop").await?;
+    admin
+        .query_drop("GRANT SELECT ON shop.* TO limited@'%'")
+        .await?;
+    let hash: String = admin
+        .query_first("SELECT authentication_string FROM mysql.user WHERE User='limited'")
+        .await?
+        .ok_or("hash")?;
+    p.begin("change_password_preview", json!({}), &limited)?;
+    let (result, logs) = p.end()?;
+    let result = result.map_err(|_| "limited preview")?;
+    assert!(!hash.is_empty() && !result.to_string().contains(&hash) && !logs.contains(&hash));
+    assert_eq!(field(&result, "同名账号"), "无权查看");
+    assert!(
+        result["command"]
+            .as_str()
+            .is_some_and(|s| s.ends_with("BY '<新密码>';"))
+    );
+    let mut change = limited.clone();
+    change["staged"] = request["staged"].clone();
+    if dual {
+        let preview = p.ok("change_password_preview", json!({"retain":true}), &limited)?;
+        assert_eq!(
+            preview["command"],
+            "ALTER USER CURRENT_USER() IDENTIFIED BY '<新密码>' RETAIN CURRENT PASSWORD;"
+        );
+        let error = p
+            .call("change_password", json!({"retain":true}), &change)?
+            .err()
+            .ok_or("permission")?;
+        assert_eq!(error["data"]["reason"], "permission_denied");
+        assert!(!error.to_string().contains(&hash));
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("请先测试原密码"))
+        );
+        admin
+            .query_drop("SET GLOBAL password_require_current=ON")
+            .await?;
+    }
+    p.begin("change_password", json!({}), &change)?;
+    let (result, logs) = p.end()?;
+    assert!(!logs.contains(&hash) && !logs.contains("ALTER USER"));
+    result.map_err(|e| format!("limited rotation: {e}"))?;
+    p.fail("test_connection", json!({}), &limited, "auth_failed")?;
+    p.ok(
+        "test_connection",
+        json!({}),
+        &connection(port, "limited", WRONG, "required"),
+    )?;
+    if dual {
+        admin
+            .query_drop("SET GLOBAL password_require_current=OFF")
+            .await?;
+    }
+
     Ok(())
 }

@@ -1,7 +1,6 @@
 use custos_protocol::{Connection, Secret};
 use serde_json::Value;
 
-/// 仅在发送 action.invoke 时将敏感字段转换为协议规定的明文。
 pub(crate) fn wire(c: &Connection) -> Value {
     fn expose(fields: &custos_protocol::Secrets) -> Value {
         Value::Object(
@@ -29,7 +28,6 @@ impl Redactor {
                     .filter(|s| s.chars().count() >= 6)
                 {
                     patterns.push(Secret::new(s.to_owned()));
-                    // 日志内容还可能是插件自行编码过的一段 JSON。
                     let mut escaped = Value::String(s.into()).to_string();
                     escaped.remove(0);
                     escaped.pop();

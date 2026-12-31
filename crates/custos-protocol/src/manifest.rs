@@ -116,7 +116,6 @@ fn check_path(field: &str, path: &str) -> Result<(), Error> {
 impl Manifest {
     pub fn parse(source: &str) -> Result<Self, Error> {
         let raw: RawManifest = toml::from_str(source).map_err(|err: toml::de::Error| {
-            // Display 包含源文本，只取诊断原因和起始行号。
             let offset = err.span().map_or(0, |span| span.start);
             let line = 1 + source.bytes().take(offset).filter(|&b| b == b'\n').count();
             Error::InvalidManifest(format!("line {line}: {}", err.message()))

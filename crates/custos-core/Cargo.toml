@@ -8,7 +8,7 @@ publish.workspace = true
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-always"] }
 ring = { version = "0.17", default-features = false, features = ["alloc"] }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite"] }
 serde.workspace = true
 jsonschema = { version = "0.68", default-features = false }
 serde_json = { workspace = true, features = ["arbitrary_precision"] }

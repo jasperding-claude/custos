@@ -199,46 +199,11 @@ async fn security(app: &Router) -> Result<()> {
 }
 
 async fn tasks(app: &Router, dir: &Path) -> Result<()> {
-    let catalog = get(app, "/api/plugins", 200).await?;
-    assert!(!catalog.to_string().contains(&*dir.to_string_lossy()));
-    assert_eq!(
-        catalog["errors"][0]["path"],
-        Path::new("broken").join("1").to_string_lossy().as_ref()
-    );
-    let reason = catalog["errors"][0]["message"]
-        .as_str()
-        .ok_or("missing reason")?;
-    assert!(
-        reason.contains("line 1") && reason.contains("42"),
-        "{reason}"
-    );
-    let schema = catalog["errors"][1]["message"]
-        .as_str()
-        .ok_or("missing schema error")?;
-    assert!(
-        schema.contains("schemas/echo.json") && schema.contains("invalid_type"),
-        "{schema}"
-    );
-    let action = &catalog["plugins"][0]["actions"][0];
-    assert_eq!(action["input_schema"]["type"], "object");
-    assert_eq!(action["risk"], "caution");
-    assert_eq!(action["result_view"], "text");
-    assert_eq!(action["mobile"], false);
-    assert!(action.get("implements").is_some());
+    catalog(app, dir).await?;
     let url = "/api/tasks";
     let create =
         |action: &str, input: Value| json!({"plugin":"custos.echo","action":action,"input":input});
-    let rejected = post(app, url, create("crash", json!({})), 428).await?;
-    assert_eq!(rejected["error"]["code"], "confirmation_required");
-    assert_eq!(rejected["error"]["detail"], "confirm");
-    post(app, url, create("missing", json!({})), 404).await?;
-    let invalid = post(app, url, create("echo", json!({"text":42})), 422).await?;
-    assert_eq!(invalid["error"]["path"], "/text");
-    assert_eq!(invalid["error"]["rule"], "type");
-    assert_eq!(get(app, url, 200).await?["items"], json!([]));
-    get(app, "/api/tasks/1", 404).await?;
-    get(app, "/api/tasks/1/events", 404).await?;
-    post(app, "/api/tasks/1/cancel", Value::Null, 404).await?;
+    reject_invalid_tasks(app, url, &create).await?;
     let input = create("echo", json!({"text":"hi"}));
     post(app, url, input.clone(), 201).await?;
     while get(app, "/api/tasks/1", 200).await?["state"] != "failed" {
@@ -300,7 +265,6 @@ async fn presets(app: &Router) -> Result<()> {
     assert_eq!(code(post(app, url, gone, 404).await?), "unknown_action");
     post(app, url, json!({"name":"缺少字段"}), 422).await?;
 
-    // 导出即读取，改名后原样提交即为导入，得到等价配置。
     let mut exported = get(app, &one, 200).await?;
     exported["name"] = json!("副本");
     let copy = post(app, url, exported.clone(), 201).await?;
@@ -309,30 +273,7 @@ async fn presets(app: &Router) -> Result<()> {
         assert_eq!(copy[key], made[key]);
     }
 
-    let edit = |version: i64| json!({"version":version,"name":"机房 A","input":{"text":"new"}});
-    assert_eq!(send(app, "PUT", &one, edit(1), 200).await?["version"], 2);
-    assert_eq!(
-        code(send(app, "PUT", &one, edit(1), 409).await?),
-        "preset_conflict"
-    );
-    let task = post(app, &format!("{one}/run"), Value::Null, 201).await?;
-    assert_eq!(task["input"]["text"], "new");
-    let dangerous = json!({"name":"d","plugin":"custos.echo","action":"crash","input":{}});
-    let id = post(app, url, dangerous, 201).await?["id"].clone();
-    assert_eq!(
-        code(post(app, &format!("{url}/{id}/run"), Value::Null, 428).await?),
-        "confirmation_required"
-    );
-
-    let remove = |version| format!("{one}?version={version}");
-    send(app, "DELETE", &one, Value::Null, 400).await?;
-    assert_eq!(
-        code(send(app, "DELETE", &remove(1), Value::Null, 409).await?),
-        "preset_conflict"
-    );
-    send(app, "DELETE", &remove(2), Value::Null, 204).await?;
-    assert_eq!(code(get(app, &one, 404).await?), "preset_not_found");
-    post(app, &format!("{one}/run"), Value::Null, 404).await?;
+    edit_presets(app, url, &one, code).await?;
     Ok(())
 }
 
@@ -402,11 +343,96 @@ async fn heartbeat_and_engine_close() -> Result<()> {
         .ok_or("missing heartbeat")??;
     assert!(comment.starts_with(b":"));
     tokio::time::resume();
-    engine.shutdown().await?;
-    assert!(
+    let (shutdown, end) = tokio::join!(
+        engine.shutdown(),
         timeout(Duration::from_secs(1), body.next())
-            .await?
-            .is_none()
     );
+    shutdown?;
+    assert!(end?.is_none());
+    Ok(())
+}
+
+async fn edit_presets(
+    app: &Router,
+    url: &str,
+    one: &str,
+    code: impl Fn(Value) -> Value,
+) -> Result<()> {
+    let edit = |version: i64| json!({"version":version,"name":"机房 A","input":{"text":"new"}});
+    assert_eq!(send(app, "PUT", one, edit(1), 200).await?["version"], 2);
+    assert_eq!(
+        code(send(app, "PUT", one, edit(1), 409).await?),
+        "preset_conflict"
+    );
+    let task = post(app, &format!("{one}/run"), Value::Null, 201).await?;
+    assert_eq!(task["input"]["text"], "new");
+    let dangerous = json!({"name":"d","plugin":"custos.echo","action":"crash","input":{}});
+    let id = post(app, url, dangerous, 201).await?["id"].clone();
+    assert_eq!(
+        code(post(app, &format!("{url}/{id}/run"), Value::Null, 428).await?),
+        "confirmation_required"
+    );
+
+    let remove = |version| format!("{one}?version={version}");
+    send(app, "DELETE", one, Value::Null, 400).await?;
+    assert_eq!(
+        code(send(app, "DELETE", &remove(1), Value::Null, 409).await?),
+        "preset_conflict"
+    );
+    send(app, "DELETE", &remove(2), Value::Null, 204).await?;
+    assert_eq!(code(get(app, one, 404).await?), "preset_not_found");
+    post(app, &format!("{one}/run"), Value::Null, 404).await?;
+
+    Ok(())
+}
+
+async fn catalog(app: &Router, dir: &Path) -> Result<()> {
+    let catalog = get(app, "/api/plugins", 200).await?;
+    assert!(!catalog.to_string().contains(&*dir.to_string_lossy()));
+    assert_eq!(
+        catalog["errors"][0]["path"],
+        Path::new("broken").join("1").to_string_lossy().as_ref()
+    );
+    let reason = catalog["errors"][0]["message"]
+        .as_str()
+        .ok_or("missing reason")?;
+    assert!(
+        reason.contains("line 1") && reason.contains("42"),
+        "{reason}"
+    );
+    let schema = catalog["errors"][1]["message"]
+        .as_str()
+        .ok_or("missing schema error")?;
+    assert!(
+        schema.contains("schemas/echo.json") && schema.contains("invalid_type"),
+        "{schema}"
+    );
+    let action = &catalog["plugins"][0]["actions"][0];
+    assert_eq!(action["input_schema"]["type"], "object");
+    assert_eq!(action["risk"], "caution");
+    assert_eq!(action["result_view"], "text");
+    assert_eq!(action["mobile"], false);
+    assert!(action.get("implements").is_some());
+
+    Ok(())
+}
+
+async fn reject_invalid_tasks(
+    app: &Router,
+    url: &str,
+    create: &impl Fn(&str, Value) -> Value,
+) -> Result<()> {
+    let rejected = post(app, url, create("crash", json!({})), 428).await?;
+    assert_eq!(rejected["error"]["code"], "confirmation_required");
+    assert_eq!(rejected["error"]["detail"], "confirm");
+    post(app, url, create("missing", json!({})), 404).await?;
+    let invalid = post(app, url, create("echo", json!({"text":42})), 422).await?;
+    assert_eq!(invalid["error"]["path"], "/text");
+    assert_eq!(invalid["error"]["rule"], "type");
+    assert_eq!(get(app, url, 200).await?["items"], json!([]));
+    get(app, "/api/tasks/1", 404).await?;
+    get(app, "/api/tasks/1/events", 404).await?;
+    post(app, "/api/tasks/1/cancel", Value::Null, 404).await?;
+
     Ok(())
 }

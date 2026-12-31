@@ -168,7 +168,6 @@ pub async fn ping(task: &Task, v: &Value) -> Result {
     row["host"] = json!(name);
     row["ip"] = json!(ip);
     row["resolve_ms"] = json!(elapsed);
-    // 全部成功时不提防火墙，避免与不稳定的原因混在一起。
     let note = if samples.len() as u64 == opt.count {
         ""
     } else {
@@ -188,7 +187,6 @@ pub async fn ping(task: &Task, v: &Value) -> Result {
     Ok(probe::quality(extra, vec![row]))
 }
 
-/// 逐跳输出日志。返回能识别的各跳、无法识别的行和原始输出。
 pub async fn route(
     task: &Task,
     name: &str,
@@ -284,7 +282,6 @@ pub async fn trace(task: &Task, v: &Value) -> Result {
 
 #[test]
 fn ping_samples() {
-    // 按 Linux、macOS、中文和英文 Windows 的已知格式编写，非现场采集。
     for (sample, ms) in [
         (
             "64 bytes from 127.0.0.1: icmp_seq=1 ttl=64 time=0.021 ms",
@@ -312,7 +309,6 @@ fn ping_samples() {
 
 #[test]
 fn traceroute_samples() {
-    // 按 Linux、macOS、中文 Windows 的格式编写，非现场采集。
     for (line, ip, times) in [
         (
             " 1  192.0.2.1  0.312 ms",

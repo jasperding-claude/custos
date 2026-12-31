@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use tokio::time::{Duration, Instant};
 
-/// 库较多或表较多的实例统计较慢，单独放宽时限。
 const SIZES: Duration = Duration::from_secs(30);
 const MAX_DATABASES: usize = 20;
 
@@ -53,7 +52,6 @@ pub async fn test(db: &mut Db) -> Result {
         .first()
         .ok_or_else(|| Fault::new("protocol", "服务端没有返回账号信息"))?;
     let cipher = cipher(db).await?;
-    // 服务端声称的状态须与客户端一致，否则不能告诉用户已加密。
     if db.encrypted && cipher.is_none() {
         return Err(Fault::new("tls_failed", "无法确认连接已加密"));
     }
@@ -137,7 +135,6 @@ impl Sections for Db {
     }
 }
 
-// 任务逐项收集，单项超时后换连接继续。实时视图由缓存层负责统计和断线重连。
 async fn collect(
     live: bool,
     db: &mut impl Sections,
@@ -259,7 +256,6 @@ fn hit_rate(reads: Option<u64>, requests: Option<u64>) -> String {
 }
 
 async fn replication(db: &mut Db) -> Result<Vec<Value>> {
-    // 8.0.22 起改名，8.4 移除了旧语句。
     let modern = !db.maria && db.number >= (8, 0, 22);
     let sql = if modern {
         "SHOW REPLICA STATUS"
@@ -285,7 +281,6 @@ async fn replication(db: &mut Db) -> Result<Vec<Value>> {
                 get("Replica_IO_Running", "Slave_IO_Running"),
                 get("Replica_SQL_Running", "Slave_SQL_Running"),
             );
-            // 错误原文可能含数据，只给出编号。
             for key in ["Last_IO_Errno", "Last_SQL_Errno"] {
                 if let Some(n) = named(r, &[key]).filter(|n| n != "0") {
                     value += &format!("，{key} {n}");

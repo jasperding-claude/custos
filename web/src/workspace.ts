@@ -29,9 +29,7 @@ export function read(key: string) {
 export function write(key: string, value: string) {
   try {
     localStorage.setItem(key, value)
-  } catch {
-    /* 禁用存储时仅保留本次状态。 */
-  }
+  } catch {}
 }
 export function theme(value: string | null) {
   return value === 'system' || value === 'light' ? value : 'dark'
@@ -199,7 +197,6 @@ export function useTabs() {
   const path = ref(tabs.value[0]?.path ?? '/')
   const active = computed(() => tabs.value.find((t) => t.path === path.value)!)
   const revision = ref(0)
-  // 已绑定连接的动作切换目标时同步更新地址，保留正在填写的表单。
   watch(
     () => active.value?.connection,
     (id) => {
@@ -254,41 +251,34 @@ export function useTabs() {
     },
     { immediate: true },
   )
-  // 只序列化明确列出的界面字段，不写入动作、预览、日志或连接表单。
-  function persist() {
-    write(
-      key,
-      JSON.stringify(
-        tabs.value
-          .filter((t) => allowed.test(t.path))
-          .map(
-            ({
-              path,
-              scroll,
-              graph,
-              selected,
-              connection,
-              before,
-              audit,
-              backupFilter,
-              output,
-            }) => ({
-              path,
-              scroll,
-              graph,
-              selected,
-              connection,
-              before,
-              audit,
-              backupFilter,
-              output,
-            }),
-          ),
-      ),
-    )
-  }
+  const persist = () => persistTabs(tabs.value)
   watch(tabs, persist, { deep: true, immediate: true })
   onBeforeUnmount(persist)
+  const { owner, label } = tabLabels(router, workspace)
+  async function close(t: Tab) {
+    const i = tabs.value.indexOf(t)
+    if (i < 0) return
+    if (t === active.value) {
+      const next = tabs.value[i + 1] ?? tabs.value[i - 1]
+      if (!next && path.value === '/') return
+      await router.replace(next?.path ?? '/')
+    }
+    tabs.value.splice(i, 1)
+  }
+  return { tabs, form, path, active, owner, label, close, revision, navigate }
+}
+
+const preference = globalThis.matchMedia?.('(prefers-color-scheme: light)')
+export function applyTheme(mode: string) {
+  document.documentElement.dataset.theme =
+    mode === 'system' ? (preference?.matches ? 'light' : 'dark') : mode
+}
+preference?.addEventListener?.('change', () => applyTheme(theme(read('custos.theme'))))
+
+function tabLabels(
+  router: ReturnType<typeof useRouter>,
+  workspace: ReturnType<typeof useWorkspace>,
+) {
   function owner(t: Tab) {
     const r = router.resolve(t.path)
     if (r.path.startsWith('/backups')) return Number(r.params.id) || undefined
@@ -331,22 +321,28 @@ export function useTabs() {
       )[r.path] ?? '总览'
     )
   }
-  async function close(t: Tab) {
-    const i = tabs.value.indexOf(t)
-    if (i < 0) return
-    if (t === active.value) {
-      const next = tabs.value[i + 1] ?? tabs.value[i - 1]
-      if (!next && path.value === '/') return
-      await router.replace(next?.path ?? '/')
-    }
-    tabs.value.splice(i, 1)
-  }
-  return { tabs, form, path, active, owner, label, close, revision, navigate }
-}
 
-const preference = globalThis.matchMedia?.('(prefers-color-scheme: light)')
-export function applyTheme(mode: string) {
-  document.documentElement.dataset.theme =
-    mode === 'system' ? (preference?.matches ? 'light' : 'dark') : mode
+  return { owner, label }
 }
-preference?.addEventListener?.('change', () => applyTheme(theme(read('custos.theme'))))
+function persistTabs(tabs: Tab[]) {
+  write(
+    key,
+    JSON.stringify(
+      tabs
+        .filter((t) => allowed.test(t.path))
+        .map(
+          ({ path, scroll, graph, selected, connection, before, audit, backupFilter, output }) => ({
+            path,
+            scroll,
+            graph,
+            selected,
+            connection,
+            before,
+            audit,
+            backupFilter,
+            output,
+          }),
+        ),
+    ),
+  )
+}

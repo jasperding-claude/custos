@@ -10,7 +10,6 @@ import { transport, useSession } from './session'
 import { problems, type Graph } from './topology'
 import TopologyView from './TopologyView.vue'
 
-// 模拟的事件没有对应的真实指针。
 Element.prototype.setPointerCapture = () => {}
 let app: App, root: HTMLElement
 const tick = async () => {
@@ -32,20 +31,16 @@ const click = async (text: string) => {
   button(text).click()
   await tick()
 }
-const field = (label: string) =>
-  root.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)!
+const field = (label: string) => root.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)!
 async function type(e: HTMLInputElement, value: string, event = 'input') {
   e.value = value
   e.dispatchEvent(new Event(event))
   await tick()
 }
-/** 在画布上按下、移动并松开。 */
 async function pointer(selector: string, move = [0, 0], shiftKey = false) {
   const svg = root.querySelector('svg')!
   const fire = (type: string, target: Element, x: number, y: number) =>
-    target.dispatchEvent(
-      new MouseEvent(type, { bubbles: true, clientX: x, clientY: y, shiftKey }),
-    )
+    target.dispatchEvent(new MouseEvent(type, { bubbles: true, clientX: x, clientY: y, shiftKey }))
   fire('pointerdown', root.querySelector(selector)!, 10, 10)
   if (move[0] || move[1]) fire('pointermove', svg, 10 + move[0], 10 + move[1])
   fire('pointerup', svg, 10 + move[0], 10 + move[1])
@@ -61,7 +56,16 @@ const graph: Graph = {
     { id: 'web', address: '10.0.0.7', kind: 'host' },
   ],
   edges: [
-    { id: 'p', source: 'local', target: 'db', protocol: 'tcp', port: 5432, status: 'unstable', message: '丢失 25%', metrics: { avg_ms: 3, loss_percent: 25 } },
+    {
+      id: 'p',
+      source: 'local',
+      target: 'db',
+      protocol: 'tcp',
+      port: 5432,
+      status: 'unstable',
+      message: '丢失 25%',
+      metrics: { avg_ms: 3, loss_percent: 25 },
+    },
     { id: 'a', source: 'local', target: 'gw', protocol: 'route', status: 'ok' },
     { id: 'b', source: 'gw', target: 'db', protocol: 'route', status: 'ok' },
     { id: 'c', source: 'local', target: 'web', protocol: 'route', status: 'unverified' },
@@ -84,7 +88,6 @@ it('查找、链路高亮、连线详情与日志', async () => {
   expect(root.textContent).toContain('平均 3 毫秒，丢失 25% 丢失 25%')
   await click('10.2.0.5:5432')
   expect(root.querySelector('pre')!.textContent).toBe('10.2.0.5:5432 第 1 次：连通')
-  // 状态同时用符号和文字表示，不只靠颜色。
   expect(root.querySelector('.edges [data-status="unstable"]')!.textContent).toMatch(/△\s+不稳定/)
   await pointer('svg')
   expect(root.querySelector('.detail')).toBeNull()
@@ -102,8 +105,18 @@ it('从结果选取节点，创建网络图并转到接收动作', async () => {
       extra: { type: 'integer' },
     },
   }
-  const action = { id: 'check', title: '', risk: 'safe', mobile: true, result_view: 'topology', input_schema: schema }
-  const catalog = { plugins: [{ id: 'any', name: '', version: '1', actions: [action] }], errors: [] }
+  const action = {
+    id: 'check',
+    title: '',
+    risk: 'safe',
+    mobile: true,
+    result_view: 'topology',
+    input_schema: schema,
+  }
+  const catalog = {
+    plugins: [{ id: 'any', name: '', version: '1', actions: [action] }],
+    errors: [],
+  }
   const pinia = createPinia()
   const router = createRouter({
     history: createMemoryHistory(),
@@ -125,7 +138,10 @@ it('从结果选取节点，创建网络图并转到接收动作', async () => {
   expect(session.repeat).toMatchObject({ plugin: 'any', action: 'check' })
   expect(Object.keys(input).sort()).toEqual(['count', 'g'])
   expect(input.g.nodes.map((n) => n.id)).toEqual(['local', 'db', 'web'])
-  expect(input.g.edges.map((e) => [e.target, e.port])).toEqual([['db', 5432], ['web', undefined]])
+  expect(input.g.edges.map((e) => [e.target, e.port])).toEqual([
+    ['db', 5432],
+    ['web', undefined],
+  ])
   expect(problems(input.g)).toEqual({})
 })
 
@@ -160,7 +176,6 @@ it('编辑：添加目标、连线、改端口、拖动与删除', async () => {
   ])
   expect(problems(model.value)).toEqual({})
 
-  // 新增后自动选中，可从该节点连接到其他节点；重复的连线不再添加。
   for (let i = 0; i < 2; i++) {
     await type(field('连接到'), 'n2', 'change')
     await type(field('连线端口'), '5432')

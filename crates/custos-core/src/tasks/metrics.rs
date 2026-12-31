@@ -1,4 +1,3 @@
-//! 独立的指标库。只有采集器持有写连接，历史查询使用只读池。
 use super::*;
 use serde::Deserialize;
 use sqlx::{
@@ -20,7 +19,6 @@ pub(super) async fn open(path: &Path) -> Result<(SqliteConnection, SqlitePool)> 
     if let Ok(pair) = connect(filename.clone()).await {
         return Ok(pair);
     }
-    // 用独占创建的目录保留原库和旁文件。非普通文件（例如被目录占用）不移动。
     let original = filename.clone();
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         use std::fs;
@@ -181,7 +179,6 @@ async fn write(db: &mut SqliteConnection, batch: &[Sample]) -> Result<()> {
         if updated.rows_affected() == 0 {
             continue;
         }
-        // 空标识专用于整次调用失败。没有样本的时段也由相邻点的时间差标出。
         let gap = Metric {
             id: String::new(),
             title: String::new(),
@@ -216,8 +213,6 @@ async fn write(db: &mut SqliteConnection, batch: &[Sample]) -> Result<()> {
     Ok(())
 }
 
-// 每次只处理一个连接的一个完整时间窗，插入汇总和删除原始点在同一事务中。
-// 窗口开始可能恰好有原始样本，临时表先保存合计。缺测不计入分母。
 async fn compact(db: &mut SqliteConnection, now: i64) -> Result<bool> {
     let end = (now - HOUR).div_euclid(WINDOW) * WINDOW;
     let Some((id, start)) = sqlx::query_as::<_, (i64, i64)>(
@@ -295,7 +290,6 @@ struct Series {
     title: String,
     unit: String,
     max: Option<f64>,
-    // 第三项表示与前一点之间有断点。
     points: Vec<(i64, Option<f64>, bool)>,
 }
 
@@ -318,7 +312,6 @@ async fn read(pool: &SqlitePool, id: i64, version: i64, hours: u16, now: i64) ->
             .fetch_optional(pool)
             .await?
             .unwrap_or_default();
-    // 跨原始和汇总区间按实际样本数加权。first/last 用于识别无采集的空档。
     let rows = sqlx::query(
         "SELECT metric,ord,title,unit,cap,SUM(total)/NULLIF(SUM(n),0) value,
         MIN(first) lo, MAX(last) hi,MAX(broken) OR MAX(last)-MIN(first)>(SUM(n)-1)*30000+15000 gap
@@ -362,7 +355,6 @@ async fn read(pool: &SqlitePool, id: i64, version: i64, hours: u16, now: i64) ->
         let broken = gap || previous.is_none_or(|last| lo - last > 45_000);
         let value = r.try_get("value")?;
         s.points.push((lo + (hi - lo) / 2, value, broken));
-        // 单个有效原始点只在左侧断开。内部含断点的汇总值两侧都不能连线。
         previous = (!gap || (lo == hi && value.is_some())).then_some(hi);
     }
     ordered.sort_by_key(|e| e.0);
@@ -388,7 +380,6 @@ impl TaskEngine {
         Ok(h)
     }
 
-    // 先关闭采集入口，再撤销进行中的调用。只等待本地读锁释放，不等插件响应。
     pub(super) async fn pause_collection(
         &self,
         id: i64,
@@ -481,7 +472,6 @@ impl Source {
             .enqueue(&plugin, params, events, Some(permit))
             .await
             .map_err(|_| TaskError::Closed)?;
-        // 只排空通知，绝不转发至任务、日志或审计。
         while stream.recv().await.is_some() {}
         let result = reply.await.unwrap_or(Err(Error::Closed));
         guard.0 = None;
@@ -581,7 +571,6 @@ impl Collector {
         Ok(())
     }
 
-    // 单调时钟控制频率。每次只启动一个，拥塞或唤醒后不补发积压的登录。
     fn dispatch(&mut self) {
         let at = (self.clock)().0;
         let now = Instant::now();
@@ -596,7 +585,6 @@ impl Collector {
         else {
             return;
         };
-        // 回拨区间保留已提交的点及窗口，不覆盖或重新计数。追平后断开连线。
         if at < plan.last + PERIOD && plan.last != 0 {
             plan.broken |= at < plan.last + PERIOD - 2_000;
             let wait = (plan.last + PERIOD - at).min(PERIOD);
@@ -663,7 +651,6 @@ impl Collector {
 
     async fn tick(&mut self, cycle: u8) -> Result<()> {
         self.drain();
-        // 同一秒内结束的采集共用事务。认证失败立即持久化，重启后仍不试错。
         if cycle.is_multiple_of(4) || self.batch.iter().any(|s| s.auth) {
             self.flush().await?;
         }
@@ -709,7 +696,6 @@ pub(super) fn start(engine: &TaskEngine, db: SqliteConnection) -> tokio::task::J
                 _=timer.tick()=>{}
             }
             if collector.tick(cycle).await.is_err() {
-                // 独立库暂不可写时不再登录，保留当前批次，避免重复输出错误。
                 timer.reset_after(Duration::from_secs(30));
                 cycle = 0;
             } else {
@@ -727,6 +713,23 @@ pub(super) fn start(engine: &TaskEngine, db: SqliteConnection) -> tokio::task::J
 mod tests {
     use super::*;
     type Test = std::result::Result<(), Box<dyn std::error::Error>>;
+    #[tokio::test]
+    async fn sqlx_08_sample_is_recovered_from_wal() -> Test {
+        for with_wal in [false, true] {
+            let dir = crate::tasks::tests::legacy_database("tasks.db.metrics", with_wal).await?;
+            let (db, pool) = open(&dir.path().join("tasks.db")).await?;
+            let at = 1_700_000_000_000;
+            let history = read(&pool, 1, 1, 1, at).await?;
+            assert_eq!(history.series.len(), usize::from(with_wal));
+            if with_wal {
+                assert_eq!(history.series[0].id, "a");
+                assert_eq!(history.series[0].points, [(at, Some(42.5), true)]);
+            }
+            pool.close().await;
+            db.close().await?;
+        }
+        Ok(())
+    }
     fn sample(at: i64, value: Option<f64>) -> Sample {
         Sample {
             id: 1,
@@ -767,7 +770,6 @@ mod tests {
         pool.close().await;
         db.close().await?;
         let (mut db, pool) = open(&path).await?;
-        // 回拨到已写入的区间，不覆盖、不重复。上一窗口关闭后才合并。
         write(
             &mut db,
             &[
@@ -813,13 +815,11 @@ mod tests {
         );
     }
 
-    // 手动运行，逐小时生成 10 个连接 7 天的原始数据，调用实际降采样与历史查询。
     #[tokio::test]
     #[ignore = "本地容量和耗时测量"]
     async fn measure_week() -> Test {
         let dir = tempfile::tempdir()?;
         let (mut db, pool) = open(&dir.path().join("db")).await?;
-        // 采用当前年代的毫秒时间戳，避免小整数存储低估文件大小。
         let start = 1_767_225_600_000_i64;
         for hour in 0..168 {
             sqlx::query("WITH RECURSIVE

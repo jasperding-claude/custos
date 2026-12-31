@@ -67,7 +67,6 @@ pub(super) async fn verify(
     Ok((Status::CREATED, Json(app.engine.verify_backup(id).await?)))
 }
 
-// 内部统一为左闭右开区间，避免空文件和最大整数的溢出。
 fn range(header: &str, size: u64) -> Option<(u64, u64)> {
     fn number(s: &str) -> Option<u64> {
         if !s.bytes().all(|b| b.is_ascii_digit()) {
@@ -150,7 +149,6 @@ pub(super) async fn download(
         f.seek(std::io::SeekFrom::Start(start))
             .await
             .map_err(TaskError::from)?;
-        // 客户端断开时直接释放文件和使用权，不启动后台发送任务。
         let state = (f.take(end - start), download.lease);
         Body::from_stream(futures_util::stream::try_unfold(
             state,

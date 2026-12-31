@@ -56,7 +56,6 @@ pub enum Message {
 
 crate::redacted_debug!(Id, Message, RpcError);
 
-// 仅缺失字段走 default，显式 null 交给字段类型处理。
 fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> Result<Option<T>, D::Error> {
@@ -76,7 +75,6 @@ struct Envelope {
     result: Option<Value>,
     #[serde(default, deserialize_with = "present")]
     error: Option<Value>,
-    // 强制按对象反序列化，拒绝按字段顺序传入的数组。
     #[serde(flatten)]
     _extra: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
 }

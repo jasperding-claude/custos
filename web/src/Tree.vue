@@ -29,6 +29,12 @@ watch(
   },
   { immediate: true },
 )
+function hasChildren(plugin: string) {
+  return (
+    !!workspace.plugin(plugin)?.views?.length ||
+    workspace.actions.some((x) => x.p.id === plugin && x.a.connection)
+  )
+}
 const items = computed(() => {
   const out: Item[] = []
   function link(path: string, name: string, parent?: string) {
@@ -51,9 +57,7 @@ const items = computed(() => {
         name: c.name,
         level: 2,
         parent: env,
-        children:
-          !!workspace.plugin(c.plugin)?.views?.length ||
-          workspace.actions.some((x) => x.p.id === c.plugin && x.a.connection),
+        children: hasChildren(c.plugin),
         status: marker(c),
         note: c.rotation_task
           ? marker(c).label

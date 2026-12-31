@@ -1,4 +1,3 @@
-//! 只保留短时计数基线，不持有连接、账号或密码。进程重启后第一点速率为空。
 use super::{
     Db, Result,
     client::{QUERY, text},
@@ -45,7 +44,6 @@ impl Counters {
         (rate(self.queries, old.queries), rate(self.slow, old.slow))
     }
 }
-// 权限不足只让相应分项不可用。超时、断线、认证错误仍由核心退避。
 fn optional(rows: Result<Vec<Row>>) -> Result<Vec<Row>> {
     match rows {
         Err(e) if e.reason == "permission_denied" => Ok(vec![]),

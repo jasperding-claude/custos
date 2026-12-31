@@ -1,4 +1,3 @@
-//! 密钥验证与缓存。一个数据库只共享一次进行中的读取，超时不丢弃阻塞线程的句柄。
 use super::*;
 use custos_platform::{KeyError, KeyProvider, MasterKey};
 use custos_protocol::Secret;

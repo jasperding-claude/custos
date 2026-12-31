@@ -28,7 +28,6 @@ const saved = shallowRef<Saved>(),
   collect = ref(true),
   raw = ref(false),
   value = ref<unknown>(),
-  // 敏感值只存在于此处，保存成功或离开页面时清除。
   secrets = ref<Record<string, string>>({}),
   cleared = ref<Record<string, boolean>>({}),
   errors = ref<Record<string, string>>({}),
@@ -79,7 +78,6 @@ async function load() {
 watch(plugin, () => {
   if (!props.id) reset()
 })
-// 等插件列表就绪后再生成表单。之后刷新列表不影响已填写的内容。
 watch(
   () => !!session.catalog,
   (ready) => {

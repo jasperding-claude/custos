@@ -1,4 +1,3 @@
-//! 对真实服务端运行每个动作。设置 CUSTOS_TEST_MYSQLD 可指定版本。
 use custos_test_mysql::{Certs, Result, Server, Template, find};
 mod common;
 use common::*;
@@ -6,14 +5,12 @@ use mysql_async::{Conn, prelude::Queryable};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
-/// 反复查询直到满足条件。
 async fn until(conn: &mut Conn, sql: &str) -> Result {
     let deadline = Instant::now() + LIMIT;
     while conn.query_first::<u64, _>(sql).await?.unwrap_or(0) == 0 {
         if Instant::now() > deadline {
             return Err(format!("timeout: {sql}").into());
         }
-        // innodb_trx 有 0.1 秒缓存，间隔更短的查询会一直读到旧内容。
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
     Ok(())
@@ -35,7 +32,6 @@ async fn real_server() -> Result {
     };
     let template = Template::new(program)?;
     let certs = Certs::new()?;
-    // 8.4 默认停用该认证方式，旧版本忽略此选项。
     let args = ["--loose-mysql-native-password=ON", "--server-id=1"];
     let secure = template.start(Some(&certs), &args)?;
     let plain = template.start(None, &args)?;
@@ -59,7 +55,6 @@ async fn real_server() -> Result {
             } else {
                 "caching_sha2_password"
             };
-            // 每次使用独立语句，密码经参数绑定不可用，因此转义。
             let escaped = PASSWORD.replace('\\', "\\\\").replace('\'', "\\'");
             admin
                 .query_drop(format!(
@@ -123,7 +118,6 @@ fn login(env: &mut Env) -> Result {
         users.push("sha2");
     }
     for user in users {
-        // 明文连接首次登录时，caching_sha2_password 须经公钥交换。
         for tls in ["disabled", "preferred"] {
             let out = p.ok(
                 "test_connection",
@@ -136,7 +130,6 @@ fn login(env: &mut Env) -> Result {
             assert!(field(&out, "登录账号").starts_with(user));
         }
         for tls in ["required", "verify"] {
-            // 不支持 TLS 时绝不退回明文。
             let c = connection(env.plain.port, user, PASSWORD, tls);
             p.fail("test_connection", json!({}), &c, "tls_unsupported")?;
         }
@@ -154,7 +147,6 @@ fn login(env: &mut Env) -> Result {
             let out = p.ok("test_connection", json!({}), &c)?;
             assert!(field(&out, "加密").contains("校验通过"), "{out}");
         }
-        // 证书只签发给 127.0.0.1 与 localhost。
         c["config"]["host"] = json!("127.0.0.2");
         if std::net::TcpStream::connect(("127.0.0.2", env.secure.port)).is_ok() {
             p.fail("test_connection", json!({}), &c, "cert_name")?;
@@ -181,7 +173,6 @@ async fn failures(env: &mut Env) -> Result {
     let good = connection(port, "ops", PASSWORD, "preferred");
     let wrong = connection(port, "ops", WRONG, "preferred");
     p.fail("test_connection", json!({}), &wrong, "auth_failed")?;
-    // 账号不存在时，8.0 起会随机伪装认证方式，两种结果都须提示检查用户名。
     for user in ["nobody", "nobody2", "nobody3", "nobody4"] {
         let c = connection(port, user, WRONG, "preferred");
         let error = p.call("test_connection", json!({}), &c)?.err();
@@ -192,13 +183,11 @@ async fn failures(env: &mut Env) -> Result {
     let mut c = good.clone();
     c["config"]["host"] = json!("no-such-host.invalid");
     p.fail("test_connection", json!({}), &c, "dns_failed")?;
-    // 占用后释放的端口没有服务。
     let free = std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
         .port();
     c = connection(free, "ops", PASSWORD, "preferred");
     p.fail("test_connection", json!({}), &c, "refused")?;
-    // 接受连接但从不回应的服务，须在时限内结束。
     let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
     c = connection(silent.local_addr()?.port(), "ops", PASSWORD, "preferred");
     p.fail("test_connection", json!({}), &c, "connect_timeout")?;
@@ -224,7 +213,6 @@ async fn overview(env: &mut Env) -> Result {
     assert_eq!(field(&out, "缓冲池大小"), "64.0 MiB");
     assert_eq!(field(&out, "复制状态"), "未配置为从库");
     assert!(field(&out, "数据库 shop").contains("1 张表"), "{out}");
-    // 指向一个主库但不启动复制，检查各版本不同的列名。
     let mut admin = connect(env.plain.port, "root", "").await?;
     admin
         .query_drop(if env.version.starts_with("5.7") {
@@ -239,7 +227,6 @@ async fn overview(env: &mut Env) -> Result {
         field(&out, "复制状态"),
         "主库 source.test，接收线程 No，执行线程 No，延迟 未知"
     );
-    // 单项权限不足不影响其余部分。
     let c = connection(env.secure.port, "limited", PASSWORD, "preferred");
     let out = p.ok("overview", json!({}), &c)?;
     assert!(
@@ -258,7 +245,6 @@ fn rows(output: &Value) -> Vec<Value> {
 async fn sessions(env: &mut Env) -> Result {
     let mut busy = connect(env.secure.port, "ops", PASSWORD).await?;
     let id = busy.id();
-    // 多字节字符按字符截断；非 UTF-8 字节不能使动作失败。
     let mut sql = format!("SELECT /*{}", "数".repeat(300)).into_bytes();
     sql.extend_from_slice(b"\xff\xfe*/ SLEEP(60)");
     let task = tokio::spawn(async move {
@@ -281,7 +267,6 @@ async fn sessions(env: &mut Env) -> Result {
     assert_eq!(text.chars().count(), 202);
     assert!(text.starts_with("SELECT /*数") && text.ends_with("数 …"));
     assert_eq!(found[0]["truncated"], true);
-    // 允许输出查询模板，禁止会话语句、绑定值和返回数据。
     assert!(
         logs.contains("SELECT id,user,host")
             && logs.contains("user=?")
@@ -346,41 +331,7 @@ async fn locks(env: &mut Env) -> Result {
     assert_eq!(found[0]["blocking_id"], blocking);
     assert_eq!(found[0]["blocking_user"], "ops");
     assert_eq!(found[0]["object"], "shop.orders");
-    let sessions = env.plugin.ok("sessions", json!({}), &c)?;
-    let list = rows(&sessions);
-    let parent = list
-        .iter()
-        .position(|r| r["id"] == blocking)
-        .ok_or("missing blocker")?;
-    let child = list
-        .iter()
-        .position(|r| r["id"] == waiting)
-        .ok_or("missing waiter")?;
-    assert!(parent < child);
-    assert_eq!(list[parent]["command"], "Sleep");
-    for input in [
-        json!({"limit":2}),
-        json!({"limit":1,"include_idle":false,"user":"missing","database":"absent","min_seconds":99999}),
-    ] {
-        let filtered = env.plugin.ok("sessions", input, &c)?;
-        let shown = rows(&filtered);
-        assert_eq!(shown[0]["id"], blocking);
-        assert_eq!(shown[1]["id"], waiting);
-        assert_eq!(shown[1]["level"], 1);
-        // 总数不受筛选影响。上一次调用的连接可能仍在关闭，允许相差一个。
-        let total = |v: &Value| v["metrics"][0]["value"].as_u64().unwrap_or(0);
-        assert!(total(&filtered).abs_diff(total(&sessions)) <= 1);
-        assert!(
-            filtered["metrics"][0]["value"]
-                .as_u64()
-                .is_some_and(|v| v >= 8)
-        );
-        assert_eq!(filtered["metrics"][2]["value"], 1);
-        assert_eq!(filtered["columns"][5]["format"], "duration");
-    }
-    assert_eq!(list[parent]["level"], 0);
-    assert_eq!(list[child]["level"], 1);
-    assert_eq!(list[child]["tones"]["state"], "warn");
+    check_blocking_sessions(env, &c, blocking, waiting)?;
     assert!(found[0]["statement"].to_string().contains("UPDATE"));
     let limited = connection(env.secure.port, "limited", PASSWORD, "preferred");
     let denied = env.plugin.ok("locks", json!({}), &limited)?;
@@ -389,7 +340,6 @@ async fn locks(env: &mut Env) -> Result {
     holder.query_drop("ROLLBACK").await?;
     task.await??;
 
-    // 未提交的读事务阻塞表结构变更。
     holder.query_drop("BEGIN").await?;
     holder.query_drop("SELECT * FROM shop.orders").await?;
     let mut waiter = connect(env.secure.port, "ops", PASSWORD).await?;
@@ -440,7 +390,6 @@ async fn kill(env: &mut Env) -> Result {
     let input =
         |id: u32, user: &str, host: &Value| json!({"session_id":id,"user":user,"host":host});
     let good = input(id, "ops", &host);
-    // 会话列表的行可直接进入终止会话，参数须与核对规则一致。
     assert_eq!(row["actions"], json!([{"id":"kill_session","input":good}]));
     for action in ["kill_session_preview", "kill_session"] {
         for (bad, reason) in [
@@ -467,10 +416,8 @@ async fn kill(env: &mut Env) -> Result {
         field(&out, "未提交的事务").contains("已修改约 1 行"),
         "{out}"
     );
-    // 预览与各种拒绝都没有影响该会话。
     victim.query_drop("SELECT 1").await?;
 
-    // 能看到会话但没有终止权限。
     env.admin
         .query_drop("GRANT PROCESS ON *.* TO limited@'%'")
         .await?;
@@ -494,7 +441,6 @@ async fn cancel(env: &mut Env) -> Result {
     env.plugin.live = true;
     let saved = connection(env.secure.port, "ops", PASSWORD, "preferred");
     env.plugin.ok("sessions", json!({}), &saved)?;
-    // 取消正在等待的登录，须立即结束；插件仍可继续使用。
     let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
     let c = connection(silent.local_addr()?.port(), "ops", PASSWORD, "preferred");
     env.plugin.begin("overview", json!({}), &c)?;
@@ -508,7 +454,6 @@ async fn cancel(env: &mut Env) -> Result {
     assert!(start.elapsed() < Duration::from_secs(5));
     let c = connection(env.secure.port, "ops", PASSWORD, "preferred");
     env.plugin.ok("test_connection", json!({}), &c)?;
-    // 同一编号换了配置并取消，旧连接和登录中的连接都不能保留。
     until(
         &mut env.admin,
         "SELECT COUNT(*)=1 FROM information_schema.processlist WHERE user IN ('ops','limited','sha2')",
@@ -516,7 +461,6 @@ async fn cancel(env: &mut Env) -> Result {
     .await
 }
 
-// 限制并发登录，让单独的统计连接失败。解除限制后仍应复用失败记录。
 async fn unavailable_sizes(env: &mut Env) -> Result {
     let c = connection(env.plain.port, "limited", PASSWORD, "disabled");
     let mut admin = connect(env.plain.port, "root", "").await?;
@@ -622,5 +566,44 @@ async fn retained(env: &mut Env) -> Result {
         }
     }
     assert!(start.elapsed() >= Duration::from_secs(29));
+    Ok(())
+}
+
+fn check_blocking_sessions(env: &mut Env, c: &Value, blocking: u32, waiting: u32) -> Result {
+    let sessions = env.plugin.ok("sessions", json!({}), c)?;
+    let list = rows(&sessions);
+    let parent = list
+        .iter()
+        .position(|r| r["id"] == blocking)
+        .ok_or("missing blocker")?;
+    let child = list
+        .iter()
+        .position(|r| r["id"] == waiting)
+        .ok_or("missing waiter")?;
+    assert!(parent < child);
+    assert_eq!(list[parent]["command"], "Sleep");
+    for input in [
+        json!({"limit":2}),
+        json!({"limit":1,"include_idle":false,"user":"missing","database":"absent","min_seconds":99999}),
+    ] {
+        let filtered = env.plugin.ok("sessions", input, c)?;
+        let shown = rows(&filtered);
+        assert_eq!(shown[0]["id"], blocking);
+        assert_eq!(shown[1]["id"], waiting);
+        assert_eq!(shown[1]["level"], 1);
+        let total = |v: &Value| v["metrics"][0]["value"].as_u64().unwrap_or(0);
+        assert!(total(&filtered).abs_diff(total(&sessions)) <= 1);
+        assert!(
+            filtered["metrics"][0]["value"]
+                .as_u64()
+                .is_some_and(|v| v >= 8)
+        );
+        assert_eq!(filtered["metrics"][2]["value"], 1);
+        assert_eq!(filtered["columns"][5]["format"], "duration");
+    }
+    assert_eq!(list[parent]["level"], 0);
+    assert_eq!(list[child]["level"], 1);
+    assert_eq!(list[child]["tones"]["state"], "warn");
+
     Ok(())
 }

@@ -1,4 +1,3 @@
-//! 用真实服务端与官方工具验证恢复、导入和恢复验证。环境变量见 backup.rs。
 mod common;
 use common::*;
 use custos_test_mysql::{Result, Server, Template, find};
@@ -20,7 +19,6 @@ struct Env {
     count: u32,
 }
 
-/// 由插件生成的备份及其摘要，形式与核心传入的相同。
 #[derive(Clone)]
 struct Saved(Value);
 
@@ -38,7 +36,6 @@ impl Env {
         a["summary"] = out["summary"].clone();
         Ok(Saved(a))
     }
-    /// 自行编写的内容，用于构造特殊情况。
     fn handmade(&mut self, sql: &str, summary: Value) -> Result<Saved> {
         self.count += 1;
         let path = self.tmp.path().join(format!("made{}.sql.gz", self.count));
@@ -111,7 +108,6 @@ impl Env {
             .query("SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'custos\\_verify\\_%'")
             .await?)
     }
-    /// 等待恢复会话执行到 SLEEP，返回会话编号。
     async fn sleeping(&mut self) -> Result<u32> {
         let deadline = Instant::now() + LIMIT;
         while Instant::now() < deadline {
@@ -222,7 +218,6 @@ async fn real_restore() -> Result {
 
 async fn seed(admin: &mut Conn) -> Result {
     for sql in [
-        // 建表后修改字符集，备份中会出现 ALTER DATABASE。
         "CREATE DATABASE shop CHARACTER SET latin1",
         "USE shop",
         "CREATE TABLE `订单` (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(50) CHARACTER SET utf8mb4, raw VARBINARY(9))",
@@ -246,7 +241,6 @@ async fn seed(admin: &mut Conn) -> Result {
     Ok(())
 }
 
-/// 包含库的默认字符集。
 async fn state(conn: &mut Conn, name: &str) -> Result<Vec<String>> {
     let mut all = snapshot(conn, name).await?;
     let c: Option<String> = conn
@@ -256,7 +250,6 @@ async fn state(conn: &mut Conn, name: &str) -> Result<Vec<String>> {
     Ok(all)
 }
 
-/// 覆盖原库：必须有自动备份，恢复后与备份时一致。
 async fn overwrite(env: &mut Env, saved: &Saved) -> Result {
     let original = state(&mut env.admin, "shop").await?;
     for sql in [
@@ -285,7 +278,6 @@ async fn overwrite(env: &mut Env, saved: &Saved) -> Result {
     let skip = json!({"backup_id":1,"skip_backup":true});
     let (out, _) = env.ok("restore_preview", skip, saved, None)?;
     assert!(out.get("backup_before").is_some_and(Value::is_null));
-    // 没有自动备份，或备份的不是目标库，都不执行。
     let before = state(&mut env.admin, "shop").await?;
     env.refuse("restore", input.clone(), saved, "changed")?;
     let wrong = env.backup("backup", json!({"databases":["other"]}))?;
@@ -302,7 +294,6 @@ async fn overwrite(env: &mut Env, saved: &Saved) -> Result {
     Ok(())
 }
 
-/// 恢复为副本：原库的数据、字符集和事件都不变。
 async fn copy(env: &mut Env, saved: &Saved) -> Result {
     let original = state(&mut env.admin, "shop").await?;
     let input = json!({"backup_id":1,"database":"副本 `x"});
@@ -313,7 +304,6 @@ async fn copy(env: &mut Env, saved: &Saved) -> Result {
     assert!(field(&out, "注意").contains("p 仍引用原库 shop"), "{out}");
     same(&original, &state(&mut env.admin, "shop").await?)?;
     let copied = snapshot(&mut env.admin, "副本 `x").await?;
-    // 除事件停用外与原库一致，另有一项为库的字符集。
     assert_eq!(copied.len(), original.len() - 1);
     let differ: Vec<_> = copied
         .iter()
@@ -383,7 +373,6 @@ async fn verify(env: &mut Env, saved: &Saved) -> Result {
     assert_eq!(field(&out, "结论"), "可以恢复");
     assert!(field(&out, "已核对").contains("2 张表，"), "{out}");
     assert_eq!(field(&out, "临时库"), "已删除");
-    // 行数或对象数与备份时不同，必须报告。
     for (pointer, text) in [
         ("/summary/databases/0/tables/0/rows", "行"),
         ("/summary/databases/0/triggers", "触发器"),
@@ -401,7 +390,6 @@ async fn verify(env: &mut Env, saved: &Saved) -> Result {
     Ok(())
 }
 
-/// 多库备份只能恢复到原库名，账号所在的系统库不恢复。
 async fn several(env: &mut Env) -> Result {
     let saved = env.backup(
         "backup",
@@ -437,7 +425,6 @@ async fn several(env: &mut Env) -> Result {
     Ok(())
 }
 
-/// 不完整的导出不得覆盖已有的表。
 async fn partial(env: &mut Env) -> Result {
     let export = |extra: Value| {
         let mut v = json!({"database":"other","tables":["t"]});
@@ -469,7 +456,6 @@ async fn partial(env: &mut Env) -> Result {
         "invalid_input",
     )?;
     env.refuse("verify_backup", input.clone(), &saved, "invalid_input")?;
-    // 数据重复时中途失败，说明状态。
     let reply = env.run("restore", input, &saved, Some(&saved))?;
     let Err((e, _)) = reply else {
         return Err("duplicate restore succeeded".into());
@@ -505,7 +491,6 @@ async fn failures(env: &mut Env) -> Result {
     ] {
         let saved = env.handmade(sql, one.clone())?;
         let message = env.refuse("restore", input.clone(), &saved, reason)?;
-        // 同一块中的危险内容在发送前已被发现。
         if touched && reason == "restore_failed" {
             assert!(
                 message.contains("不完整") && message.contains("第 "),
@@ -516,14 +501,12 @@ async fn failures(env: &mut Env) -> Result {
         env.admin.query_drop("DROP DATABASE broken").await?;
     }
     assert_eq!(env.number("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='shop' AND table_name='logs'").await?, 1);
-    // 压缩内容损坏。
     let saved = env.handmade(&"CREATE TABLE a (id INT);\n".repeat(2000), one)?;
     let path = saved.0["path"].as_str().ok_or("path")?;
     let bytes = fs::read(path)?;
     fs::write(path, &bytes[..bytes.len() - 12])?;
     env.refuse("verify_backup", json!({"backup_id":1}), &saved, "damaged")
         .or_else(|_| {
-            // 重复建表的错误可能先于文件结尾出现。
             env.refuse(
                 "verify_backup",
                 json!({"backup_id":1}),
@@ -535,7 +518,6 @@ async fn failures(env: &mut Env) -> Result {
     Ok(())
 }
 
-/// 取消后客户端与服务端会话都已结束，且密码不外露。
 async fn cancel(env: &mut Env) -> Result {
     let slow = summary(json!([{"name":"a","rows":0,"estimate":0}]));
     let saved = env.handmade("CREATE TABLE a (id INT);\nSELECT SLEEP(300);\n", slow)?;
@@ -574,35 +556,8 @@ async fn import(env: &mut Env) -> Result {
     let dir = env.tmp.path().to_owned();
     let none = Saved(Value::Null);
     let _ = none;
-    let write = |name: &str, text: &str| -> Result<PathBuf> {
-        let path = dir.join(name);
-        if name.ends_with(".gz") {
-            gzip(&path, text)?;
-        } else {
-            fs::write(&path, text)?;
-        }
-        Ok(path)
-    };
+    let write = |name: &str, text: &str| write_import(&dir, name, text);
     let mark = dir.join("executed");
-    let go = |env: &mut Env, action: &str, input: Value, before: Option<&Saved>| -> Result<Reply> {
-        let extra = before.map_or(
-            json!({}),
-            |b| json!({"backup_before":{"id":77,"summary":b.0["summary"]}}),
-        );
-        env.plugin
-            .begin_with(action, input, &env.c.clone(), extra)?;
-        let (out, logs) = env.plugin.end()?;
-        Ok(match out {
-            Ok(v) => Ok((v, logs)),
-            Err(e) => Err((e, logs)),
-        })
-    };
-    let reason = |r: Reply| {
-        r.err()
-            .map(|(e, _)| e["data"]["reason"].clone())
-            .unwrap_or_default()
-    };
-    // 客户端命令不会在本机执行。
     let shell = mark.display();
     for (i, command) in [
         format!("\\! touch {shell}"),
@@ -618,12 +573,12 @@ async fn import(env: &mut Env) -> Result {
     .enumerate()
     {
         let path = write(&format!("evil{i}.sql"), &format!("{command}\n"))?;
-        let _ = go(env, "import", json!({"path":path,"database":"imp"}), None)?;
+        let _ = run_import(env, "import", json!({"path":path,"database":"imp"}), None)?;
         assert!(!mark.exists(), "执行了 {command}");
     }
     let nested = write("nested.sql", "CREATE TABLE sourced (id INT);\n")?;
     let path = write("source.sql", &format!("source {}\n", nested.display()))?;
-    let _ = go(env, "import", json!({"path":path,"database":"imp"}), None)?;
+    let _ = run_import(env, "import", json!({"path":path,"database":"imp"}), None)?;
     let path = write(
         "infile.sql",
         &format!(
@@ -631,47 +586,47 @@ async fn import(env: &mut Env) -> Result {
             nested.display()
         ),
     )?;
-    assert!(go(env, "import", json!({"path":path,"database":"imp"}), None)?.is_err());
+    assert!(run_import(env, "import", json!({"path":path,"database":"imp"}), None)?.is_err());
     let sql = "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='imp' AND table_name='sourced'";
     assert_eq!(env.number(sql).await?, 0);
     assert_eq!(env.number("SELECT COUNT(*) FROM imp.l").await?, 0);
     env.admin.query_drop("DROP DATABASE imp").await?;
-    // 正常导入，含分隔符与中文，压缩与否均可。
     let text = "CREATE TABLE t (id INT PRIMARY KEY, n VARCHAR(20) CHARACTER SET utf8mb4);\r\nINSERT INTO t VALUES (1,'中文😀');\nDELIMITER //\nCREATE PROCEDURE q() BEGIN SELECT 1; SELECT 2; END//\nDELIMITER ;\nINSERT INTO t VALUES (2,'无换行')";
     for name in ["ok.sql", "ok.SQL.gz"] {
         let path = write(name, text)?;
         let input = json!({"path":path,"database":"imp"});
-        let (out, _) =
-            go(env, "import_preview", input.clone(), None)?.map_err(|(e, _)| e.to_string())?;
+        let (out, _) = run_import(env, "import_preview", input.clone(), None)?
+            .map_err(|(e, _)| e.to_string())?;
         assert!(
             out.get("backup_before").is_none() && field(&out, "开头内容").contains("中文"),
             "{out}"
         );
-        go(env, "import", input.clone(), None)?.map_err(|(e, _)| e.to_string())?;
+        run_import(env, "import", input.clone(), None)?.map_err(|(e, _)| e.to_string())?;
         assert_eq!(
             env.number("SELECT COUNT(*) FROM imp.t WHERE n IN ('中文😀','无换行')")
                 .await?,
             2
         );
-        // 再次导入会写入已有内容，须先备份。
-        let (out, _) =
-            go(env, "import_preview", input.clone(), None)?.map_err(|(e, _)| e.to_string())?;
+        let (out, _) = run_import(env, "import_preview", input.clone(), None)?
+            .map_err(|(e, _)| e.to_string())?;
         assert_eq!(out["backup_before"]["input"]["databases"], json!(["imp"]));
-        assert_eq!(reason(go(env, "import", input.clone(), None)?), "changed");
+        assert_eq!(
+            import_reason(run_import(env, "import", input.clone(), None)?),
+            "changed"
+        );
         let saved = env.backup("backup", json!({"databases":["imp"]}))?;
-        let Err((e, _)) = go(env, "import", input, Some(&saved))? else {
+        let Err((e, _)) = run_import(env, "import", input, Some(&saved))? else {
             return Err("duplicate import succeeded".into());
         };
         assert!(e["message"].to_string().contains("1050"), "{e}");
         env.admin.query_drop("DROP DATABASE imp").await?;
     }
-    // 文件指明的库同样需要备份。
     let path = write(
         "named.sql",
         "USE other;\nINSERT INTO shop.logs VALUES (5,5);\n",
     )?;
-    let (out, _) =
-        go(env, "import_preview", json!({"path":path}), None)?.map_err(|(e, _)| e.to_string())?;
+    let (out, _) = run_import(env, "import_preview", json!({"path":path}), None)?
+        .map_err(|(e, _)| e.to_string())?;
     assert_eq!(
         out["backup_before"]["input"]["databases"],
         json!(["other", "shop"])
@@ -689,7 +644,7 @@ async fn import(env: &mut Env) -> Result {
         let mut input = input;
         input["path"] = json!(write(name, text)?);
         assert_eq!(
-            reason(go(env, "import_preview", input, None)?),
+            import_reason(run_import(env, "import_preview", input, None)?),
             "invalid_input",
             "{name}"
         );
@@ -701,7 +656,7 @@ async fn import(env: &mut Env) -> Result {
         (dir.join("none.sql"), "read_failed"),
     ] {
         assert_eq!(
-            reason(go(
+            import_reason(run_import(
                 env,
                 "import_preview",
                 json!({"path":path,"database":"imp"}),
@@ -713,7 +668,6 @@ async fn import(env: &mut Env) -> Result {
     Ok(())
 }
 
-/// 崩溃遗留的临时库在下次验证时删除，他人的同类库不动。
 async fn crash(env: &mut Env, saved: &Saved) -> Result {
     let slow = summary(json!([]));
     let made = env.handmade("SELECT SLEEP(300);\n", slow)?;
@@ -734,4 +688,33 @@ async fn crash(env: &mut Env, saved: &Saved) -> Result {
     assert_eq!(fs::read_dir(env.tmp.path().join("data/verify"))?.count(), 0);
     let _ = env.server.port;
     Ok(())
+}
+
+fn run_import(env: &mut Env, action: &str, input: Value, before: Option<&Saved>) -> Result<Reply> {
+    let extra = before.map_or(
+        json!({}),
+        |b| json!({"backup_before":{"id":77,"summary":b.0["summary"]}}),
+    );
+    env.plugin
+        .begin_with(action, input, &env.c.clone(), extra)?;
+    let (out, logs) = env.plugin.end()?;
+    Ok(match out {
+        Ok(v) => Ok((v, logs)),
+        Err(e) => Err((e, logs)),
+    })
+}
+fn import_reason(r: Reply) -> Value {
+    r.err()
+        .map(|(e, _)| e["data"]["reason"].clone())
+        .unwrap_or_default()
+}
+
+fn write_import(dir: &std::path::Path, name: &str, text: &str) -> Result<PathBuf> {
+    let path = dir.join(name);
+    if name.ends_with(".gz") {
+        gzip(&path, text)?;
+    } else {
+        fs::write(&path, text)?;
+    }
+    Ok(path)
 }

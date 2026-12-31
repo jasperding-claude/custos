@@ -9,10 +9,8 @@ use serde_json::{Value, json};
 use tokio::time::{Duration, Instant, sleep};
 
 const MAX_LOCKS: usize = 200;
-/// 多个会话排队等同一行时，关系数按平方增长。
 const MAX_PAIRS: usize = 1000;
 
-/// 在服务端截断语句，避免传输和展示完整内容。
 fn statement(column: &str) -> String {
     format!("LEFT({column},200), CHAR_LENGTH({column})>200")
 }
@@ -43,7 +41,6 @@ pub async fn list(db: &mut Db, input: &Value, own: &[u32]) -> Result {
         sql += " AND id<>?";
         params.push((*id).into());
     }
-    // 关联双方单独读取，既不占普通行名额，也不受普通行筛选影响。
     let mut related = Vec::new();
     if !ids.is_empty() {
         let placeholders = vec!["?"; ids.len()].join(",");
@@ -57,21 +54,7 @@ pub async fn list(db: &mut Db, input: &Value, own: &[u32]) -> Result {
             .await?;
         sql += &format!(" AND id NOT IN ({placeholders})");
     }
-    for (key, column) in [("user", "user"), ("database", "db")] {
-        if let Some(v) = input[key].as_str().filter(|v| !v.is_empty()) {
-            sql += &format!(" AND {column}=?");
-            params.push(v.into());
-        }
-    }
-    if let Some(n) = input["min_seconds"].as_u64().filter(|n| *n > 0) {
-        sql += " AND time>=?";
-        params.push(n.into());
-    }
-    if input["include_idle"] == false {
-        sql += " AND command<>'Sleep'";
-    }
-    sql += " ORDER BY command='Sleep', time DESC, id LIMIT ?";
-    params.push((limit + 1).into());
+    let (sql, params) = session_filters(sql, params, input, limit);
     let params = Params::Positional(params);
     let mut rows = db.rows(&sql, params, QUERY).await?;
     let mut notes = vec![
@@ -108,7 +91,6 @@ pub async fn list(db: &mut Db, input: &Value, own: &[u32]) -> Result {
         })
         .collect();
     let rows = hierarchy(rows, &locks);
-    // 与概况使用相同的全局计数，避免受账号可见范围、过滤和截断影响。
     let mut total = json!("未知");
     let mut active = json!("未知");
     match db
@@ -159,7 +141,6 @@ pub async fn list(db: &mut Db, input: &Value, own: &[u32]) -> Result {
     Ok(result)
 }
 
-// 按可见的阻塞边拓扑排序。多阻塞方取最大深度，环中无根时从剩余第一行断环。
 fn hierarchy(mut rows: Vec<Value>, locks: &[Value]) -> Vec<Value> {
     use std::collections::{BTreeSet, HashMap};
     let index: HashMap<_, _> = rows
@@ -187,7 +168,6 @@ fn hierarchy(mut rows: Vec<Value>, locks: &[Value]) -> Vec<Value> {
             }
         }
     }
-    // 就绪队列只包含关联会话，优先输出已就绪的子节点，普通会话保持原序。
     let mut ready: BTreeSet<_> = pending
         .iter()
         .copied()
@@ -234,7 +214,6 @@ fn hierarchy(mut rows: Vec<Value>, locks: &[Value]) -> Vec<Value> {
     out
 }
 
-/// 供界面从结果行直接进入终止会话，并填好需要核对的三项。
 fn kill_action(id: Option<u64>, user: Option<String>, host: Option<String>) -> Value {
     match (id, user, host) {
         (Some(id), Some(user), Some(host)) if !system(&user) && !host.is_empty() => {
@@ -248,7 +227,6 @@ fn system(user: &str) -> bool {
     matches!(user, "system user" | "event_scheduler")
 }
 
-/// 无法判断时按没有处理，提示中写明“可能”。通过角色授予的权限不在此表中。
 async fn process_privilege(db: &mut Db) -> bool {
     if let Some(v) = db.process {
         return v;
@@ -386,7 +364,6 @@ pub async fn locks(db: &mut Db) -> Result {
     Ok(result)
 }
 
-// 监测未启用或缺少权限时，不能把不完整的空结果标成正常。
 fn lock_metric(n: usize, unit: &str, partial: bool) -> Value {
     if n == 0 && partial {
         return json!({"title":"锁等待","value":"未知","tone":"warn"});
@@ -402,7 +379,6 @@ fn explain(kind: &str, e: Fault, need: &str) -> String {
     }
 }
 
-/// 8.0 将锁信息移到 performance_schema。MariaDB 与 5.7 相同。
 fn row_locks(modern: bool, pairs: bool) -> String {
     let source = if modern {
         "performance_schema.data_lock_waits w
@@ -470,7 +446,6 @@ fn metadata_locks(pairs: bool) -> String {
     )
 }
 
-/// 5.7 默认不监测元数据锁，此时查询结果为空，不能说成没有等待。
 async fn instrumented(db: &mut Db) -> Result<bool> {
     if let Some(v) = &db.mdl {
         return v.clone();
@@ -487,7 +462,6 @@ async fn instrumented(db: &mut Db) -> Result<bool> {
     result
 }
 
-/// 编号可能在重启后重复，因此同时核对账号和来源。
 async fn find(db: &mut Db, id: u64) -> Result<Option<Value>> {
     let sql = format!(
         "SELECT id,user,host,db,command,time,state,{} FROM information_schema.processlist WHERE id=?",
@@ -580,20 +554,17 @@ async fn transaction(db: &mut Db, id: &Value) -> String {
     }
 }
 
-/// `session` 来自刚完成的 `check`。
 pub async fn kill(mut db: Db, session: Value) -> Result {
     let id = session["id"]
         .as_u64()
         .ok_or_else(|| Fault::new("invalid_input", "会话编号不正确"))?;
     db.log(LogLevel::Warn, format!("终止会话 {id}")).await;
-    // KILL 不支持参数绑定，编号已是整数。
     match db.rows(&format!("KILL CONNECTION {id};"), (), QUERY).await {
         Ok(_) => (),
         Err(e) if e.reason == "session_missing" => {
             db.close().await;
             return Err(Fault::new("session_missing", "该会话在执行前已经结束"));
         }
-        // 指令可能已经生效，不能说成没有执行。
         Err(e) if matches!(e.reason, "timeout" | "disconnected") => {
             return Err(Fault::new(
                 "unknown_result",
@@ -637,4 +608,29 @@ fn cycles_and_shared_waiters() {
     assert_eq!(result[0]["tones"]["seconds"], "bad");
     assert_eq!(result[4]["id"], 5);
     assert_eq!(result[4]["level"], 3);
+}
+
+fn session_filters(
+    mut sql: String,
+    mut params: Vec<Sql>,
+    input: &Value,
+    limit: u64,
+) -> (String, Vec<Sql>) {
+    for (key, column) in [("user", "user"), ("database", "db")] {
+        if let Some(v) = input[key].as_str().filter(|v| !v.is_empty()) {
+            sql += &format!(" AND {column}=?");
+            params.push(v.into());
+        }
+    }
+    if let Some(n) = input["min_seconds"].as_u64().filter(|n| *n > 0) {
+        sql += " AND time>=?";
+        params.push(n.into());
+    }
+    if input["include_idle"] == false {
+        sql += " AND command<>'Sleep'";
+    }
+    sql += " ORDER BY command='Sleep', time DESC, id LIMIT ?";
+    params.push((limit + 1).into());
+
+    (sql, params)
 }

@@ -1,13 +1,6 @@
 import { defineStore } from 'pinia'
 import { inject, ref, shallowRef, type InjectionKey } from 'vue'
-import type {
-  Catalog,
-  Connection,
-  Entry,
-  Observer,
-  Task,
-  Transport,
-} from './api'
+import type { Catalog, Connection, Entry, Observer, Task, Transport } from './api'
 export const transport: InjectionKey<Transport> = Symbol()
 export const labels: Record<string, string> = {
   queued: '排队中',
@@ -62,7 +55,6 @@ export const useSession = defineStore('session', () => {
     listeners.add(fn)
     return () => listeners.delete(fn)
   }
-  /** 等待任务结束。alive 返回 false 后放弃等待，返回 undefined。 */
   async function settled(id: number, alive: () => boolean) {
     let changed = false
     let wake: (() => void) | undefined
@@ -76,7 +68,6 @@ export const useSession = defineStore('session', () => {
         changed = false
         const task = await api.task(id)
         if (task.ended_at) return alive() ? task : undefined
-        // 事件流可能正在重连，因此仍定时查询。
         if (!changed)
           await new Promise<void>((resolve) => {
             wake = resolve

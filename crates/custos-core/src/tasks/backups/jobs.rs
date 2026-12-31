@@ -1,13 +1,11 @@
 use super::*;
 
-/// 以已有备份为输入的动作。
 fn reads(a: &custos_protocol::Action) -> bool {
     matches!(
         a.implements.as_deref(),
         Some("backup.restore/v1" | "backup.verify/v1")
     )
 }
-/// 自动备份已成功且仍可用时返回其编号与摘要。
 pub(in crate::tasks) async fn completed(
     db: &mut SqliteConnection,
     id: i64,
@@ -19,7 +17,6 @@ pub(in crate::tasks) async fn completed(
         summary: b.summary,
     })
 }
-// 清单的插件编号不能以 @ 开头。校验任务只走队列，不启动插件或解密凭据。
 pub(in crate::tasks) const CORE: &str = "@core";
 pub(in crate::tasks) fn reference(
     host: &PluginHost,
@@ -65,7 +62,6 @@ fn check(b: &Backup, plugin: &str) -> Result<()> {
     Ok(())
 }
 impl TaskEngine {
-    /// 从预览结果中取得执行前须完成的备份。预览是否有效由写入任务的事务核对。
     pub(in crate::tasks) async fn backup_before(
         &self,
         plugin: &str,
@@ -161,7 +157,6 @@ pub(in crate::tasks) enum Commit {
         name: String,
     },
     Verified(i64, bool),
-    /// 已由插件实际恢复并核对。
     Tested(i64),
     Discard,
 }
@@ -244,7 +239,6 @@ impl Job {
             Err(e) => Err(e),
             Ok((reply, mut guard)) => {
                 guard.0 = None;
-                // 取消可能发生在预检结束和 Invoke 入队之间。
                 if *self.cancel.borrow() {
                     let _ = host.cancel(plugin, &self.id.to_string()).await;
                 }
@@ -383,7 +377,6 @@ fn failure(e: TaskError) -> End {
 }
 
 impl Store {
-    /// 记录工作目录并返回同类备份上次的大小。提交结果不明而重试时沿用已有记录。
     async fn plan_backup(
         &mut self,
         id: i64,
@@ -410,7 +403,6 @@ impl Store {
         .bind(root)
         .fetch_one(&mut *tx)
         .await?;
-        // 显式等待提交完成，不能把 RETURNING 的第一行当成持久化成功。
         tx.commit().await?;
         Ok((slug, last.unwrap_or_default() as u64))
     }
@@ -571,7 +563,6 @@ mod tests {
         };
         let dir = |name: &str| tmp.path().join(name);
         let blank = "";
-        // 标识写入后、数据库登记前中断；标识只写了一半；换用新数据库。
         for (root, content) in [
             ("full", "ab".repeat(16)),
             ("half", "ab".into()),
@@ -595,8 +586,6 @@ mod tests {
             Err(TaskError::BackupRoot)
         ));
         assert_eq!(fs::read_dir(dir("user"))?.count(), 1);
-        // 数据目录内的备份目录被删除后重建；外部目录可能只是没有挂载，不能重建。
-        // 上级目录为符号链接时同样如此，macOS 的临时目录即是。
         #[cfg(unix)]
         {
             fs::create_dir(dir("real"))?;
@@ -651,7 +640,6 @@ mod tests {
         tokio::task::spawn_blocking(move || fs::create_dir(unknown)).await??;
         let (updates, _stream) = mpsc::channel(32);
         let (_signal, open) = watch::channel(false);
-        // 2 工作目录中断，3 改名后终态事务失败，4 已提交，5、6 在删除各阶段中断。
         for id in 2..=6 {
             sqlx::query("INSERT INTO tasks(id,plugin,plugin_version,action,input,state,created_at) VALUES(?,'example','1','create','{}','running',1)").bind(id).execute(&mut store.db).await?;
             let slug = format!("test-{id}");
@@ -724,7 +712,6 @@ mod tests {
             if id == 6 {
                 blocking(move || b.location.delete(&b.files)).await?;
             } else {
-                // 登记的文件被换成链接，仍能删除且不影响链接目标。
                 #[cfg(unix)]
                 {
                     let file = b.location.dir().join("nested").join("file");
@@ -735,6 +722,12 @@ mod tests {
         }
         pool.close().await;
         store.db.close().await?;
+        check_recovered_backups(path, root_path).await
+    }
+    async fn check_recovered_backups(
+        path: std::path::PathBuf,
+        root_path: std::path::PathBuf,
+    ) -> Test {
         let (mut store, pool) = Store::open(&path).await?;
         store.recover().await?;
         store.init_backups(root_path.clone(), false).await?;

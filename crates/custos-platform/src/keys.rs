@@ -1,4 +1,3 @@
-//! 主密钥后端。调用方在阻塞线程中执行，并保证同一数据目录只有一个写入者。
 use custos_protocol::Secret;
 use std::{
     io::{self, Write},
@@ -96,7 +95,10 @@ mod native {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
+#[allow(
+    unsafe_code,
+    reason = "Security framework owns the returned keychain buffer until release"
+)]
 mod native {
     use super::*;
     use std::ffi::c_void;
@@ -131,7 +133,6 @@ mod native {
     pub fn read(account: &str) -> Result<Option<MasterKey>, KeyError> {
         let mut len = 0;
         let mut data = null_mut();
-        // 安全性：只传有效字节串和输出指针，成功后按系统给出的长度检查并释放一次。
         unsafe {
             match SecKeychainFindGenericPassword(
                 null_mut(),
@@ -153,7 +154,6 @@ mod native {
         }
     }
     pub fn create(account: &str, key: &MasterKey) -> Result<(), KeyError> {
-        // 安全性：系统同步复制这三个有效缓冲区，不请求返回对象。
         let status = unsafe {
             SecKeychainAddGenericPassword(
                 null_mut(),
@@ -175,7 +175,10 @@ mod native {
 }
 
 #[cfg(windows)]
-#[allow(unsafe_code)]
+#[allow(
+    unsafe_code,
+    reason = "Credential Manager requires native pointers and CredFree"
+)]
 mod native {
     use super::*;
     use windows_sys::Win32::{
@@ -187,7 +190,6 @@ mod native {
     }
     pub fn read(account: &str) -> Result<Option<MasterKey>, KeyError> {
         let mut ptr = std::ptr::null_mut();
-        // 安全性：名称以零结尾。成功后复制指定长度的数据再释放系统分配的结构。
         unsafe {
             if CredReadW(target(account).as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr) == 0 {
                 return if GetLastError() == ERROR_NOT_FOUND {
@@ -213,7 +215,6 @@ mod native {
             Persist: CRED_PERSIST_LOCAL_MACHINE,
             ..Default::default()
         };
-        // 安全性：CredWriteW 同步读取结构内的名称和密钥，不保留指针。
         if unsafe { CredWriteW(&entry, 0) } == 0 {
             Err(KeyError::Unavailable)
         } else {
@@ -250,7 +251,10 @@ fn private_file_is_exclusive_and_checked() -> Result<(), Box<dyn std::error::Err
 }
 
 #[cfg(windows)]
-#[allow(unsafe_code)]
+#[allow(
+    unsafe_code,
+    reason = "Windows owner-only file creation and SID checks require native descriptors"
+)]
 pub(super) mod windows_file {
     use std::{
         fs::File,
@@ -270,9 +274,7 @@ pub(super) mod windows_file {
     };
 
     pub fn create(path: &Path) -> io::Result<File> {
-        // 禁止继承父目录权限，仅允许文件属主访问。安全描述符在打开完成后释放。
         let mut descriptor = null_mut();
-        // 安全性：输入是以零结尾的常量，描述符仅在 CreateFileW 调用期间借用。
         unsafe {
             if ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 windows_sys::core::w!("D:P(A;;FA;;;OW)"),
@@ -314,8 +316,6 @@ pub(super) mod windows_file {
         let mut length = 0;
         let mut owner = null_mut();
         let mut descriptor = null_mut();
-        // 安全性：缓冲区按指针对齐，包含 TOKEN_USER 及其 SID。仅在系统调用成功后
-        // 读取指针，在释放描述符之前比较两个 SID，不关闭借用的文件句柄。
         unsafe {
             if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
                 return Err(io::Error::last_os_error());
