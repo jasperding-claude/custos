@@ -123,9 +123,10 @@ it('从结果选取节点，创建网络图并转到接收动作', async () => {
     routes: [{ path: '/:p(.*)*', component: {} }],
   })
   show(
-    () => h(Result, { view: 'topology', data: graph }),
+    () => h(Result, { view: 'topology', data: { ...graph, summary: { notes: ['未测带宽'] } } }),
     (a) => a.use(pinia).use(router).provide(transport, http),
   )
+  expect(root.textContent).toContain('未测带宽')
   const session = useSession(pinia)
   session.catalog = catalog as unknown as Catalog
   await tick()
@@ -210,3 +211,108 @@ it('网络图结果表用方向键切换连线并同步详情', async () => {
   expect(buttons[1].closest('tr')?.getAttribute('aria-selected')).toBe('true')
   expect(root.querySelector('.detail h3')?.textContent).toContain('10.0.0.1')
 })
+it('缩放和拖动画布后可自动排列复位，取消点击不改变选择', async () => {
+  show(() => h(TopologyView, { graph }))
+  await tick()
+  const svg = root.querySelector('svg')!
+  const transform = () => svg.querySelector('g')!.getAttribute('transform')!
+  const scale = () => Number(transform().split('scale(')[1].slice(0, -1))
+  const initial = transform(),
+    k = scale()
+  field('缩小').click()
+  expect(scale()).toBeCloseTo(k * 0.8)
+  field('放大').click()
+  expect(scale()).toBeCloseTo(k)
+  svg.dispatchEvent(new WheelEvent('wheel', { ctrlKey: true, deltaY: 100 }))
+  expect(scale()).toBeLessThan(k)
+  const before = scale()
+  for (const [type, scale] of [
+    ['gesturestart', 1],
+    ['gesturechange', 2],
+  ] as const)
+    svg.dispatchEvent(Object.assign(new Event(type), { scale, clientX: 50, clientY: 10 }))
+  expect(scale()).toBeCloseTo(before * 2)
+  const zoomed = transform()
+  await pointer('svg', [35, 40])
+  expect(transform()).not.toBe(zoomed)
+  await click('自动排列')
+  expect(transform()).toBe(initial)
+  root
+    .querySelector('[data-node="db"]')!
+    .dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }))
+  svg.dispatchEvent(new Event('pointercancel'))
+  svg.dispatchEvent(new Event('pointerup'))
+  await tick()
+  expect(root.querySelector('.detail')).toBeNull()
+  await pointer('[data-line]')
+  expect(root.querySelector('.detail')).toBeTruthy()
+  field('关闭详情').click()
+  await tick()
+  expect(root.querySelector('.detail')).toBeNull()
+  const rows = root.querySelectorAll<HTMLTableRowElement>('.edge-table tbody tr')
+  rows[0].click()
+  await tick()
+  expect(rows[0].getAttribute('aria-selected')).toBe('true')
+  rows[1].dispatchEvent(new MouseEvent('contextmenu'))
+  await tick()
+  expect(rows[1].getAttribute('aria-selected')).toBe('true')
+})
+it('列表按状态筛选，详情与复选框同步选取，替换图后清空选择', async () => {
+  const model = ref<Graph>(graph)
+  show(() => h(TopologyView, { graph: model.value, pickable: true }))
+  await click('显示列表')
+  await type(field('按状态筛选'), 'unstable', 'change')
+  expect(root.querySelector('.nodes')!.textContent).toContain('10.2.0.5')
+  expect(root.querySelector('.nodes')!.textContent).not.toContain('10.0.0.7')
+  field('选取 10.2.0.5').click()
+  await click('10.2.0.5')
+  expect(button('取消选取')).toBeTruthy()
+  await click('取消选取')
+  expect(field('选取 10.2.0.5').checked).toBe(false)
+  field('选取 10.2.0.5').click()
+  await tick()
+  await click('清空选取')
+  expect(field('选取 10.2.0.5').checked).toBe(false)
+  field('选取 10.2.0.5').click()
+  await type(field('按状态筛选'), '', 'change')
+  model.value = {
+    ...graph,
+    nodes: [{ ...graph.nodes[0], ports: [{ port: 80, service: 'HTTP' }] }, ...graph.nodes.slice(1)],
+  }
+  await tick()
+  expect(field('选取 10.2.0.5').checked).toBe(false)
+  await click('本机')
+  expect(root.textContent).toContain('开放端口：80 HTTP')
+})
+it('编辑节点属性与带宽要求，清除配置再删除连线', async () => {
+  const model = ref<Graph>({ ...graph, edges: [graph.edges[0]] })
+  show(() =>
+    h(TopologyView, {
+      graph: model.value,
+      editable: true,
+      'onUpdate:graph': (g: Graph) => (model.value = g),
+    }),
+  )
+  const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+  field('新节点名称').dispatchEvent(enter)
+  expect(enter.defaultPrevented).toBe(true)
+  await pointer('[data-line]')
+  const inputs = root.querySelectorAll<HTMLInputElement>('.detail label input,.detail label select')
+  await type(inputs[0], ' 目标 ', 'change')
+  await type(inputs[1], 'db.test', 'change')
+  await type(inputs[2], 'gateway', 'change')
+  expect(model.value.nodes[2]).toMatchObject({ label: '目标', address: 'db.test', kind: 'gateway' })
+  const bandwidth = fieldByPlaceholder('Mbit/s，留空不测')
+  const port = fieldByPlaceholder('默认 5201')
+  await type(bandwidth, '50', 'change')
+  await type(port, '5800', 'change')
+  expect(model.value.edges[0].bandwidth).toEqual({ min_mbps: 50, port: 5800 })
+  await type(bandwidth, '', 'change')
+  await type(port, '', 'change')
+  expect(model.value.edges[0]).not.toHaveProperty('bandwidth')
+  await click('删除连线')
+  expect(model.value.edges).toHaveLength(0)
+})
+function fieldByPlaceholder(text: string) {
+  return root.querySelector<HTMLInputElement>('[placeholder="' + text + '"]')!
+}

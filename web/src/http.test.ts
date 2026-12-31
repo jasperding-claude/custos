@@ -120,3 +120,154 @@ it('查询参数只含已设置的条件', async () => {
     'audit?event=task.created',
   ])
 })
+it('成功响应被截断时给出明确错误', async () => {
+  const { fetch } = setup()
+  fetch.mockResolvedValueOnce(new Response('{"items":'))
+  await expect(http.plugins()).rejects.toMatchObject({
+    code: 'invalid_response',
+    message: '服务响应不完整',
+  })
+})
+it('退避中切回页面立即重连并取消原定重试', async () => {
+  const { fetch, observer } = setup()
+  const doc = Object.assign(new EventTarget(), { visibilityState: 'visible' })
+  vi.stubGlobal('document', doc)
+  fetch.mockRejectedValueOnce(new Error()).mockResolvedValueOnce(new Response('', { status: 401 }))
+  const stop = http.subscribe(observer)
+  await tick()
+  expect(observer.status).toHaveBeenLastCalledWith('正在重连')
+  doc.dispatchEvent(new Event('visibilitychange'))
+  expect(fetch).toHaveBeenCalledTimes(2)
+  await tick(2000)
+  expect(fetch).toHaveBeenCalledTimes(2)
+  stop()
+})
+function requests() {
+  const sent: unknown[] = []
+  const api = createTransport(async (path, init) => {
+    sent.push([
+      init?.method ?? 'GET',
+      path,
+      ...(typeof init?.body === 'string' ? [JSON.parse(init.body)] : []),
+    ])
+    return Response.json({})
+  })
+  return { api, sent }
+}
+it('备份操作使用版本、确认名和文件序号，预检成功才交给浏览器', async () => {
+  const { api, sent } = requests()
+  const link = { href: '', download: 'none', click: vi.fn() }
+  vi.stubGlobal('document', { createElement: () => link })
+  await api.backup(4)
+  await api.patchBackup(4, 2, { locked: true })
+  await api.verifyBackup(4)
+  await expect(api.download(4, 1, new AbortController().signal)).resolves.toContain('已交给浏览器')
+  expect(link.href).toBe('/api/backups/4/files/1')
+  expect(link.download).toBe('')
+  expect(link.click).toHaveBeenCalledOnce()
+  await api.deleteBackup(4, '库')
+  expect(sent).toEqual([
+    ['GET', 'backups/4'],
+    ['PATCH', 'backups/4', { version: 2, locked: true }],
+    ['POST', 'backups/4/verify'],
+    ['HEAD', 'backups/4/files/1'],
+    ['DELETE', 'backups/4', { name: '库' }],
+  ])
+})
+it('调度请求保留时区、策略、版本和历史游标', async () => {
+  const { api, sent } = requests()
+  const rule = { cron: '0 1 * * *', zone: 'Asia/Shanghai' }
+  const plan = {
+    ...rule,
+    name: '每日',
+    connection_id: 2,
+    input: {},
+    enabled: true,
+    catch_up: false,
+    keep_count: 7,
+    keep_days: null,
+  }
+  await api.previewSchedule(rule.cron, rule.zone)
+  await api.createSchedule('p', 'a', plan)
+  await api.updateSchedule(3, 5, plan)
+  await api.runSchedule(3)
+  await api.runs(3, 18)
+  await api.deleteSchedule(3, 6)
+  expect(sent).toEqual([
+    ['POST', 'schedules/preview', rule],
+    ['POST', 'schedules', { plugin: 'p', action: 'a', ...plan }],
+    ['PUT', 'schedules/3', { version: 5, ...plan }],
+    ['POST', 'schedules/3/run'],
+    ['GET', 'schedules/3/runs?before=18'],
+    ['DELETE', 'schedules/3?version=6'],
+  ])
+})
+it('取消与历史使用任务编号，配置更新与删除携带版本', async () => {
+  const { api, sent } = requests()
+  const content = { plugin: 'p', action: 'a', name: 'x', input: { v: 1 } }
+  await api.cancel(7)
+  await api.history(7, 10, 50)
+  await api.presets()
+  await api.preset(8)
+  await api.createPreset(content, 4)
+  await api.updatePreset(8, 2, 'y', {}, 4)
+  await api.deletePreset(8, 3)
+  expect(sent).toEqual([
+    ['POST', 'tasks/7/cancel'],
+    ['GET', 'tasks/7/events?after=10&limit=50'],
+    ['GET', 'presets'],
+    ['GET', 'presets/8'],
+    ['POST', 'presets', { ...content, connection_id: 4 }],
+    ['PUT', 'presets/8', { name: 'y', version: 2, input: {}, connection_id: 4 }],
+    ['DELETE', 'presets/8?version=3'],
+  ])
+})
+it('连接修改保留采集开关和版本，候选凭据测试和选定按指定侧提交', async () => {
+  const { api, sent } = requests()
+  const fields = {
+    name: '库',
+    config: {},
+    environment: 'test' as const,
+    secrets: {},
+    metrics_enabled: true,
+  }
+  const draft = { plugin: 'db', ...fields }
+  const confirm = { name: '库', preview_task: 9 }
+  await api.connections()
+  await api.connection(4)
+  await api.createConnection(draft)
+  await api.testDraft(draft, 4)
+  await api.updateConnection(4, 3, draft)
+  await api.metrics(4, 24, new AbortController().signal)
+  await api.rotate(4, { value: 'sample' }, {}, confirm)
+  await api.testConnection(4, 'staged')
+  await api.resolveRotation(4, 'staged', 5)
+  await api.deleteConnection(4, 6)
+  expect(sent).toEqual([
+    ['GET', 'connections'],
+    ['GET', 'connections/4'],
+    ['POST', 'connections', draft],
+    ['POST', 'connections/test', { ...draft, id: 4 }],
+    ['PUT', 'connections/4', { ...fields, version: 3 }],
+    ['GET', 'connections/4/metrics?hours=24'],
+    ['POST', 'connections/4/rotate', { secrets: { value: 'sample' }, input: {}, confirm }],
+    ['POST', 'connections/4/test?use=staged'],
+    ['POST', 'connections/4/resolve', { use: 'staged', version: 5 }],
+    ['DELETE', 'connections/4?version=6'],
+  ])
+})
+it('下载预检失败时返回服务提示且不触发浏览器下载', async () => {
+  const createElement = vi.fn()
+  vi.stubGlobal('document', { createElement })
+  const send = vi.fn(async () =>
+    Response.json({ error: { code: 'missing', message: '文件不存在' } }, { status: 404 }),
+  )
+  await expect(
+    createTransport(send).download(3, 0, new AbortController().signal),
+  ).rejects.toMatchObject({ code: 'missing', message: '文件不存在' })
+  expect(send).toHaveBeenCalledWith(
+    'backups/3/files/0',
+    expect.objectContaining({ method: 'HEAD' }),
+  )
+  expect(createElement).not.toHaveBeenCalled()
+})

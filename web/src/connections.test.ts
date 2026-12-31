@@ -1,215 +1,33 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { createApp, nextTick } from 'vue'
-import { createMemoryHistory, createRouter } from 'vue-router'
-import { createPinia } from 'pinia'
-import {
-  ApiError,
-  type Catalog,
-  type Draft,
-  type Entry,
-  type Observer,
-  type Saved,
-  type Task,
-  type Transport,
-} from './api'
-import App from './App.vue'
-import Tasks from './Tasks.vue'
-import Audit from './Audit.vue'
-import ConnectionForm from './ConnectionForm.vue'
-import ConnectionPage from './ConnectionPage.vue'
-import Connections from './Connections.vue'
-import Detail from './Detail.vue'
-import Home from './Home.vue'
+import { it, expect, vi } from 'vitest'
+import { nextTick } from 'vue'
+import { ApiError, type Task, type Entry } from './api'
 import { split } from './connections'
 import { supported } from './schema'
-import { http } from './http'
-import { transport } from './session'
 import mysql from '../../plugins/mysql/schemas/connection.json'
-
-const none = { type: 'object', properties: {}, additionalProperties: false }
-const kill = {
-  type: 'object',
-  properties: { n: { type: 'integer', title: '编号' } },
-  required: ['n'],
-}
-const base = { mobile: true, result_view: 'text', connection: true }
-const catalog: Catalog = {
-  errors: [],
-  plugins: [
-    {
-      id: 'db',
-      name: '数据库',
-      version: '1.0.0',
-      connection: { schema: mysql, test: 'check' },
-      actions: [
-        { ...base, id: 'check', title: '检查', risk: 'safe', input_schema: none },
-        { ...base, id: 'view', title: '概况', risk: 'safe', input_schema: none },
-        { ...base, id: 'kill_preview', title: '预览终止', risk: 'safe', input_schema: kill },
-        {
-          ...base,
-          id: 'kill',
-          title: '终止',
-          risk: 'dangerous',
-          preview: 'kill_preview',
-          input_schema: kill,
-        },
-      ],
-    },
-  ],
-}
+import {
+  base,
+  none,
+  catalog,
+  saved,
+  tasks,
+  api,
+  observer,
+  root,
+  router,
+  stop,
+  seen,
+  record,
+  done,
+  settle,
+  open,
+  field,
+  type,
+  button,
+  click,
+  key,
+} from './testWorkspace'
 const SECRET = 'top-secret-value'
-let saved: Saved[],
-  tasks: Task[],
-  api: Transport,
-  observer: Observer,
-  root: HTMLElement,
-  router: ReturnType<typeof createRouter>,
-  stop: () => void
-let seen: Draft[]
-
-function record(c: Partial<Saved>): Saved {
-  return {
-    environment: 'production',
-    id: 1,
-    name: '生产库',
-    plugin: 'db',
-    version: 1,
-    config: { host: 'h1', port: 3306, user: 'ops', tls: 'preferred' },
-    secrets: ['password'],
-    last_test: null,
-    ...c,
-  }
-}
-function done(plugin: string, action: string, input: unknown, extra: Partial<Task> = {}) {
-  const t = {
-    id: tasks.length + 1,
-    plugin,
-    action,
-    input,
-    plugin_version: '1',
-    state: 'succeeded',
-    created_at: 1,
-    started_at: 1,
-    ended_at: 2,
-    error_code: null,
-    error_message: null,
-    result: { text: action + ' 的结果' },
-    ...extra,
-  } as Task
-  tasks.push(t)
-  return t
-}
-beforeEach(() => {
-  localStorage.clear()
-  HTMLDialogElement.prototype.showModal = function () {
-    this.open = true
-  }
-  HTMLDialogElement.prototype.close = function () {
-    this.open = false
-  }
-  saved = [record({})]
-  tasks = []
-  seen = []
-  api = {
-    ...http,
-    plugins: vi.fn(async () => catalog),
-    presets: async () => ({ items: [] }),
-    history: async () => ({ items: [], next: null }),
-    subscribe(o) {
-      observer = o
-      return () => {}
-    },
-    tasks: vi.fn(async () => ({ items: [], next: null })),
-    task: vi.fn(async (id: number) => tasks[id - 1]),
-    connections: vi.fn(async () => ({ items: saved })),
-    connection: vi.fn(async (id: number) => {
-      const c = saved.find((c) => c.id === id)
-      if (!c) throw new ApiError(404, 'connection_not_found', '找不到连接')
-      return c
-    }),
-    create: vi.fn(async (plugin, action, input) => done(plugin, action, input)),
-    createConnection: vi.fn(async (d: Draft) => {
-      seen.push({ ...d, secrets: { ...d.secrets } })
-      if (saved.some((c) => c.name === d.name))
-        throw new ApiError(409, 'connection_exists', '已有同名连接')
-      const c = record({ id: 2, name: d.name, secrets: Object.keys(d.secrets) })
-      saved.push(c)
-      return c
-    }),
-    updateConnection: vi.fn(async (id: number, version: number, d: Draft) => {
-      seen.push({ ...d, secrets: { ...d.secrets } })
-      const c = saved.find((c) => c.id === id)!
-      if (c.version !== version)
-        throw new ApiError(409, 'connection_conflict', '连接已被修改，请刷新后重试')
-      const updated = { ...c, name: d.name, environment: d.environment, version: version + 1 }
-      saved[saved.indexOf(c)] = updated
-      return updated
-    }),
-    deleteConnection: vi.fn(async (id: number) => {
-      saved = saved.filter((c) => c.id !== id)
-    }),
-    testConnection: vi.fn(async () => done('db', 'check', {})),
-    testDraft: vi.fn(async (d: Draft) => {
-      seen.push({ ...d, secrets: { ...d.secrets } })
-      return done('db', 'check', {})
-    }),
-    audit: vi.fn(async () => ({ items: [], next: null })),
-  }
-})
-afterEach(() => {
-  stop?.()
-  vi.restoreAllMocks()
-})
-async function settle() {
-  await new Promise<void>((resolve) => setImmediate(resolve))
-}
-async function open(path: string) {
-  root = document.body.appendChild(document.createElement('div'))
-  const id = (r: { params: Record<string, unknown> }) => ({ id: Number(r.params.id) })
-  router = createRouter({
-    history: createMemoryHistory(),
-    routes: [
-      { path: '/', component: Home },
-      { path: '/action/:plugin/:action', component: Home },
-      { path: '/views/:plugin/:view/:id', component: Home },
-      { path: '/connections', component: Connections },
-      { path: '/connections/new', component: ConnectionForm },
-      { path: '/connections/:id', component: ConnectionPage, props: id },
-      { path: '/connections/:id/edit', component: ConnectionForm, props: id },
-      { path: '/audit', component: Audit },
-      { path: '/tasks', component: Tasks },
-      { path: '/tasks/:id', component: Detail, props: id },
-    ],
-  })
-  await router.push(path)
-  const app = createApp(App)
-  app.use(createPinia()).use(router).provide(transport, api).mount(root)
-  stop = () => {
-    app.unmount()
-    root.remove()
-  }
-  await settle()
-}
-const field = (label: string) =>
-  root.querySelector<HTMLInputElement>('[aria-label="' + label + '"]')!
-async function type(label: string, value: string) {
-  const el = field(label)
-  el.value = value
-  el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input'))
-  await nextTick()
-}
-const button = (text: string) =>
-  Array.from(root.querySelectorAll<HTMLButtonElement>('main button,dialog[open] button')).find(
-    (b) => b.textContent?.trim() === text,
-  )
-async function click(text: string) {
-  const el = button(text)
-  if (!el) throw new Error('没有按钮 ' + text)
-  el.click()
-  await settle()
-}
-
 it('敏感字段从表单中拆出，其余字段均可生成', () => {
   const { plain, secrets } = split(mysql)
   expect(secrets.map((s) => s.key)).toEqual(['password'])
@@ -307,7 +125,7 @@ it('详情列出动作并带入连接，不单独显示预览动作', async () =
 })
 
 it('未选择连接不能执行，已删除的连接须重新选择', async () => {
-  saved = [record({ id: 1 }), record({ id: 2, name: '测试库' })]
+  saved.splice(0, saved.length, record({ id: 1 }), record({ id: 2, name: '测试库' }))
   await open('/action/db/view')
   await click('执行动作')
   expect(root.textContent).toContain('请选择连接')
@@ -456,11 +274,6 @@ it('审计按条件筛选并翻页', async () => {
   )
 })
 
-function key(target: EventTarget, key: string, options: KeyboardEventInit = {}) {
-  const e = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key, ...options })
-  target.dispatchEvent(e)
-  return e.defaultPrevented
-}
 it('按标签所属连接切换生产提示，改名与环境变更同步更新', async () => {
   saved.push(record({ id: 2, name: '测试', environment: 'test' }))
   await open('/action/db/view?connection=1')
@@ -491,7 +304,7 @@ it('恢复标签和审计筛选，动作输入和额外查询参数不写入存�
   await settle()
   expect(JSON.stringify(localStorage)).not.toMatch(/90887766|private-query/)
   stop()
-  saved = []
+  saved.splice(0)
   await open('/audit')
   expect(field('事件').value).toBe('connection.deleted')
   const tabs = () => Array.from(root.querySelectorAll<HTMLButtonElement>('[role=tab]'))
@@ -944,7 +757,7 @@ it('改密仅在确认时提交秘密，生成值隐藏、切换标签和提交�
 it('待确认时只提供手工测试，成功后才能选定', async () => {
   const failure = '权限不足。服务端拒绝了修改，请先测试原密码'
   const task = done('db', 'rotate', {}, { state: 'failed', error_message: failure })
-  saved = [record({ rotation_task: task.id })]
+  saved.splice(0, saved.length, record({ rotation_task: task.id }))
   api.resolveRotation = vi.fn(async () => (saved[0] = record({ version: 2 })))
   await open('/connections/1')
   expect(root.textContent).toContain('密码待确认')
@@ -959,4 +772,93 @@ it('待确认时只提供手工测试，成功后才能选定', async () => {
   await click('选用新密码')
   expect(api.resolveRotation).toHaveBeenCalledWith(1, 'staged', 1)
   expect(button('测试连接')).toBeDefined()
+})
+it('切换类型后使用 JSON 输入配置，采集设置随草稿测试发送并显示失败原因', async () => {
+  const p = catalog.plugins[0]
+  vi.mocked(api.plugins).mockResolvedValue({
+    errors: [],
+    plugins: [
+      p,
+      {
+        ...p,
+        id: 'raw',
+        metrics: 'metrics',
+        connection: {
+          test: 'check',
+          schema: { type: 'object', additionalProperties: { type: 'string' } },
+        },
+      },
+    ],
+  })
+  await open('/connections/new')
+  await type('类型', 'raw')
+  await type('JSON 参数', '{')
+  await click('测试连接')
+  expect(root.textContent).toContain('请输入有效的 JSON')
+  expect(api.testDraft).not.toHaveBeenCalled()
+  await type('JSON 参数', '{"host":"test.example"}')
+  root.querySelector<HTMLInputElement>('.connection-form input[type=checkbox]')!.click()
+  vi.mocked(api.testDraft).mockRejectedValueOnce(new Error('测试超时'))
+  await click('测试连接')
+  expect(root.textContent).toContain('测试超时')
+  expect(api.testDraft).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      plugin: 'raw',
+      metrics_enabled: false,
+      config: { host: 'test.example' },
+    }),
+    undefined,
+  )
+})
+it('编辑已删除的连接显示读取错误', async () => {
+  await open('/connections/9/edit')
+  expect(root.querySelector('.connection-form')?.textContent).toContain('找不到连接')
+})
+it('删除失焦后取消确认，连接进入改密待确认状态时刷新详情并保留任务入口', async () => {
+  const task = done('db', 'view', {}, { state: 'failed', error_message: '需要核对身份' })
+  vi.mocked(api.tasks).mockResolvedValue({ items: [task], next: null })
+  await open('/connections/1')
+  expect(root.querySelector('main')?.textContent).toContain('#1 · 概况')
+  await click('删除')
+  button('确认删除')!.dispatchEvent(new Event('blur'))
+  await settle()
+  expect(button('删除')).toBeTruthy()
+  expect(api.deleteConnection).not.toHaveBeenCalled()
+  saved[0] = record({ rotation_task: 1 })
+  observer.status('已连接')
+  await settle()
+  expect(root.querySelector('.rotation-error')?.textContent).toContain('需要核对身份')
+  vi.mocked(api.task).mockRejectedValue(new Error('不可用'))
+  observer.status('已连接')
+  await settle()
+  expect(root.querySelector('.rotation-error')).toBeNull()
+  expect(root.querySelector('main')?.textContent).toContain('改密任务 #1')
+})
+it('根级网络图连接保存时保留新节点和端口', async () => {
+  const plugin = catalog.plugins[0]
+  vi.mocked(api.plugins).mockResolvedValue({
+    errors: [],
+    plugins: [
+      {
+        ...plugin,
+        connection: { test: 'check', schema: { type: 'object', format: 'custos-topology' } },
+      },
+    ],
+  })
+  await open('/connections/new')
+  expect(field('新节点地址')).toBeTruthy()
+  await type('名称', '网络连接')
+  await type('新节点地址', 'router.test')
+  await type('新节点端口', '22')
+  await click('添加目标')
+  await click('保存')
+  expect(api.createConnection).toHaveBeenCalledWith(
+    expect.objectContaining({
+      name: '网络连接',
+      config: expect.objectContaining({
+        nodes: expect.arrayContaining([expect.objectContaining({ address: 'router.test' })]),
+        edges: [expect.objectContaining({ port: 22 })],
+      }),
+    }),
+  )
 })

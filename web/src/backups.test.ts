@@ -1,161 +1,8 @@
 // @vitest-environment jsdom
-import { it, vi, expect, afterEach } from 'vitest'
-import { createApp } from 'vue'
-import { createPinia } from 'pinia'
-import { createMemoryHistory, createRouter } from 'vue-router'
-import { transport } from './session'
-import App from './App.vue'
-import Home from './Home.vue'
-import { http } from './http'
-import {
-  ApiError,
-  type Task,
-  type Backup,
-  type Schedule,
-  type Transport,
-  type Summary,
-} from './api'
+import { it, expect, vi } from 'vitest'
+import { ApiError, type Task, type Schedule, type Summary, type Transport } from './api'
 import { day, health } from './backups'
-const file: Backup = {
-  id: 11,
-  plugin: 'generic',
-  action: 'dump',
-  connection_id: 1,
-  current_connection_name: '新名称',
-  connection_name: '旧名称',
-  created_at: 1,
-  size: 2048,
-  files: [{ path: 'a', size: 2048, sha256: 'abcd' }],
-  summary: { future: { field: 42 } },
-  verified: true,
-  verified_at: 2,
-  tested_at: null,
-  status: 'available',
-  source: 'before_change',
-  schedule_name: null,
-  schedule_id: null,
-  retain_until: 3,
-  locked: false,
-  version: 1,
-  note: '',
-  encrypted: false,
-}
-const schema = {
-  type: 'object',
-  properties: { artifact: { title: '副本', type: 'integer', format: 'custos-backup' } },
-  required: ['artifact'],
-}
-const base = { connection: true, mobile: true, result_view: 'text', input_schema: schema }
-let cleanup: () => void
-afterEach(() => {
-  vi.useRealTimers()
-  cleanup()
-  vi.restoreAllMocks()
-})
-const settle = () => new Promise((resolve) => setImmediate(resolve))
-const main = () => document.querySelector('main')!
-async function open(overrides: Partial<Transport> = {}, path = '/backups/1') {
-  localStorage.clear()
-  HTMLDialogElement.prototype.showModal = function () {
-    this.open = true
-  }
-  HTMLDialogElement.prototype.close = function () {
-    this.open = false
-    this.dispatchEvent(new Event('close'))
-  }
-  const router = createRouter({
-    history: createMemoryHistory(),
-    routes: [
-      { path: '/', component: Home },
-      { path: '/backups/:id?', component: Home },
-      { path: '/action/:plugin/:action', component: Home },
-      { path: '/:rest(.*)*', component: Home },
-    ],
-  })
-  const api: Transport = {
-    ...http,
-    plugins: async () => ({
-      plugins: [
-        {
-          id: 'generic',
-          name: '通用',
-          version: '1',
-          actions: [
-            {
-              ...base,
-              id: 'dump',
-              title: '快照',
-              implements: 'backup.create/v1',
-              input_schema: { type: 'object', properties: {} },
-              risk: 'caution',
-            },
-            { ...base, id: 'pre', title: '预览', risk: 'safe' },
-            {
-              ...base,
-              id: 'recover',
-              title: '回滚',
-              risk: 'dangerous',
-              preview: 'pre',
-              implements: 'backup.restore/v1',
-            },
-            {
-              ...base,
-              id: 'check',
-              title: '测试恢复',
-              risk: 'caution',
-              implements: 'backup.verify/v1',
-            },
-          ],
-        },
-      ],
-      errors: [],
-    }),
-    tasks: async () => ({ items: [], next: null }),
-    presets: async () => ({ items: [] }),
-    history: async () => ({ items: [], next: null }),
-    subscribe: () => () => {},
-    connections: async () => ({
-      items: [
-        {
-          id: 1,
-          name: '新名称',
-          environment: 'production',
-          config: { host: 'example' },
-          plugin: 'generic',
-          version: 1,
-          last_test: null,
-          secrets: [],
-        },
-      ],
-    }),
-    schedules: async () => ({ items: [] }),
-    backups: async () => ({ items: [file], next: null }),
-    backup: async () => file,
-    ...overrides,
-  }
-  await router.push(path)
-  const root = document.body.appendChild(document.createElement('div'))
-  const app = createApp(App)
-  app.use(createPinia()).use(router).provide(transport, api).mount(root)
-  cleanup = () => {
-    app.unmount()
-    root.remove()
-  }
-  await settle()
-  return router
-}
-const button = (text: string) =>
-  [...main().querySelectorAll('button')].find((b) => b.textContent?.trim() === text)!
-async function click(text: string) {
-  button(text).click()
-  await settle()
-}
-async function change(el: HTMLInputElement | HTMLSelectElement, value: string) {
-  el.value = value
-  el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
-  await settle()
-}
-const field = (selector: string) => main().querySelector<HTMLInputElement>(selector)!
+import { file, settle, main, open, button, click, change, field } from './testBackups'
 it('按能力预填目标与备份编号，确认预览及自动备份，显示跳转', async () => {
   const preview = {
     id: 20,
@@ -427,4 +274,132 @@ it('首页与备份页共享分页，空闲一分钟更新首页，十分钟和�
   document.querySelector<HTMLButtonElement>('[aria-label="刷新当前视图"]')!.click()
   await settle()
   expect(backups).toHaveBeenCalledTimes(16)
+})
+it('从概况切到连接备份，暂停与继续刷新，加载更多记录', async () => {
+  const items = Array.from({ length: 10 }, (_, i) => ({ ...file, id: 20 - i }))
+  const router = await open({ backups: async () => ({ items, next: null }) }, '/')
+  await click('暂停刷新')
+  expect(button('继续刷新')).toBeTruthy()
+  await router.push('/backups')
+  await settle()
+  await change(field('[aria-label="按连接筛选"]'), '1')
+  expect(router.currentRoute.value.path).toBe('/backups/1')
+  await click('暂停刷新')
+  expect(button('继续刷新')).toBeTruthy()
+  await click('继续刷新')
+  expect(main().querySelectorAll('tbody tr')).toHaveLength(8)
+  await click('加载更多备份')
+  expect(main().querySelectorAll('tbody tr')).toHaveLength(10)
+})
+it('深链接打开指定备份后清除查询参数，取消删除清除确认名，锁定后可校验', async () => {
+  const patchBackup = vi.fn().mockResolvedValue({ ...file, locked: true })
+  const verifyBackup = vi.fn().mockResolvedValue({ id: 66 })
+  const router = await open({ patchBackup, verifyBackup }, '/backups?backup=11')
+  expect(router.currentRoute.value.fullPath).toBe('/backups')
+  expect(main().querySelector('dialog[open]')?.textContent).toContain('备份 #11')
+  await click('删除')
+  await change(field('[aria-label="确认连接名称"]'), '新名称')
+  await click('取消')
+  await click('删除')
+  expect(field('[aria-label="确认连接名称"]').value).toBe('')
+  await click('取消')
+  await click('锁定')
+  expect(patchBackup).toHaveBeenCalledWith(11, 1, { locked: true })
+  expect(button('删除').disabled).toBe(true)
+  await click('校验文件')
+  expect(verifyBackup).toHaveBeenCalledWith(11)
+  expect(router.currentRoute.value.path).toBe('/tasks/66')
+})
+it('列表及详情都能取消下载，提示可以关闭并重试', async () => {
+  const download = vi
+    .fn<Transport['download']>()
+    .mockImplementation(
+      (_, __, signal) =>
+        new Promise((_, reject) =>
+          signal.addEventListener('abort', () => reject(new Error('下载已取消'))),
+        ),
+    )
+  await open({ download })
+  await click('下载')
+  expect(main().textContent).toContain('正在下载 #11')
+  await click('取消下载')
+  expect(main().textContent).toContain('下载已取消')
+  field('[aria-label="关闭下载提示"]').click()
+  await settle()
+  expect(main().textContent).not.toContain('下载已取消')
+  await click('更多')
+  await click('下载文件')
+  await click('取消下载')
+  expect(main().querySelector('dialog[open]')?.textContent).toContain('下载已取消')
+  field('dialog[open] .buttons button').click()
+  await settle()
+  download.mockResolvedValueOnce('文件已保存')
+  await click('下载')
+  expect(download).toHaveBeenLastCalledWith(11, 0, expect.anything())
+  expect(main().textContent).toContain('文件已保存')
+})
+it.each(['其他插件', '读取失败'])('测试恢复时提示备份%s，重新选择可用副本', async (reason) => {
+  const backup = vi.fn().mockResolvedValueOnce(file)
+  if (reason === '其他插件') backup.mockResolvedValueOnce({ ...file, plugin: 'other' })
+  else backup.mockRejectedValueOnce(new Error('读取失败'))
+  const backups = vi
+    .fn()
+    .mockResolvedValueOnce({ items: [file], next: null })
+    .mockResolvedValue({ items: [{ ...file, id: 12 }], next: null })
+  await open({ backup, backups })
+  await click('更多')
+  await click('测试恢复')
+  expect(main().textContent).toContain(reason)
+  await change(field('[aria-label="副本"]'), '12')
+  expect(field('[aria-label="副本"]').getAttribute('aria-invalid')).toBe('false')
+  expect(main().textContent).not.toContain(reason)
+})
+it('备份列表读取失败显示原因', async () => {
+  await open(
+    { backups: vi.fn().mockRejectedValue(new Error('无法列出副本')) },
+    '/action/generic/check',
+  )
+  expect(main().textContent).toContain('无法列出副本')
+})
+it('展示执行进度，事件重置后清除已结束任务并更新成功和失败数', async () => {
+  let observer!: import('./api').Observer
+  const now = Date.now()
+  const task = {
+    ...file,
+    id: 22,
+    created_at: now,
+    state: 'running',
+    started_at: now,
+    ended_at: null,
+    plugin_version: '1',
+  }
+  let items: Summary[] = [task]
+  await open({
+    subscribe: (o) => {
+      observer = o
+      return () => {}
+    },
+    tasks: async () => ({ items, next: null }),
+  })
+  const progress = {
+    id: 1,
+    task_id: 22,
+    created_at: now,
+    kind: 'progress',
+    payload: { message: '打包', percent: 28 },
+  }
+  observer.event(progress)
+  await settle()
+  expect(main().textContent).toContain('打包 28%')
+  items = ['succeeded', 'failed'].map((state, i) => ({ ...task, id: 22 - i, state, ended_at: now }))
+  observer.event({ ...progress, kind: 'state' })
+  await settle()
+  expect(main().textContent).not.toContain('打包')
+  expect(main().textContent).toContain('成功 1，失败 1')
+  expect(health([], items, [], now).errors).toContain('没有留存备份')
+  expect(health([file], items, [], now).warnings).toContain('最近成功的备份已不在列表中')
+  items = []
+  observer.reset()
+  await settle()
+  expect(main().textContent).toContain('成功 0，失败 0')
 })

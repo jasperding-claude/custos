@@ -15,6 +15,7 @@ import { applyTheme, lastTab, read, theme } from './workspace'
 import './style.css'
 import './frame.css'
 applyTheme(theme(read('custos.theme')))
+const hasHash = !!window.location.hash
 const router = createRouter({
   history: createWebHashHistory(),
   routes: [
@@ -33,7 +34,6 @@ const router = createRouter({
     {
       path: '/connections/:id(\\d+)/edit',
       component: ConnectionForm,
-      props: (r) => ({ id: Number(r.params.id) }),
     },
     { path: '/audit', component: Audit },
     {
@@ -48,11 +48,12 @@ async function start() {
     '__TAURI_INTERNALS__' in window
       ? await Promise.all([import('./desktop'), import('./Desktop.vue')])
       : undefined
-  await router.replace(window.location.hash ? router.options.history.location : lastTab())
-  createApp(desktop ? desktop[1].default : App)
+  await router.replace(hasHash ? router.options.history.location : lastTab())
+  const app = createApp(desktop ? desktop[1].default : App)
     .provide(transport, desktop ? desktop[0].transport : http)
     .use(createPinia())
     .use(router)
-    .mount('#app')
+  app.mount('#app')
+  return app
 }
-void start()
+export const started = start()

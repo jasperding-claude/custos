@@ -191,3 +191,32 @@ it('下载只传编号与取消通道，取消请求在通道建立后仍有效'
   })
   expect(core.invoke).toHaveBeenNthCalledWith(2, 'close_events', { id: 42 })
 })
+it('启动时阻止刷新，取消停止确认后服务仍可用，停止失败时重新核对状态', async () => {
+  core.invoke.mockResolvedValueOnce(up)
+  const { root, click } = mount()
+  const event = new KeyboardEvent('keydown', { key: 'r', ctrlKey: true, cancelable: true })
+  window.dispatchEvent(event)
+  expect(event.defaultPrevented).toBe(true)
+  await flush()
+  core.invoke.mockRejectedValueOnce({ code: 'active_tasks', message: '有任务未完成' })
+  await click('停止服务')
+  const dialog = root.querySelector('dialog')!
+  expect(dialog.textContent).toContain('有任务未完成')
+  dialog.dispatchEvent(new Event('cancel', { cancelable: true }))
+  expect(dialog.open).toBe(false)
+  core.invoke.mockRejectedValueOnce({ message: '停止超时' }).mockResolvedValueOnce(up)
+  await click('停止服务')
+  expect(core.invoke).toHaveBeenLastCalledWith('service_status')
+  expect(root.textContent).toContain('停止超时')
+  expect(root.querySelector('.page')).toBeTruthy()
+})
+it('桌面下载完成后提示校验成功', async () => {
+  core.invoke.mockResolvedValueOnce(undefined)
+  await expect(transport.download(3, 1, new AbortController().signal)).resolves.toBe(
+    '文件已保存，SHA-256 校验通过',
+  )
+  expect(core.invoke).toHaveBeenCalledWith(
+    'download_backup',
+    expect.objectContaining({ id: 3, index: 1 }),
+  )
+})

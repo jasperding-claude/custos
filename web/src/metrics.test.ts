@@ -84,3 +84,72 @@ it('等待凭据和首次采集时只显示一行，获得数据后恢复正常�
     vi.useRealTimers()
   }
 })
+it('可见时重试失败的采集，切换指标、区间并用鼠标和键盘读数', async () => {
+  vi.useFakeTimers()
+  metrics.mockReset().mockRejectedValue(new Error())
+  const el = document.createElement('div')
+  const app = createApp(MetricCharts, {
+    connection: {
+      id: 1,
+      name: 'db',
+      plugin: 'db',
+      version: 1,
+      environment: 'test',
+      config: {},
+      secrets: [],
+      last_test: null,
+    },
+    paused: false,
+    live: [],
+  })
+  try {
+    app.mount(el)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(el.textContent).toContain('指标不可用，请刷新重试')
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(0)
+    metrics.mockResolvedValue({
+      now: 3600000,
+      waiting_unlock: false,
+      auth_failed: false,
+      failed: false,
+      series: ['读', '写'].map((id) => ({
+        id,
+        title: id,
+        unit: '次',
+        max: null,
+        points: [
+          [0, 1, true],
+          [3600000, 7, false],
+        ],
+      })),
+    })
+    hidden.mockReturnValue(false)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(0)
+    el.querySelectorAll('button')[1].click()
+    el.querySelector<HTMLButtonElement>('.ranges button:last-child')!.click()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(metrics).toHaveBeenCalledWith(1, 168, expect.anything())
+    expect(el.querySelector('.plots b')?.textContent).toContain('写')
+    const svg = el.querySelector('.mini svg')!
+    vi.spyOn(svg, 'getBoundingClientRect').mockReturnValue(new DOMRect(20, 70, 200, 30))
+    const send = async (e: Event) => {
+      svg.dispatchEvent(e)
+      await vi.advanceTimersByTimeAsync(0)
+      return svg.getAttribute('aria-valuetext')
+    }
+    expect(await send(new FocusEvent('focus'))).toContain('7 次')
+    expect(await send(new KeyboardEvent('keydown', { key: 'ArrowLeft' }))).toContain('1 次')
+    expect(await send(new KeyboardEvent('keydown', { key: 'End' }))).toContain('7 次')
+    expect(await send(new FocusEvent('blur'))).toBe('')
+    expect(await send(new MouseEvent('pointermove', { clientX: 40 }))).toContain('1 次')
+    expect(el.querySelector<HTMLElement>('.reading')?.style.top).toBe('34px')
+    expect(await send(new MouseEvent('pointerleave'))).toBe('')
+  } finally {
+    app.unmount()
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  }
+})
