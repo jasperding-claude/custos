@@ -54,7 +54,9 @@ async fn exercise_backups(data: &Path) -> Result {
     let details = s.checked("GET", "backups/1", Value::Null, 200).await?;
     let dir = Path::new(details["directory"].as_str().ok_or("directory")?);
     let path = dir.join("echo.txt");
-    damaged_backup(&s, data, path, &restore).await?;
+    #[cfg(unix)]
+    damaged_backup(&s, data, &path, &restore).await?;
+    missing_backup(&s, &path).await?;
     delete_backup(&s, dir).await?;
     s.checked("POST", "shutdown", json!({}), 202).await?;
     assert!(s.child.wait().await?.success());
@@ -92,42 +94,45 @@ async fn delete_backup(s: &Server, dir: &Path) -> Result {
     Ok(())
 }
 
+#[cfg(unix)]
 async fn damaged_backup(
     s: &Server,
     data: &Path,
-    path: std::path::PathBuf,
+    path: &Path,
     restore: &impl Fn(&str) -> Value,
 ) -> Result {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            tokio::fs::metadata(&path).await?.permissions().mode() & 0o777,
-            0o400
-        );
-        tokio::fs::hard_link(&path, data.join("copy")).await?;
-        assert_eq!(
-            s.checked("GET", "backups/1", Value::Null, 200).await?["status"],
-            "available"
-        );
-        tokio::fs::remove_file(&path).await?;
-        tokio::fs::symlink(data.join("token"), &path).await?;
-        s.checked("GET", "backups/1/files/0", Value::Null, 409)
-            .await?;
-        tokio::fs::remove_file(&path).await?;
-        tokio::fs::write(&path, b"Custos echo broken").await?;
-        let v = s
-            .checked("POST", "tasks", restore("restore_preview"), 201)
-            .await?;
-        s.wait_task(v["id"].as_i64().ok_or("id")?, "failed").await?;
-        assert_eq!(
-            s.checked("GET", "backups/1", Value::Null, 200).await?["status"],
-            "corrupt"
-        );
-        s.checked("POST", "tasks", restore("restore_preview"), 409)
-            .await?;
-    }
-    tokio::fs::remove_file(&path).await?;
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        tokio::fs::metadata(path).await?.permissions().mode() & 0o777,
+        0o400
+    );
+    tokio::fs::hard_link(path, data.join("copy")).await?;
+    assert_eq!(
+        s.checked("GET", "backups/1", Value::Null, 200).await?["status"],
+        "available"
+    );
+    tokio::fs::remove_file(path).await?;
+    tokio::fs::symlink(data.join("token"), path).await?;
+    s.checked("GET", "backups/1/files/0", Value::Null, 409)
+        .await?;
+    tokio::fs::remove_file(path).await?;
+    tokio::fs::write(path, b"Custos echo broken").await?;
+    let v = s
+        .checked("POST", "tasks", restore("restore_preview"), 201)
+        .await?;
+    s.wait_task(v["id"].as_i64().ok_or("id")?, "failed").await?;
+    assert_eq!(
+        s.checked("GET", "backups/1", Value::Null, 200).await?["status"],
+        "corrupt"
+    );
+    s.checked("POST", "tasks", restore("restore_preview"), 409)
+        .await?;
+
+    Ok(())
+}
+
+async fn missing_backup(s: &Server, path: &Path) -> Result {
+    tokio::fs::remove_file(path).await?;
     assert_eq!(
         s.checked("GET", "backups/1", Value::Null, 200).await?["status"],
         "missing"
