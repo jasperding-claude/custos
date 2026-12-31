@@ -695,6 +695,12 @@ async fn connection_views(s: &Server, new: &Value, plugin: Value) -> Result<Valu
         }
     }
 
+    let bare = json!({"connection_id":1});
+    let reply = s
+        .checked("POST", "views/custos.echo/live", bare, 200)
+        .await?;
+    assert_eq!(reply["output"]["text"], "first");
+
     Ok(saved)
 }
 

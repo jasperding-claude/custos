@@ -42,12 +42,26 @@ async fn exercise_schedules(data: &Path) -> Result {
     }
     let edited = s.checked("PUT", "schedules/1", plan.clone(), 200).await?;
     s.checked("PUT", "schedules/1", plan, 409).await?;
+    s.checked("PUT", "schedules/1", json!({"version":1}), 422)
+        .await?;
+    let all = s.checked("GET", "schedules", Value::Null, 200).await?;
+    assert_eq!(all["items"][0]["name"], "夜间备份");
+    s.checked("GET", "schedules/1/runs?limit=0", Value::Null, 400)
+        .await?;
     let t = s
         .checked("POST", "schedules/1/run", Value::Null, 201)
         .await?;
     s.wait_task(t["id"].as_i64().ok_or("id")?, "failed").await?;
     let list = s.checked("GET", "backups", Value::Null, 200).await?;
     assert_eq!(list["items"].as_array().map(Vec::len), Some(4));
+    failed_schedule(&s).await?;
+    delete_schedule(&s, edited).await?;
+    s.checked("POST", "shutdown", json!({}), 202).await?;
+    assert!(s.child.wait().await?.success());
+    Ok(())
+}
+
+async fn failed_schedule(s: &Server) -> Result {
     let now = s.checked("GET", "schedules/1", Value::Null, 200).await?;
     assert_eq!(now["failures"], 1);
     assert_eq!(now["last_run"]["state"], "failed");
@@ -56,9 +70,6 @@ async fn exercise_schedules(data: &Path) -> Result {
         .await?;
     assert_eq!(runs["items"].as_array().map(Vec::len), Some(2));
     assert!(runs["next"].is_i64());
-    delete_schedule(&s, edited).await?;
-    s.checked("POST", "shutdown", json!({}), 202).await?;
-    assert!(s.child.wait().await?.success());
     Ok(())
 }
 

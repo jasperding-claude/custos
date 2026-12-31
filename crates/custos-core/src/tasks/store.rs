@@ -26,9 +26,9 @@ impl Store {
                     .disable_statement_logging(),
             )
         })
-        .await
-        .map_err(|_| TaskError::Storage)?
-        .map_err(|_| TaskError::Storage)?;
+        .await;
+        let opts = opts.unwrap_or_else(|e| Err(e.into()));
+        let opts = opts.map_err(|_| TaskError::Storage)?;
         let mut db = opts.connect().await?;
         let mut tx = db.begin().await?;
         let applied: i64 = sqlx::query_scalar("PRAGMA user_version")
@@ -340,10 +340,7 @@ fn detail(r: SqliteRow) -> Result<Task> {
         connection_version: r.try_get("connection_version")?,
         summary: summary(&r)?,
         input: serde_json::from_str(r.try_get("input")?)?,
-        result: r
-            .try_get::<Option<&str>, _>("result")?
-            .map(serde_json::from_str)
-            .transpose()?,
+        result: optional_json(r.try_get("result")?)?,
         error_code: r.try_get("error_code")?,
         error_message: r.try_get("error_message")?,
     })

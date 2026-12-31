@@ -88,15 +88,27 @@ async fn routes() -> Result<()> {
             root,
             4321,
             b"abc".to_vec(),
-            stop,
+            stop.clone(),
             closed,
         );
         security(&app).await?;
         tasks(&app, tmp.path()).await?;
         presets(&app).await?;
         let stream = subscribe(&app).await?;
+        let trigger = stop.clone();
+        let body = futures_util::stream::once(async move {
+            trigger.send_replace(true);
+            Ok::<_, std::io::Error>("{}")
+        });
+        let late = request("/api/tasks")
+            .method("POST")
+            .body(Body::from_stream(body))?;
+        let closed = check(&app, late, 503).await?;
+        assert_eq!(closed["error"]["code"], "engine_closed");
+        stop.send_replace(false);
         post(&app, "/api/shutdown", Value::Null, 202).await?;
         assert!(*rx.borrow());
+        get(&app, "/api/plugins", 503).await?;
         drop(streams);
         assert!(to_bytes(stream.into_body(), 100).await?.is_empty());
         engine.shutdown().await?;
@@ -221,6 +233,7 @@ async fn tasks(app: &Router, dir: &Path) -> Result<()> {
     assert!(end["next"].is_null());
     let first = get(app, "/api/tasks/1/events?limit=1", 200).await?;
     assert_eq!(first["next"], 1);
+    get(app, "/api/tasks/1/events?before=2", 400).await?;
     assert_eq!(
         get(app, "/api/tasks/1/events?after=1", 200).await?["items"][0]["id"],
         2
@@ -264,6 +277,12 @@ async fn presets(app: &Router) -> Result<()> {
     let gone = json!({"name":"c","plugin":"custos.echo","action":"gone","input":{}});
     assert_eq!(code(post(app, url, gone, 404).await?), "unknown_action");
     post(app, url, json!({"name":"缺少字段"}), 422).await?;
+
+    let run = format!("{one}/run");
+    for (body, status) in [("{", 400), ("", 201)] {
+        let req = request(&run).method("POST").body(Body::from(body))?;
+        check(app, req, status).await?;
+    }
 
     let mut exported = get(app, &one, 200).await?;
     exported["name"] = json!("副本");
@@ -434,5 +453,67 @@ async fn reject_invalid_tasks(
     get(app, "/api/tasks/1/events", 404).await?;
     post(app, "/api/tasks/1/cancel", Value::Null, 404).await?;
 
+    Ok(())
+}
+
+#[test]
+fn command_line_options() -> Result<()> {
+    use custos_platform::KeyStore;
+    let parse = |args: &[&str]| files::Config::parse(args.iter().map(|a| (*a).into()));
+    let config = parse(&[
+        "--data-dir",
+        "/d",
+        "--plugin-dir",
+        "/p",
+        "--backup-dir",
+        "/b",
+        "--port",
+        "81",
+        "--key-store",
+        "keychain",
+        "--audit-retention-days",
+        "7",
+    ])?;
+    assert_eq!(config.data, Path::new("/d"));
+    assert_eq!(config.plugins, Path::new("/p"));
+    assert_eq!(config.backup_dir.as_deref(), Some(Path::new("/b")));
+    assert_eq!((config.port, config.audit_days), (81, 7));
+    assert!(matches!(config.key_store, KeyStore::Keychain));
+
+    let config = parse(&["--data-dir", "/d", "--key-store", "file"])?;
+    assert_eq!(config.plugins, Path::new("/d").join("plugins"));
+    assert!(matches!(config.key_store, KeyStore::File(d) if d == Path::new("/d")));
+    let same = custos_platform::default_data_dir().ok() == parse(&[]).ok().map(|c| c.data);
+    assert!(same);
+
+    for (args, reason) in [
+        (&["--port"][..], "missing option value"),
+        (&["--port", "x"], "invalid digit"),
+        (&["--audit-retention-days", "0"], "zero"),
+        (&["--key-store", "env"], "expected keychain or file"),
+        (&["--verbose", "1"], "usage: custosd"),
+    ] {
+        let error = parse(args).err().ok_or("accepted")?.to_string();
+        assert!(error.contains(reason), "{error}");
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_deadline_starts_with_stop() -> Result<()> {
+    let (stop, stopping) = watch::channel(false);
+    let mut deadline = std::pin::pin!(overdue(stopping));
+    assert!(
+        timeout(Duration::from_secs(60), &mut deadline)
+            .await
+            .is_err()
+    );
+    stop.send_replace(true);
+    assert!(
+        timeout(Duration::from_secs(12), &mut deadline)
+            .await
+            .is_err()
+    );
+    timeout(Duration::from_secs(2), deadline).await?;
     Ok(())
 }

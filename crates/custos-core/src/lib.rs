@@ -261,12 +261,8 @@ impl PluginHost {
         };
         let mut bytes = custos_protocol::Secret::new(Vec::new());
         let encoded = custos_protocol::write_message(bytes.expose_mut(), &message).await;
-        if let custos_protocol::Message::Request {
-            params: Some(obj), ..
-        } = &mut message
-        {
-            redact::clear(&mut obj["connection"]);
-        }
+        let sent = message.params_mut().map(|obj| &mut obj["connection"]);
+        redact::clear(sent.unwrap_or(&mut serde_json::Value::Null));
         encoded.map_err(|_| Error::InvalidInput {
             path: String::new(),
             rule: "maximum encoded message size: 4 MiB".into(),
@@ -302,19 +298,17 @@ impl PluginHost {
         }
         let (client, message) = self.prepare(plugin, &mut params, id).await?;
         let (reply, result) = oneshot::channel();
-        client
-            .commands
-            .send(Command::Invoke(Call {
-                view,
-                redactor,
-                connected,
-                id,
-                task_id: params.task_id,
-                message,
-                events,
-                reply,
-            }))
-            .map_err(|_| Error::Closed)?;
+        let sent = client.commands.send(Command::Invoke(Call {
+            view,
+            redactor,
+            connected,
+            id,
+            task_id: params.task_id,
+            message,
+            events,
+            reply,
+        }));
+        sent.map_err(|_| Error::Closed)?;
         Ok((result, Abandon(Some((&client.commands, id)))))
     }
 
@@ -346,4 +340,10 @@ impl Drop for Abandon<'_> {
             let _ = sender.send(Command::Abandon(id));
         }
     }
+}
+
+fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    value
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

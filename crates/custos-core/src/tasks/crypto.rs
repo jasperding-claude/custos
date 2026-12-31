@@ -46,9 +46,8 @@ impl Keys {
             None if self.existing || self.verifier.is_some() => return Err(KeyError::Missing),
             None => {
                 let mut key = MasterKey::new([0; 32]);
-                SystemRandom::new()
-                    .fill(key.expose_mut())
-                    .map_err(|_| KeyError::Unavailable)?;
+                let filled = SystemRandom::new().fill(key.expose_mut());
+                filled.map_err(|_| KeyError::Unavailable)?;
                 self.provider.create(&self.account, &key)?;
                 key
             }
@@ -91,11 +90,9 @@ impl Keys {
             }
         };
         drop(slot);
-        let loaded = tokio::time::timeout(self.timeout, rx.wait_for(Option::is_some))
-            .await
-            .map_err(|_| KeyError::Unavailable)?
-            .map_err(|_| KeyError::Unavailable)?
-            .clone();
+        let waited = tokio::time::timeout(self.timeout, rx.wait_for(Option::is_some)).await;
+        let loaded = waited.map_err(|_| KeyError::Unavailable)?;
+        let loaded = loaded.map_err(|_| KeyError::Unavailable)?.clone();
         Ok(loaded.ok_or(KeyError::Unavailable)??)
     }
 }
@@ -127,17 +124,15 @@ pub(super) fn encrypt(
     value: &Secret,
 ) -> Result<([u8; 12], Vec<u8>)> {
     let mut nonce = [0; 12];
-    SystemRandom::new()
-        .fill(&mut nonce)
-        .map_err(|_| TaskError::Cipher)?;
+    let filled = SystemRandom::new().fill(&mut nonce);
+    filled.map_err(|_| TaskError::Cipher)?;
     let mut data = Secret::new(value.expose().as_bytes().to_vec());
-    cipher(key)?
-        .seal_in_place_append_tag(
-            aead::Nonce::assume_unique_for_key(nonce),
-            aad(id, field, VERSION),
-            data.expose_mut(),
-        )
-        .map_err(|_| TaskError::Cipher)?;
+    let sealed = cipher(key)?.seal_in_place_append_tag(
+        aead::Nonce::assume_unique_for_key(nonce),
+        aad(id, field, VERSION),
+        data.expose_mut(),
+    );
+    sealed.map_err(|_| TaskError::Cipher)?;
     Ok((nonce, std::mem::take(data.expose_mut())))
 }
 
@@ -154,11 +149,8 @@ pub(super) fn decrypt(
     let bytes = cipher(key)?
         .open_in_place(nonce, aad(id, field, version), data.expose_mut())
         .map_err(|_| TaskError::Cipher)?;
-    Ok(Secret::new(
-        std::str::from_utf8(bytes)
-            .map_err(|_| TaskError::Cipher)?
-            .to_owned(),
-    ))
+    let text = std::str::from_utf8(bytes).map_err(|_| TaskError::Cipher)?;
+    Ok(Secret::new(text.to_owned()))
 }
 
 #[cfg(test)]
@@ -194,11 +186,8 @@ mod tests {
             let n = self.calls.fetch_add(1, Ordering::SeqCst);
             if n == 0 {
                 self.started.notify_one();
-                self.release
-                    .lock()
-                    .map_err(|_| KeyError::Unavailable)?
-                    .recv_timeout(Duration::from_secs(5))
-                    .map_err(|_| KeyError::Unavailable)?;
+                let release = self.release.lock().unwrap();
+                release.recv_timeout(Duration::from_secs(5)).unwrap();
                 Err(KeyError::Unavailable)
             } else if n == 1 {
                 Ok(None)
@@ -254,6 +243,22 @@ mod tests {
         ));
         assert!(Arc::ptr_eq(&keys.get().await?, &keys.get().await?));
         assert_eq!(provider.calls.load(Ordering::SeqCst), 4);
+
+        let load = |existing, calls: usize| {
+            provider.calls.store(calls, Ordering::SeqCst);
+            let keys = Keys {
+                provider: provider.clone(),
+                account: "db".into(),
+                existing,
+                verifier: None,
+                flight: Mutex::default(),
+                timeout: Duration::from_secs(1),
+            };
+            keys.load().err()
+        };
+        assert_eq!(load(false, 1), Some(KeyError::File));
+        assert_eq!(load(true, 2), Some(KeyError::Mismatch));
+        assert_eq!(load(false, 2), None);
         Ok(())
     }
 }

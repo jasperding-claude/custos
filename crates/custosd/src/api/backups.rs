@@ -89,7 +89,7 @@ fn range(header: &str, size: u64) -> Option<(u64, u64)> {
     };
     (start < end).then_some((start, end))
 }
-fn attachment(path: &str) -> String {
+pub(super) fn attachment(path: &str) -> String {
     let mut name = String::from("attachment; filename=\"backup.bin\"; filename*=UTF-8''");
     for b in path.rsplit('/').next().unwrap_or_default().bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') {
@@ -121,18 +121,9 @@ pub(super) async fn download(
         .header(header::CONTENT_DISPOSITION, attachment(&a.path));
     let (start, end) = if partial {
         let Some((start, end)) = single(&headers, "range").and_then(|s| range(s, a.size)) else {
-            let mut r = error(
-                Status::RANGE_NOT_SATISFIABLE,
-                "invalid_range",
-                "无效的文件范围",
-            );
-            r.headers_mut().insert(
-                header::CONTENT_RANGE,
-                format!("bytes */{}", a.size)
-                    .parse()
-                    .map_err(|_| TaskError::BackupIo)?,
-            );
-            return Ok(r);
+            let status = Status::RANGE_NOT_SATISFIABLE;
+            let size = [(header::CONTENT_RANGE, format!("bytes */{}", a.size))];
+            return Ok((size, error(status, "invalid_range", "无效的文件范围")).into_response());
         };
         response = response.status(Status::PARTIAL_CONTENT).header(
             header::CONTENT_RANGE,
@@ -149,25 +140,27 @@ pub(super) async fn download(
         f.seek(std::io::SeekFrom::Start(start))
             .await
             .map_err(TaskError::from)?;
-        let state = (f.take(end - start), download.lease);
-        Body::from_stream(futures_util::stream::try_unfold(
-            state,
-            |(mut f, lease)| async move {
-                if f.limit() == 0 {
-                    return Ok::<_, std::io::Error>(None);
-                }
-                let mut buf = vec![0; 65536];
-                let n = f.read(&mut buf).await?;
-                if n == 0 {
-                    return Err(std::io::ErrorKind::UnexpectedEof.into());
-                }
-                buf.truncate(n);
-                Ok(Some((buf, (f, lease))))
-            },
-        ))
+        Body::from_stream(chunks(f.take(end - start), download.lease))
     };
-    Ok(response
-        .header(header::CONTENT_LENGTH, end - start)
-        .body(body)
-        .map_err(|_| TaskError::BackupIo)?)
+    let response = response.header(header::CONTENT_LENGTH, end - start);
+    let response = response.body(body).map_err(|_| TaskError::BackupIo)?;
+    Ok(response)
+}
+
+pub(super) fn chunks<L>(
+    file: tokio::io::Take<tokio::fs::File>,
+    lease: L,
+) -> impl futures_util::Stream<Item = std::io::Result<Vec<u8>>> {
+    futures_util::stream::try_unfold((file, lease), |(mut f, lease)| async move {
+        if f.limit() == 0 {
+            return Ok(None);
+        }
+        let mut buf = vec![0; 65536];
+        let n = f.read(&mut buf).await?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf.truncate(n);
+        Ok(Some((buf, (f, lease))))
+    })
 }

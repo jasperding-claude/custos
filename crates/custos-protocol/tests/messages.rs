@@ -158,3 +158,18 @@ fn wire_ids_and_unknown_fields_round_trip() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn parameters_can_be_changed_in_place() -> Test {
+    for text in [
+        json!({"jsonrpc":"2.0","id":1,"method":"m","params":{"a":1}}),
+        json!({"jsonrpc":"2.0","method":"m","params":{"a":1}}),
+    ] {
+        let mut message: Message = serde_json::from_str(&text.to_string())?;
+        *message.params_mut().ok_or("params")? = json!({});
+        assert!(!serde_json::to_string(&message)?.contains("\"a\""));
+    }
+    let mut reply: Message = serde_json::from_str(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#)?;
+    assert!(reply.params_mut().is_none());
+    Ok(())
+}

@@ -79,9 +79,8 @@ fn invalid(path: &str, rule: &str) -> TaskError {
 impl ConnectionSchema {
     fn validate(&self, data: &Credentials) -> Result<()> {
         let mut merged = data.config.clone();
-        let config = merged
-            .as_object_mut()
-            .ok_or_else(|| invalid("/config", "object"))?;
+        let config = merged.as_object_mut();
+        let config = config.ok_or_else(|| invalid("/config", "object"))?;
         if let Some(k) = self.sensitive.iter().find(|k| config.contains_key(*k)) {
             return Err(invalid(&format!("/config/{k}"), "writeOnly"));
         }
@@ -113,11 +112,8 @@ impl ConnectionSchema {
             };
             invalid(&path, e.kind().keyword())
         });
-        for k in data.secrets.keys() {
-            if let Value::String(s) = merged[k].take() {
-                drop(Secret::new(s));
-            }
-        }
+        let mut used = Value::Object([("secrets".to_owned(), merged)].into_iter().collect());
+        crate::redact::clear(&mut used);
         result
     }
 
@@ -204,10 +200,7 @@ fn summary(row: SqliteRow) -> Result<SavedConnection> {
         secrets: serde_json::from_str(row.try_get("fields")?)?,
         rotation_task: row.try_get("rotation_task")?,
         rotation_active: row.try_get("rotation_active")?,
-        last_test: row
-            .try_get::<Option<&str>, _>("last_test")?
-            .map(serde_json::from_str)
-            .transpose()?,
+        last_test: optional_json(row.try_get("last_test")?)?,
     })
 }
 
@@ -218,6 +211,14 @@ const SELECT: &str = "SELECT c.*,
         'current',json(CASE WHEN t.connection_version=c.version THEN 'true' ELSE 'false' END))
      FROM tasks t WHERE t.connection_id=c.id AND t.connection_test ORDER BY t.id DESC LIMIT 1) last_test
     FROM connections c";
+
+async fn saved(db: &mut SqliteConnection, id: i64) -> Result<SavedConnection> {
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT} WHERE c.id=?")))
+        .bind(id)
+        .fetch_optional(db)
+        .await?;
+    summary(row.ok_or(TaskError::ConnectionMissing)?)
+}
 
 pub(super) struct Snapshot {
     pub(super) data: SavedConnection,
@@ -231,13 +232,7 @@ impl Snapshot {
     }
     pub async fn read(db: &mut SqliteConnection, id: i64) -> Result<Self> {
         let mut tx = db.begin().await?;
-        let data = summary(
-            sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT} WHERE c.id=?")))
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or(TaskError::ConnectionMissing)?,
-        )?;
+        let data = saved(&mut tx, id).await?;
         let encrypted = sqlx::query("SELECT * FROM connection_secrets WHERE connection_id=?")
             .bind(id)
             .fetch_all(&mut *tx)
@@ -312,11 +307,9 @@ impl Snapshot {
                         if snapshot.staged.is_empty() {
                             return Err(TaskError::Cipher);
                         }
-                        let fields = snapshot
-                            .staged
-                            .iter()
-                            .map(|r| r.try_get::<&str, _>("field"))
-                            .collect::<std::result::Result<Vec<_>, _>>()?;
+                        let staged = snapshot.staged.iter();
+                        let fields = staged.map(|r| r.try_get::<&str, _>("field"));
+                        let fields = fields.collect::<std::result::Result<Vec<_>, _>>()?;
                         snapshot.encrypted.retain(|r| {
                             !r.try_get::<&str, _>("field")
                                 .is_ok_and(|f| fields.contains(&f))
@@ -599,15 +592,7 @@ impl Store {
                     return Err(TaskError::Untested);
                 }
                 choose(&mut tx, id, staged).await?;
-                (
-                    summary(
-                        sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT} WHERE c.id=?")))
-                            .bind(id)
-                            .fetch_one(&mut *tx)
-                            .await?,
-                    )?,
-                    vec![],
-                )
+                (saved(&mut tx, id).await?, vec![])
             }
             Edit::Delete { i, .. } => {
                 let tasks = sqlx::query_scalar(
@@ -655,15 +640,7 @@ impl Store {
                     key,
                 )
                 .await?;
-                (
-                    summary(
-                        sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT} WHERE c.id=?")))
-                            .bind(id)
-                            .fetch_one(&mut *tx)
-                            .await?,
-                    )?,
-                    fields,
-                )
+                (saved(&mut tx, id).await?, fields)
             }
         };
         let record = audit::Record {
@@ -798,6 +775,8 @@ impl TaskEngine {
             .find(|a| a.implements.as_deref() == Some("credential.rotate/v1"))
             .ok_or(TaskError::Unknown)?;
         let _pause = self.pause_collection(id).await?;
+        let key = self.keys.get().await?;
+        let lease = self.views.gates.gate(id)?.try_write_owned();
         self.queue(
             plugin,
             &action.id,
@@ -806,13 +785,8 @@ impl TaskEngine {
             Credential::Stage {
                 version: old.data.version,
                 values,
-                key: self.keys.get().await?,
-                _lease: self
-                    .views
-                    .gates
-                    .gate(id)?
-                    .try_write_owned()
-                    .map_err(|_| TaskError::ConnectionBusy)?,
+                key,
+                _lease: lease.map_err(|_| TaskError::ConnectionBusy)?,
             },
             confirm,
         )
@@ -943,13 +917,7 @@ async fn check_edit(
         Edit::Save { version: None, .. } => (None, "connection.created"),
     };
     let existing = if let Some((i, version)) = target {
-        let c = summary(
-            sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT} WHERE c.id=?")))
-                .bind(i)
-                .fetch_optional(tx)
-                .await?
-                .ok_or(TaskError::ConnectionMissing)?,
-        )?;
+        let c = saved(tx, i).await?;
         if c.version != version {
             return Err(TaskError::ConnectionConflict);
         }

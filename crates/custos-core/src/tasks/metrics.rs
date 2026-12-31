@@ -20,7 +20,7 @@ pub(super) async fn open(path: &Path) -> Result<(SqliteConnection, SqlitePool)> 
         return Ok(pair);
     }
     let original = filename.clone();
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+    let moved = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         use std::fs;
         let mut backup = original.clone();
         backup.push(format!(
@@ -49,9 +49,9 @@ pub(super) async fn open(path: &Path) -> Result<(SqliteConnection, SqlitePool)> 
         }
         Ok(())
     })
-    .await
-    .map_err(|_| TaskError::Storage)?
-    .map_err(|_| TaskError::Storage)?;
+    .await;
+    let moved = moved.unwrap_or_else(|e| Err(e.into()));
+    moved.map_err(|_| TaskError::Storage)?;
     connect(filename).await
 }
 async fn connect(filename: std::ffi::OsString) -> Result<(SqliteConnection, SqlitePool)> {
@@ -64,9 +64,9 @@ async fn connect(filename: std::ffi::OsString) -> Result<(SqliteConnection, Sqli
                 .disable_statement_logging(),
         )
     })
-    .await
-    .map_err(|_| TaskError::Storage)?
-    .map_err(|_| TaskError::Storage)?;
+    .await;
+    let options = options.unwrap_or_else(|e| Err(e.into()));
+    let options = options.map_err(|_| TaskError::Storage)?;
     let mut db = options.connect().await?;
     if initialize(&mut db).await.is_err() {
         let _ = db.close().await;
@@ -89,9 +89,7 @@ async fn initialize(db: &mut SqliteConnection) -> Result<()> {
         let status: String = sqlx::query_scalar("PRAGMA quick_check(1)")
             .fetch_one(&mut *db)
             .await?;
-        if status != "ok" {
-            return Err(TaskError::Storage);
-        }
+        (status == "ok").then_some(()).ok_or(TaskError::Storage)?;
         sqlx::query("SELECT cid,version,at,failures,auth FROM state LIMIT 0")
             .execute(&mut *db)
             .await?;
@@ -439,12 +437,8 @@ impl Source {
         version: i64,
         permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<Outcome> {
-        let _rotation = self
-            .views
-            .gates
-            .gate(id)?
-            .try_read_owned()
-            .map_err(|_| TaskError::Pending)?;
+        let rotation = self.views.gates.gate(id)?.try_read_owned();
+        let _rotation = rotation.map_err(|_| TaskError::Pending)?;
         let snapshot = connections::Snapshot::read(&mut *self.readers.acquire().await?, id).await?;
         if (snapshot.requires_key() && !self.keys.cached().await)
             || !snapshot.data.metrics_enabled
@@ -467,11 +461,9 @@ impl Source {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         let (events, mut stream) = mpsc::channel(8);
-        let (reply, mut guard) = self
-            .host
-            .enqueue(&plugin, params, events, Some(permit))
-            .await
-            .map_err(|_| TaskError::Closed)?;
+        let host = &self.host;
+        let sent = host.enqueue(&plugin, params, events, Some(permit)).await;
+        let (reply, mut guard) = sent.map_err(|_| TaskError::Closed)?;
         while stream.recv().await.is_some() {}
         let result = reply.await.unwrap_or(Err(Error::Closed));
         guard.0 = None;
@@ -712,7 +704,8 @@ pub(super) fn start(engine: &TaskEngine, db: SqliteConnection) -> tokio::task::J
 #[cfg(test)]
 mod tests {
     use super::*;
-    type Test = std::result::Result<(), Box<dyn std::error::Error>>;
+    mod collector;
+    type Test<T = ()> = crate::tasks::tests::Test<T>;
     #[tokio::test]
     async fn sqlx_08_sample_is_recovered_from_wal() -> Test {
         for with_wal in [false, true] {
@@ -816,14 +809,13 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "本地容量和耗时测量"]
-    async fn measure_week() -> Test {
+    async fn a_week_of_samples_stays_compact() -> Test {
         let dir = tempfile::tempdir()?;
         let (mut db, pool) = open(&dir.path().join("db")).await?;
         let start = 1_767_225_600_000_i64;
         for hour in 0..168 {
             sqlx::query("WITH RECURSIVE
-                c(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM c WHERE id<10),
+                c(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM c WHERE id<2),
                 t(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM t WHERE i<119),
                 m(k,o,title,u,cap) AS (VALUES('connections',0,'连接数','个',500),('queries',1,'每秒查询','次/秒',NULL),
                     ('running',2,'正在执行','个',NULL),('waits',3,'锁等待','个',NULL),('slow',4,'慢查询','次/分',NULL))
@@ -841,22 +833,13 @@ mod tests {
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM samples")
             .fetch_one(&pool)
             .await?;
-        assert_eq!(count, 106200);
-        eprintln!(
-            "{count} rows {} bytes",
-            std::fs::metadata(dir.path().join("db.metrics"))?.len()
-        );
+        assert_eq!(count, 21240);
         for hours in [1, 24, 168] {
-            let mut elapsed = vec![];
-            for i in 0..30 {
-                let began = Instant::now();
-                let history = read(&pool, i % 10 + 1, 1, hours, start + WEEK).await?;
-                elapsed.push(began.elapsed());
+            for id in 1..=2 {
+                let history = read(&pool, id, 1, hours, start + WEEK).await?;
                 assert_eq!(history.series.len(), 5);
                 assert!(history.series.iter().all(|s| s.points.len() <= 505));
             }
-            elapsed.sort();
-            eprintln!("{hours}h median {:?} p95 {:?}", elapsed[15], elapsed[28]);
         }
         Ok(())
     }

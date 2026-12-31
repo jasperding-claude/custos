@@ -18,7 +18,7 @@ struct Running {
 impl Running {
     async fn stop(&self) {
         {
-            let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            let tasks = lock(&self.tasks);
             if tasks.is_empty() {
                 return;
             }
@@ -27,12 +27,7 @@ impl Running {
             }
         }
         let _ = timeout(GRACE, async {
-            while !self
-                .tasks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty()
-            {
+            while !lock(&self.tasks).is_empty() {
                 self.empty.notified().await;
             }
         })
@@ -108,11 +103,7 @@ impl Plugin {
                     if matches!(params, Some(Value::Object(_)))
                         && let Ok(cancel) =
                             serde_json::from_value::<CancelParams>(params.unwrap_or_default())
-                        && let Some(tx) = running
-                            .tasks
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get(&cancel.task_id)
+                        && let Some(tx) = lock(&running.tasks).get(&cancel.task_id)
                     {
                         tx.send_replace(true);
                     }
@@ -177,13 +168,9 @@ impl Plugin {
                 },
                 _ => failure(code::METHOD_NOT_FOUND, "Unknown method"),
             };
-            if control
+            let _ = control
                 .send(Control::Reply(Message::Response { id, outcome }))
-                .await
-                .is_err()
-            {
-                return Ok(None);
-            }
+                .await;
         }
     }
 }
@@ -191,7 +178,7 @@ impl Plugin {
 struct Close(Arc<Mutex<bool>>);
 impl Drop for Close {
     fn drop(&mut self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *lock(&self.0) = true;
     }
 }
 
@@ -212,7 +199,7 @@ fn start(
 ) -> bool {
     let (cancel, rx) = watch::channel(false);
     {
-        let mut tasks = running.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tasks = lock(&running.tasks);
         let std::collections::hash_map::Entry::Vacant(entry) = tasks.entry(p.task_id.clone())
         else {
             return false;
@@ -241,7 +228,7 @@ fn start(
             .await
             .unwrap_or_else(|_| failure(code::EXECUTION_FAILED, "Action failed"));
         let slot = events.reserve().await;
-        let mut tasks = running.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tasks = lock(&running.tasks);
         tasks.remove(&p.task_id);
         if let Ok(slot) = slot {
             slot.send(Message::Response { id, outcome });
@@ -266,21 +253,20 @@ async fn write_loop(
     loop {
         let message = tokio::select! {
             biased;
-            Some(control) = controls.recv() => match control {
-                Control::Reply(message) => message,
-                Control::Stop(id) => {
+            control = controls.recv() => match control {
+                Some(Control::Reply(message)) => message,
+                stop => {
                     messages.close();
                     while let Some(message) = messages.recv().await {
                         write_one(&mut output, message).await?;
                     }
-                    if let Some(id) = id {
+                    if let Some(Control::Stop(Some(id))) = stop {
                         write_one(&mut output, Message::Response {id, outcome: Ok(Value::Null)}).await?;
                     }
                     return Ok(())
                 }
             },
             Some(message) = messages.recv() => message,
-            else => return Ok(())
         };
         write_one(&mut output, message).await?;
     }

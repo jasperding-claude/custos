@@ -39,14 +39,15 @@ pub(super) async fn run(
 ) {
     let mut backoff = Backoff::default();
     loop {
-        let first = tokio::select! {
+        let command = tokio::select! {
             biased;
-            _ = stop.changed() => return,
-            cmd = inbox.recv() => match cmd {
-                Some(Command::Invoke(call)) => call,
-                Some(_) => continue,
-                None => return
-            }
+            _ = stop.changed() => None,
+            command = inbox.recv() => command,
+        };
+        let first = match command {
+            Some(Command::Invoke(call)) => call,
+            Some(_) => continue,
+            None => return,
         };
         if first.reply.is_closed() {
             continue;
@@ -123,12 +124,29 @@ async fn drain_diagnostics(
         if private.load(Ordering::Acquire) {
             continue;
         }
-        if let Ok(mut tail) = stderr.lock() {
-            let remove = (tail.len() + n).saturating_sub(65536);
-            tail.drain(..remove);
-            tail.extend(&buf[..n]);
+        let mut tail = super::lock(stderr);
+        let remove = (tail.len() + n).saturating_sub(65536);
+        tail.drain(..remove);
+        tail.extend(&buf[..n]);
+    }
+}
+
+async fn forward(
+    stdin: &mut (impl tokio::io::AsyncWrite + Unpin),
+    messages: &mut mpsc::UnboundedReceiver<Outbound>,
+    private: &std::sync::atomic::AtomicBool,
+) -> Result<(), custos_protocol::Error> {
+    while let Some(message) = messages.recv().await {
+        match message {
+            Outbound::Control(message) => write_message(stdin, &message).await?,
+            Outbound::Invoke(bytes, connected) => {
+                private.fetch_or(connected, std::sync::atomic::Ordering::Release);
+                stdin.write_all(bytes.expose()).await?;
+                stdin.flush().await?;
+            }
         }
     }
+    Ok(())
 }
 
 impl Session {
@@ -146,10 +164,7 @@ impl Session {
         };
         let dir = PathBuf::from(data_dir);
         let spawn = tokio::task::spawn_blocking(move || {
-            custos_platform::private_dir(
-                dir.parent()
-                    .ok_or_else(|| std::io::Error::other("missing plugin data parent"))?,
-            )?;
+            custos_platform::private_dir(dir.parent().unwrap_or(&dir))?;
             custos_platform::private_dir(&dir)?;
             ProcessTree::spawn(&program)
         });
@@ -159,25 +174,10 @@ impl Session {
         let mut reader = MessageReader::new(stdout);
         let (tx, mut rx) = mpsc::unbounded_channel();
         let tx = Writer(tx);
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let private = Arc::new(AtomicBool::new(false));
+        let private = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = private.clone();
         let mut writer = tokio::task::JoinSet::new();
-        writer.spawn(async move {
-            while let Some(message) = rx.recv().await {
-                match message {
-                    Outbound::Control(message) => write_message(&mut stdin, &message).await?,
-                    Outbound::Invoke(bytes, connected) => {
-                        if connected {
-                            flag.store(true, Ordering::Release);
-                        }
-                        stdin.write_all(bytes.expose()).await?;
-                        stdin.flush().await?;
-                    }
-                }
-            }
-            Ok::<_, custos_protocol::Error>(())
-        });
+        writer.spawn(async move { forward(&mut stdin, &mut rx, &flag).await });
         let drain = drain_diagnostics(&mut diagnostics, &private, stderr);
         let wait = async move {
             tokio::select! {
@@ -229,12 +229,11 @@ impl Session {
                 _ = deadline(draining) => return ended,
                 _ = async { if let Some(send)=&mut self.delivery {send.await} }, if self.delivery.is_some() => self.delivery=None,
                 _ = &mut drain, if !drained => drained = true,
-                command = inbox.recv(), if self.first.is_none() && closing.is_none() && draining.is_none() => {
+                Some(command) = inbox.recv(), if self.first.is_none() && closing.is_none() && draining.is_none() => {
                     match command {
-                        Some(Command::Invoke(call)) => self.invoke(call, &tx),
-                        Some(Command::Cancel(task)) => self.cancel(&tx, |_, p| p.task_id == task),
-                        Some(Command::Abandon(n)) => self.cancel(&tx, |id, _| *id == Id::Number(n.into())),
-                        None => return Error::Closed
+                        Command::Invoke(call) => self.invoke(call, &tx),
+                        Command::Cancel(task) => self.cancel(&tx, |_, p| p.task_id == task),
+                        Command::Abandon(n) => self.cancel(&tx, |id, _| *id == Id::Number(n.into())),
                     }
                 }
                 result = reader.read(), if !eof && self.delivery.is_none() => {
@@ -276,9 +275,8 @@ impl Session {
                 {
                     return Err(Error::Mismatch);
                 }
-                if let Some(call) = self.first.take() {
-                    self.invoke(call, tx)
-                }
+                let first = self.first.take();
+                first.into_iter().for_each(|call| self.invoke(call, tx));
             }
             Message::Response {
                 id: Id::String(id),
@@ -434,3 +432,6 @@ fn backoff_grows_caps_and_resets() {
     backoff.failed(now);
     assert_eq!(backoff.retry, Some(now + Duration::from_millis(100)));
 }
+
+#[cfg(test)]
+mod tests;

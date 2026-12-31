@@ -627,6 +627,9 @@ async fn reject_invalid_schedules(e: &TaskEngine) -> Test {
             .err(),
         Some(TaskError::NotSchedulable)
     );
+    let mut v = plan("q", "0 2 * * *");
+    v.connection_id = Some(1);
+    assert_eq!(create(v).await.err(), Some(TaskError::ConnectionInvalid));
 
     Ok(())
 }

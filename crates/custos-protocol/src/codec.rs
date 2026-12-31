@@ -1,4 +1,5 @@
 use crate::{Error, Message};
+use std::io::Write;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -45,7 +46,7 @@ impl<R: AsyncRead + Unpin> MessageReader<R> {
 
 struct Line(Zeroizing<Vec<u8>>);
 
-impl std::io::Write for Line {
+impl Write for Line {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if bytes.len() > LIMIT - self.0.len() {
             return Err(std::io::ErrorKind::FileTooLarge.into());
@@ -64,7 +65,9 @@ pub async fn write_message(
     message: &Message,
 ) -> Result<(), Error> {
     let mut line = Line(Zeroizing::default());
-    serde_json::to_writer(&mut line, message).map_err(|error| {
+    let written = serde_json::to_writer(&mut line, message);
+    let flushed = written.and_then(|()| line.flush().map_err(serde_json::Error::io));
+    flushed.map_err(|error| {
         if error.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) {
             Error::TooLong
         } else {

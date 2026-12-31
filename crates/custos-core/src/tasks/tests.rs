@@ -4,10 +4,10 @@ use custos_protocol::{LogLevel, LogParams, Manifest, RpcError};
 use serde_json::json;
 use tokio::time::timeout;
 
-type Test<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-type Inbox = mpsc::UnboundedReceiver<Command>;
+pub(super) type Test<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub(super) type Inbox = mpsc::UnboundedReceiver<Command>;
 
-fn submission(plugin: &str) -> Submission {
+pub(super) fn submission(plugin: &str) -> Submission {
     Submission {
         schedule: None,
         automatic: false,
@@ -28,7 +28,7 @@ fn submission(plugin: &str) -> Submission {
     }
 }
 
-fn fake() -> Test<(Arc<PluginHost>, Inbox)> {
+pub(super) fn fake() -> Test<(Arc<PluginHost>, Inbox)> {
     let (commands, inbox) = mpsc::unbounded_channel();
     let mut manifest = Manifest::parse(include_str!("../../../../plugins/echo/plugin.toml"))?;
     manifest.actions[0].id = "run".into();
@@ -645,12 +645,16 @@ async fn presets() -> Test {
     .await?
 }
 
-async fn with_file(path: &Path, host: Arc<PluginHost>, limit: Option<usize>) -> Test<TaskEngine> {
+pub(super) async fn with_file(
+    path: &Path,
+    host: Arc<PluginHost>,
+    limit: Option<usize>,
+) -> Test<TaskEngine> {
     let dir = path.parent().ok_or("missing parent")?;
     Ok(TaskEngine::open_with_keys(path, host, limit, Arc::new(KeyStore::File(dir.into()))).await?)
 }
 
-fn connected() -> Test<(Arc<PluginHost>, Inbox)> {
+pub(super) fn connected() -> Test<(Arc<PluginHost>, Inbox)> {
     let (mut host, inbox) = fake()?;
     let client = Arc::get_mut(&mut host)
         .ok_or("shared")?
@@ -670,7 +674,7 @@ fn connected() -> Test<(Arc<PluginHost>, Inbox)> {
     Ok((host, inbox))
 }
 
-fn input(name: &str) -> ConnectionInput {
+pub(super) fn input(name: &str) -> ConnectionInput {
     ConnectionInput {
         metrics_enabled: None,
         environment: Some("test".into()),
@@ -984,6 +988,8 @@ async fn blocked_key_does_not_block_work_cancel_or_shutdown() -> Test {
 }
 
 mod audit_confirm;
+mod credentials;
+mod runner;
 
 #[tokio::test]
 async fn changing_only_environment_is_versioned_and_audited() -> Test {
@@ -1077,7 +1083,7 @@ mod schedules;
 
 mod rotation;
 
-fn collecting() -> Test<(Arc<PluginHost>, Inbox)> {
+pub(super) fn collecting() -> Test<(Arc<PluginHost>, Inbox)> {
     let (mut host, inbox) = connected()?;
     let client = Arc::get_mut(&mut host)
         .ok_or("shared")?

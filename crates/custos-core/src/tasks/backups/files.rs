@@ -167,9 +167,8 @@ impl Location {
                 continue;
             }
             disk::open(&p, true, false)?;
-            let names = fs::read_dir(&p)?
-                .map(|e| Ok(e?.file_name()))
-                .collect::<io::Result<Vec<_>>>()?;
+            let names = fs::read_dir(&p)?.map(|e| Ok(e?.file_name()));
+            let names = names.collect::<io::Result<Vec<_>>>()?;
             if names == [".owner"] {
                 disk::remove(&p.join(".owner"), false)?;
             } else if !names.is_empty() {
@@ -204,9 +203,8 @@ impl Location {
         }
         disk::publish(&tmp, &dest)?;
         self.check()?;
-        if identity != disk::identity(&disk::open(&self.dir(), true, false)?)? {
-            return Err(Invalid);
-        }
+        let published = disk::identity(&disk::open(&self.dir(), true, false)?)?;
+        (identity == published).then_some(()).ok_or(Invalid)?;
         recheck(&self.dir(), files, &stamps, job)
     }
     pub fn check(&self) -> Result<()> {
@@ -356,11 +354,11 @@ pub(super) fn open(dir: &Path, a: &Artifact, seal: bool) -> Result<File> {
     }
     Ok(f)
 }
-type Stamp = ((u64, u64), std::time::SystemTime);
-fn stamp(file: &File) -> Result<Stamp> {
+pub(super) type Stamp = ((u64, u64), std::time::SystemTime);
+pub(super) fn stamp(file: &File) -> Result<Stamp> {
     Ok((disk::identity(file)?, file.metadata()?.modified()?))
 }
-fn recheck(dir: &Path, files: &[Artifact], stamps: &[Stamp], job: &Job) -> Result<()> {
+pub(super) fn recheck(dir: &Path, files: &[Artifact], stamps: &[Stamp], job: &Job) -> Result<()> {
     for (a, expected) in files.iter().zip(stamps) {
         job.check()?;
         if stamp(&open(dir, a, false)?)? != *expected {
@@ -378,23 +376,21 @@ fn hash(dir: &Path, files: &[Artifact], seal: bool, job: &Job) -> Result<Vec<Sta
     let mut buf = vec![0; 256 * 1024];
     job.progress(0)?;
     for a in files {
-        let mut f = open(dir, a, seal)?;
+        let f = open(dir, a, seal)?;
         if !seal {
             disk::readonly(&f)?;
         }
         let initial = stamp(&f)?;
         let mut digest = digest::Context::new(&digest::SHA256);
         let mut length = 0;
+        let mut content = (&f).take(a.size.saturating_add(1));
         loop {
             job.check()?;
-            let n = f.read(&mut buf)?;
+            let n = content.read(&mut buf)?;
             if n == 0 {
                 break;
             }
             length += n as u64;
-            if length > a.size {
-                return Err(Invalid);
-            }
             digest.update(&buf[..n]);
             done += n as u128;
             let p = (done * 100 / size.max(1)) as u8;

@@ -166,6 +166,8 @@ fn run(r: &SqliteRow) -> Result<ScheduleRun> {
 
 fn read(r: &SqliteRow) -> Result<Schedule> {
     let cron: String = r.try_get("cron")?;
+    let last: Option<i64> = r.try_get("run_id")?;
+    let last_run = last.map(|_| run(r)).transpose()?;
     Ok(Schedule {
         id: r.try_get("id")?,
         name: r.try_get("name")?,
@@ -202,10 +204,7 @@ fn read(r: &SqliteRow) -> Result<Schedule> {
         version: r.try_get("version")?,
         created_at: r.try_get("created_at")?,
         updated_at: r.try_get("updated_at")?,
-        last_run: r
-            .try_get::<Option<i64>, _>("run_id")?
-            .map(|_| run(r))
-            .transpose()?,
+        last_run,
     })
 }
 
@@ -318,11 +317,14 @@ impl Store {
                 (Some(s), event)
             }
         };
-        let (values, plugin, action) = match (change, &existing) {
-            (Change::Create(v, plugin, action), _) => (Some(v), plugin, action),
-            (Change::Update(_, _, v), Some(s)) => (Some(v), s.plugin.clone(), s.action.clone()),
-            (Change::Delete(..), Some(s)) => (None, s.plugin.clone(), s.action.clone()),
-            _ => return Err(TaskError::Storage),
+        let owner = existing
+            .as_ref()
+            .map(|s| (s.plugin.clone(), s.action.clone()));
+        let owner = owner.ok_or(TaskError::Storage);
+        let (values, (plugin, action)) = match change {
+            Change::Create(v, plugin, action) => (Some(v), (plugin, action)),
+            Change::Update(_, _, v) => (Some(v), owner?),
+            Change::Delete(..) => (None, owner?),
         };
         let id = existing.as_ref().map(|s| s.id);
         let result = if let Some(v) = values {
@@ -461,10 +463,8 @@ impl Store {
             let Ok(rule) = Rule::new(&s.cron, &s.zone) else {
                 continue;
             };
-            let Some(at) = rule.free(&mut self.db, s.id, now).await? else {
-                continue;
-            };
-            if at < next {
+            let earlier = rule.free(&mut self.db, s.id, now).await?;
+            if let Some(at) = earlier.filter(|at| *at < next) {
                 sqlx::query("UPDATE schedules SET next_at=? WHERE id=?")
                     .bind(at)
                     .bind(s.id)
@@ -918,3 +918,6 @@ impl TaskEngine {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

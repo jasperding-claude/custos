@@ -215,6 +215,7 @@ async fn automatic_backups(s: &Server, restore: &impl Fn(&str) -> Value) -> Resu
         .await?;
     assert!(t["result"]["before"].is_null());
     start("invalid", 409).await?;
+    start("unknown", 409).await?;
     for (event, count) in [("backup.before", 2), ("backup.skipped", 1)] {
         let audit = s
             .checked("GET", &format!("audit?event={event}"), Value::Null, 200)
@@ -314,6 +315,24 @@ async fn list_backups(s: &Server) -> Result {
         .checked("GET", "backups?before=2", Value::Null, 200)
         .await?;
     assert_eq!(older["items"][0]["id"], 1);
+    for bad in ["limit=0", "status=lost", "before=0", "connection_id=-1"] {
+        s.checked("GET", &format!("backups?{bad}"), Value::Null, 400)
+            .await?;
+    }
+    let t = s
+        .checked("POST", "backups/1/verify", Value::Null, 201)
+        .await?;
+    let t = s
+        .wait_task(t["id"].as_i64().ok_or("id")?, "succeeded")
+        .await?;
+    assert_eq!(t["result"], json!({"backup_id":1,"verified":true}));
+    for hours in ["1", "24", "168"] {
+        let url = format!("connections/1/metrics?hours={hours}");
+        let history = s.checked("GET", &url, Value::Null, 200).await?;
+        assert_eq!(history["series"], json!([]));
+    }
+    s.checked("GET", "connections/1/metrics?hours=2", Value::Null, 400)
+        .await?;
 
     Ok(())
 }

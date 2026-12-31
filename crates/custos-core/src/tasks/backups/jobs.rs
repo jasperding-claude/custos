@@ -38,14 +38,12 @@ pub(in crate::tasks) fn reference(
         .input_schema(plugin, action)
         .and_then(crate::load::backup_field)
         .ok_or(TaskError::BackupInvalid)?;
-    let id = input[field]
-        .as_i64()
-        .filter(|n| *n > 0)
-        .ok_or_else(|| TaskError::InvalidInput {
-            path: format!("/{field}"),
-            rule: "custos-backup".into(),
-        })?;
-    Ok(Some(id))
+    let invalid = TaskError::InvalidInput {
+        path: format!("/{field}"),
+        rule: "custos-backup".into(),
+    };
+    let id = input[field].as_i64().filter(|n| *n > 0);
+    Ok(Some(id.ok_or(invalid)?))
 }
 pub(in crate::tasks) async fn check_reference(
     db: &mut SqliteConnection,
@@ -96,13 +94,8 @@ impl TaskEngine {
             .ok_or(TaskError::BackupBefore)?
             .title
             .clone();
-        let (version, params) = self
-            .validate(plugin, action, before["input"].clone())
-            .await
-            .map_err(|e| match e {
-                TaskError::InvalidInput { .. } => TaskError::BackupBefore,
-                e => e,
-            })?;
+        let checked = self.validate(plugin, action, before["input"].clone());
+        let (version, params) = checked.await.map_err(|_| TaskError::BackupBefore)?;
         let submission = Submission {
             schedule: None,
             automatic: false,
@@ -263,22 +256,15 @@ impl Job {
         params.workspace = Some(dir.to_str().ok_or(TaskError::BackupIo)?.into());
         let mut end = self.invoke(host, plugin, params).await;
         if end.state != "succeeded" {
-            let path = dir.clone();
-            if end.state == "failed"
-                && blocking(move || Ok(custos_platform::backup::available(&path)?))
-                    .await
-                    .is_ok_and(|n| n == 0)
-            {
-                return Err(TaskError::DiskFull);
-            }
-            return Ok(end);
+            let free = blocking(move || Ok(custos_platform::backup::available(&dir)?)).await;
+            return explain(end, free);
         }
         let job = self.clone();
         let location = loc.clone();
         blocking(move || {
             let output = end.output.as_mut().ok_or(TaskError::BackupInvalid)?;
-            let mut files: Vec<Artifact> = serde_json::from_value(output["artifacts"].clone())
-                .map_err(|_| TaskError::BackupInvalid)?;
+            let files = serde_json::from_value(output["artifacts"].clone());
+            let mut files: Vec<Artifact> = files.map_err(|_| TaskError::BackupInvalid)?;
             for a in &mut files {
                 a.summary = Value::Null;
                 a.sha256.make_ascii_lowercase();
@@ -355,6 +341,13 @@ impl Job {
             Commit::Verified(id, true)
         });
         Ok(end)
+    }
+}
+
+fn explain(end: End, free: Result<u64>) -> Result<End> {
+    match (end.state, free) {
+        ("failed", Ok(0)) => Err(TaskError::DiskFull),
+        _ => Ok(end),
     }
 }
 
@@ -501,8 +494,9 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod layout;
     use std::fs;
-    type Test = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
+    type Test<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
     fn artifact(path: &str) -> Artifact {
         Artifact {

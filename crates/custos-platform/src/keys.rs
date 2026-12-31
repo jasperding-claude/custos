@@ -29,12 +29,13 @@ pub enum KeyStore {
 }
 
 impl KeyStore {
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn default_for(_: PathBuf) -> Self {
+        Self::Keychain
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     pub fn default_for(dir: PathBuf) -> Self {
-        if cfg!(any(windows, target_os = "macos")) {
-            Self::Keychain
-        } else {
-            Self::File(dir)
-        }
+        Self::File(dir)
     }
 }
 
@@ -234,6 +235,8 @@ fn private_file_is_exclusive_and_checked() -> Result<(), Box<dyn std::error::Err
     assert!(store.read("")?.is_some_and(|v| v.expose() == &[42; 32]));
     std::fs::write(&path, [b'X'; 64])?;
     assert!(matches!(store.read(""), Err(KeyError::File)));
+    std::fs::write(&path, [b'a'; 63])?;
+    assert!(matches!(store.read(""), Err(KeyError::File)));
     #[cfg(unix)]
     {
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -248,6 +251,17 @@ fn private_file_is_exclusive_and_checked() -> Result<(), Box<dyn std::error::Err
         assert!(matches!(store.read(""), Err(KeyError::File)));
     }
     Ok(())
+}
+
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
+#[test]
+fn keychain_is_never_replaced_by_file() {
+    let dir = PathBuf::from("/data");
+    assert!(matches!(KeyStore::default_for(dir.clone()), KeyStore::File(d) if d == dir));
+    let store = KeyStore::Keychain;
+    assert_eq!(store.read("").err(), Some(KeyError::Unavailable));
+    let result = store.create("", &MasterKey::new([0; 32]));
+    assert_eq!(result, Err(KeyError::Unavailable));
 }
 
 #[cfg(windows)]

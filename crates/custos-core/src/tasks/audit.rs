@@ -125,11 +125,9 @@ impl Store {
         sqlx::query(sqlx::AssertSqlSafe(guard))
             .execute(&mut *tx)
             .await?;
-        if count > 0 {
-            Record::default()
-                .write(&mut tx, "audit.cleanup", &format!("deleted {count}"))
-                .await?;
-        }
+        Record::default()
+            .write(&mut tx, "audit.cleanup", &format!("deleted {count}"))
+            .await?;
         tx.commit().await?;
         Ok(())
     }
