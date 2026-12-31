@@ -574,7 +574,7 @@ if (!flags.has('--no-ui')) await ui()
 if (!flags.has('--no-app')) {
   // Linux 需要图形环境和 WebKitGTK 开发库，缺少时不执行。
   if (process.platform === 'darwin' || process.env.DISPLAY)
-    await appInterface({ step, command, running, until, sleep, log, connections, work, target })
+    await appInterface({ step, command, running, until, sleep, log, connections, work, target, withDatabase, checkCopy })
   if (process.platform === 'darwin') await app()
 }
 
@@ -583,6 +583,57 @@ async function connections(port) {
   const args = ['-nP', '-a', `-iTCP:${port}`, '-sTCP:ESTABLISHED', '-c', 'custos-desktop']
   const text = await command('lsof', args).catch(() => '')
   return text.split('\n').filter((line) => line.startsWith('custos-de')).length
+}
+
+// 两端各启动一份独立的临时实例，只核对测试表，不记录凭据或数据。
+function checkCopy(port) {
+  const client = path.join(process.env.CUSTOS_TEST_MYSQL_TOOLS || '', 'mysql')
+  const result = spawnSync(
+    client,
+    [
+      '--no-defaults',
+      '-h127.0.0.1',
+      '-P' + port,
+      '-uroot',
+      '-BN',
+      '-e',
+      'SELECT id,n FROM custos_copy.orders',
+    ],
+    { encoding: 'utf8', timeout: 30000 },
+  )
+  if (result.status !== 0 || result.stdout.trim() !== '1\t0')
+    throw new Error('新库中的数据与备份不一致')
+}
+async function withDatabase(run) {
+  const password = 'verify-' + randomUUID()
+  const example = ['--locked', '-p', 'custos-mysql', '--example', 'serve']
+  await command('cargo', ['build', ...example], { limit: 1800 })
+  if (finishing) return
+  const suffix = process.platform === 'win32' ? '.exe' : ''
+  const db = spawn(path.join(target, 'debug/examples/serve' + suffix), {
+    stdio: ['pipe', 'pipe', 'ignore'],
+    env: { ...process.env, CUSTOS_VERIFY_PASSWORD: password },
+  })
+  // 关闭标准输入后由它自行停止服务端并删除数据。
+  const stop = async () => {
+    if (db.exitCode !== null || db.signalCode) return
+    const closed = new Promise((resolve) => db.once('close', resolve))
+    db.stdin.end()
+    await closed
+  }
+  running.push(stop)
+  try {
+    const info = await new Promise((resolve, reject) => {
+      createInterface({ input: db.stdout }).once('line', (line) => resolve(JSON.parse(line)))
+      db.on('error', reject)
+      db.on('close', () => reject(new Error('临时 MySQL 启动失败')))
+    })
+    if (!info) return ['跳过', '本机没有 mysqld']
+    return await run(info, password)
+  } finally {
+    await stop()
+    if (running.includes(stop)) running.splice(running.indexOf(stop), 1)
+  }
 }
 
 /** 启动开发服务，用真实浏览器操作界面。 */
@@ -630,29 +681,7 @@ async function ui() {
   }
   /** 启动临时 MySQL，在界面上新增连接、测试、终止会话、查看审计，最后删除连接。 */
   async function connectionUi() {
-    const password = 'verify-' + randomUUID()
-    const example = ['--locked', '-p', 'custos-mysql', '--example', 'serve']
-    await command('cargo', ['build', ...example], { limit: 1800 })
-    const suffix = process.platform === 'win32' ? '.exe' : ''
-    const db = spawn(path.join(target, 'debug/examples/serve' + suffix), {
-      stdio: ['pipe', 'pipe', 'ignore'],
-      env: { ...process.env, CUSTOS_VERIFY_PASSWORD: password },
-    })
-    // 关闭标准输入后由它自行停止服务端并删除数据。
-    const stop = async () => {
-      if (db.exitCode !== null || db.signalCode) return
-      const closed = new Promise((resolve) => db.once('close', resolve))
-      db.stdin.end()
-      await closed
-    }
-    running.push(stop)
-    try {
-      const info = await new Promise((resolve, reject) => {
-        createInterface({ input: db.stdout }).once('line', (line) => resolve(JSON.parse(line)))
-        db.on('error', reject)
-        db.on('close', () => reject(new Error('临时 MySQL 启动失败')))
-      })
-      if (!info) return ['跳过', '本机没有 mysqld']
+    return withDatabase(async (info, password) => {
       const name = '验证用数据库'
       await page.goto(base + '#/connections/new')
       await page.getByLabel('类型').selectOption({ label: 'MySQL' })
@@ -793,13 +822,90 @@ async function ui() {
         await page.getByText('1 张表，1 行', { exact: true }).waitFor()
         await shot('9-备份结果')
         backup = await taskId()
+        await page.getByRole('treeitem', { name: '备份与计划' }).click()
+        await page.waitForURL(/#\/backups\/\d+$/)
+        const backups = page.url()
+        const button = (name) => page.getByRole('button', { name, exact: true })
+        await button('＋ 新增计划…').click()
+        await page.getByLabel('计划名称').fill('每日副本')
+        await page
+          .locator('dialog[open]')
+          .getByText(/接下来/)
+          .waitFor()
+        await shot('10-计划')
+        await page.setViewportSize({ width: 375, height: 800 })
+        await shot('10-手机计划')
+        await page.setViewportSize({ width: 1440, height: 900 })
+        await button('保存计划').click()
+        await button('停用').click()
+        await button('启用').click()
+        await button('停用').waitFor()
+        await button('立即执行').click()
+        const planned = page.locator('tbody tr').filter({ hasText: '计划 · 每日副本' })
+        await planned.waitFor({ timeout: 90000 })
+        const plannedId = await planned.getAttribute('data-row')
+        await button('历史').click()
+        await page
+          .locator('dialog[open]')
+          .getByText('任务 #' + plannedId)
+          .waitFor()
+        await button('关闭').click()
+        const downloaded = page.waitForEvent('download')
+        await planned.getByText('下载').click()
+        const file = await downloaded
+        if ((await file.failure()) || new URL(file.url()).search)
+          throw new Error('浏览器下载失败或带有查询参数')
+        await page.getByLabel('关闭下载提示').click()
+        await planned.getByText('更多').click()
+        await page.getByRole('dialog', { name: '备份详情' }).getByText('校验文件').waitFor()
+        await shot('10-备份详情')
+        await button('锁定').click()
+        await button('解除锁定').waitFor()
+        if (await button('删除').isEnabled()) throw new Error('已锁定备份仍可删除')
+        await button('解除锁定').click()
+        await button('删除').click()
+        await page.getByLabel('确认连接名称').fill('错误名称')
+        if (await button('确认删除').isEnabled()) throw new Error('未核对删除确认名称')
+        await shot('10-删除确认')
+        await page.locator('dialog[open]').getByRole('button', { name: '取消' }).click()
+        await button('恢复验证').click()
+        const picker = page.locator('[data-path="/backup_id"] select')
+        if ((await picker.inputValue()) !== plannedId) throw new Error('验证编号未填好')
+        await run()
+        await state('成功', 90)
+        await page.getByText('可以恢复', { exact: true }).waitFor()
+        await page.goto(backups)
+        await planned.getByText('已恢复验证').waitFor()
+        await shot('10-备份深色')
+        await page.getByLabel('主题').selectOption('light')
+        await shot('10-备份浅色')
+        await page.setViewportSize({ width: 375, height: 800 })
+        await shot('10-备份手机')
+        if (await page.locator('main').evaluate((e) => e.scrollWidth > e.clientWidth))
+          throw new Error('备份页面溢出')
+        await page.setViewportSize({ width: 1440, height: 900 })
+        await page.getByLabel('主题').selectOption('dark')
+        await planned.getByText('恢复…', { exact: true }).click()
+        if ((await picker.inputValue()) !== plannedId) throw new Error('恢复编号未填好')
+        await fill('/database', 'custos_copy')
+        await button('预览影响').click()
+        await page.getByLabel('确认名称').fill(name)
+        await shot('10-恢复新库')
+        await page.setViewportSize({ width: 375, height: 800 })
+        await shot('10-手机恢复确认')
+        await page.setViewportSize({ width: 1440, height: 900 })
+        await page.locator('dialog[open] form .danger').click()
+        await state('成功', 90)
+        checkCopy(info.port)
         await page.goto(home)
         await page.locator('.action-link', { hasText: '恢复验证' }).click()
-        await fill('/backup_id', backup)
+        await button('修改参数').click()
+        await page.locator('[data-path="/backup_id"] select').selectOption(backup)
         await run()
         await state('成功', 60)
         await page.getByText('可以恢复', { exact: true }).waitFor()
         await shot('9-恢复验证')
+
       } else say('本机没有 mysqldump，未验证备份')
       await page.goto(home)
       await page.locator('.action-link', { hasText: '当前会话' }).click()
@@ -862,7 +968,9 @@ async function ui() {
         // 覆盖原库：预览指出先备份，确认后先完成备份再恢复。
         await page.goto(home)
         await page.locator('.action-link', { hasText: /^恢复(?!验证)/ }).click()
-        await fill('/backup_id', backup)
+        await page.getByRole('button',{name:'修改参数'}).click()
+        await page.locator('[data-path="/backup_id"] select').selectOption(backup)
+        await fill('/database','')
         await page.getByRole('button', { name: '预览影响' }).click()
         await page.getByLabel('确认名称').waitFor()
         await page.locator('dialog[open]').getByText(/执行前先备份 shop/).waitFor()
@@ -872,6 +980,9 @@ async function ui() {
         await state('成功', 60)
         await page.getByText('目标', { exact: true }).waitFor()
         await shot('9-恢复结果')
+        await page.getByRole('link',{name:/查看执行前自动备份/}).click()
+        await page.getByRole('dialog',{name:'备份详情'}).getByText(/执行前自动/).waitFor()
+        await page.keyboard.press('Escape')
       }
       await page.goto(home)
       for (const label of ['删除', '确认删除'])
@@ -881,10 +992,7 @@ async function ui() {
         if (existsSync(path.join(data, file)) && readFileSync(path.join(data, file)).includes(password))
           throw new Error('数据库中存在明文密码')
       return 'MySQL ' + info.version
-    } finally {
-      await stop()
-      running.splice(running.indexOf(stop), 1)
-    }
+    })
   }
   try {
     await step('界面：启动服务与浏览器', async () => {

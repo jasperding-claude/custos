@@ -3,6 +3,8 @@ import { computed, inject } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { tabKey, useWorkspace } from './workspace'
 import { useSession } from './session'
+import Backups from './Backups.vue'
+import BackupOverview from './BackupOverview.vue'
 import LiveView from './LiveView.vue'
 import ActionPage from './ActionPage.vue'
 import Connections from './Connections.vue'
@@ -26,8 +28,12 @@ const failed = computed(() =>
 )
 </script>
 <template>
+  <Backups
+    v-if="position.path.startsWith('/backups')"
+    :connection="Number(position.params.id) || undefined"
+  />
   <LiveView
-    v-if="view && action"
+    v-else-if="view && action"
     :plugin="plugin"
     :view="view"
     :action="action"
@@ -46,6 +52,7 @@ const failed = computed(() =>
     <p class="error" v-for="e in session.catalog.errors" :key="e.path">
       {{ e.path }} · {{ e.message }}
     </p>
+    <BackupOverview />
     <h2>最近失败的任务</h2>
     <Rows v-if="failed.length" name="failed"
       ><table>

@@ -1,0 +1,158 @@
+.backups .bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 4px 14px;
+  border-bottom: 1px solid var(--line);
+}
+.backups > p {
+  padding: 0 14px;
+}
+.backups .lead {
+  padding: 13px 14px;
+}
+.backups .lead strong {
+  font-size: 16px;
+}
+.backups .block {
+  display: block;
+  margin-top: 4px;
+}
+.backups .primary {
+  order: 1;
+}
+.calendar {
+  display: flex;
+  gap: 3px;
+  flex: 1;
+  min-width: 260px;
+  font: 13px monospace;
+  color: var(--muted);
+  text-align: center;
+}
+.calendar div {
+  flex: 1;
+}
+.calendar span {
+  display: block;
+  height: 16px;
+  color: var(--bg);
+  background: var(--raised);
+  margin-bottom: 3px;
+}
+.calendar [data-day='ok'] span {
+  background: var(--ok);
+}
+.calendar [data-day='bad'] span {
+  background: var(--bad);
+}
+.calendar [data-day='warn'] span {
+  background: var(--warn);
+}
+.backups .bar h2 {
+  padding: 0;
+}
+.backups .block span {
+  display: inline-block;
+}
+.backups .editor .buttons {
+  margin-top: 0;
+}
+.backups .editor .fields {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr));
+}
+.backups .editor .field:has(> .row),
+.backups .editor .field:has(> button) {
+  grid-column: auto;
+}
+.backups .editor .field:has(.topology) {
+  grid-column: 1/-1;
+}
+.backups dialog.confirm label {
+  display: grid;
+  gap: 5px;
+}
+.backups .editor time {
+  display: inline-block;
+  margin-left: 1ch;
+  white-space: nowrap;
+}
+.backups .cell {
+  max-width: 19ch;
+}
+.backups .editor form {
+  display: grid;
+  gap: 8px;
+}
+.backups .editor input[type='number'] {
+  width: 75px;
+}
+.backups .editor p {
+  margin: 0;
+}
+.backups .editor h3 {
+  padding: 0;
+  margin: 0;
+}
+.backups .editor .mono {
+  font-size: 13px;
+}
+.backups .editor [role='status'] {
+  padding: 8px;
+  background: var(--console);
+}
+.backups td.error {
+  max-width: 28ch;
+}
+@media (min-width: 640px) {
+  .backups td {
+    height: 36px;
+  }
+  .backups td .buttons {
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+  .backups td:last-child {
+    width: 1%;
+  }
+  .backups td.error {
+    white-space: normal;
+  }
+}
+@media (max-width: 639px) {
+  .backups .editor label:has(> input[type='checkbox']) {
+    min-height: 44px;
+  }
+  .backups .editor input[type='checkbox'] {
+    width: 18px;
+    height: 18px;
+    min-height: 18px;
+  }
+  .backups .calendar {
+    flex-basis: 100%;
+  }
+  .backups .bar .push {
+    margin-left: 0;
+  }
+  .backups .cell {
+    max-width: none;
+  }
+  .backups td.error {
+    max-width: none;
+  }
+  .backups .buttons {
+    margin: 4px 0;
+  }
+}
+footer .next-plan {
+  margin-left: auto;
+}
+footer .next-plan + time {
+  margin-left: 0;
+}
+@media (max-width: 899px) {
+  footer .next-plan {
+    display: none;
+  }
+}

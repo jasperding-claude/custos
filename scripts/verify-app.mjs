@@ -43,7 +43,7 @@ export async function appInterface(tools) {
     if (request.headers.authorization !== 'Bearer ' + token) return response.writeHead(401).end()
     if (request.url === '/api/info') return json({ version: '0.0.1' })
     if (request.url === '/api/plugins') return json({ plugins: [], errors: [] })
-    if (['/api/connections','/api/presets'].includes(request.url)) return json({items:[]})
+    if (['/api/connections','/api/presets','/api/schedules','/api/backups'].includes(request.url)) return json({items:[]})
     if (request.url.startsWith('/api/tasks')) return json({ items: [], next: null })
     if (request.url === '/api/events')
       return response.writeHead(200, { 'content-type': 'text/event-stream' }).write(': \n\n')
@@ -144,8 +144,14 @@ export async function appInterface(tools) {
     await see('● 已连接')
   })
   await step('App 界面：首页与网络诊断插件', async () => {
-    // 服务重启后重新加载，取得新服务的插件列表。
+    // 等新页面加载后再查插件，避免匹配到刷新前的旧页面。
+    const previous = await evaluate('performance.timeOrigin')
     await evaluate(`(location.reload(), true)`)
+    await until(
+      () => evaluate(`performance.timeOrigin !== ${previous}`).catch(() => false),
+      30,
+      '重新加载首页',
+    )
     await see('网络诊断', 30)
     const count = await evaluate(`document.querySelectorAll('nav button[aria-level="2"]').length`)
     if (count < 13) throw new Error(`只显示了 ${count} 个动作`)
@@ -277,6 +283,60 @@ export async function appInterface(tools) {
     await see('执行结果', 40)
     await see('✓ 连通 1')
   })
+  await step('App 界面：新增计划、立即备份、恢复验证与恢复新库', () =>
+    tools.withDatabase(async (info, password) => {
+      const name = '计划验证'
+      const response = await fetch('http://127.0.0.1:' + runtime().port + '/api/connections', {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer ' + readFileSync(tokenFile, 'utf8'),
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          name,
+          environment: 'production',
+          plugin: 'custos.mysql',
+          config: { host: '127.0.0.1', port: info.port, user: 'ops' },
+          secrets: { password },
+        }),
+      })
+      if (!response.ok) throw new Error('临时连接创建失败')
+      const { id } = await response.json()
+      const go = () => evaluate(`(location.hash='#/backups/${id}',true)`)
+      const type = async (label, value) => {
+        const selector = '[aria-label="' + label + '"],label'
+        const input = `document.querySelector('[aria-label="${label}"]') ?? (${find(selector, label)})?.querySelector('input')`
+        await until(() => evaluate(`!!(${input})`), 20, '显示' + label)
+        await evaluate(`(() => {const e=${input}; e.value=${JSON.stringify(value)};
+          e.dispatchEvent(new Event('input',{bubbles:true}));return true})()`)
+      }
+      await evaluate('(location.reload(),true)')
+      await see(name, 40)
+      await go()
+      await click('新增计划')
+      await type('计划名称', '每日副本')
+      await see('接下来')
+      await click('保存计划')
+      await click('立即执行')
+      await see('计划 · 每日副本', 90)
+      await click('更多', 'main tbody button')
+      await click('恢复验证')
+      await click('执行动作')
+      await click('确认执行')
+      await see('可以恢复', 90)
+      await go()
+      await see('已恢复验证', 40)
+      await click('恢复…', 'main tbody button')
+      await click('高级选项', 'main summary')
+      await fill('/database', 'custos_copy')
+      await click('预览影响')
+      await type('确认名称', name)
+      await click('恢复', 'form .danger')
+      await see('执行结果', 90)
+      tools.checkCopy(info.port)
+    }),
+  )
+
   await step('App 界面：停止服务的确认与取消', async () => {
     await open('网卡流量')
     await fill('/seconds', 120)

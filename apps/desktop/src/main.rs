@@ -78,6 +78,41 @@ async fn cancellable_api(
     })?
 }
 
+#[tauri::command]
+async fn download_backup(
+    app: tauri::AppHandle,
+    streams: State<'_, Streams>,
+    cancellation: Channel<u32>,
+    id: u64,
+    index: usize,
+    offset: i32,
+) -> Result<()> {
+    let page = streams.page();
+    let cancelled = || Failure {
+        code: "cancelled",
+        message: "已取消下载".into(),
+        log: None,
+    };
+    let name = app
+        .state::<Service>()
+        .download_name(id, index, offset)
+        .await?;
+    let file = rfd::AsyncFileDialog::new()
+        .set_title("保存备份（未加密）")
+        .set_file_name(name)
+        .save_file()
+        .await
+        .ok_or_else(cancelled)?;
+    let path = file.path().to_owned();
+    let task = tokio::spawn(async move { app.state::<Service>().download(id, index, path).await });
+    if let Some(key) = streams.register(page, task.abort_handle())
+        && cancellation.send(key).is_err()
+    {
+        streams.close(key);
+    }
+    task.await.map_err(|_| cancelled())??.publish().await
+}
+
 #[derive(Serialize)]
 struct Opened {
     status: u16,
@@ -213,6 +248,7 @@ fn main() -> std::process::ExitCode {
             service_restart,
             api,
             cancellable_api,
+            download_backup,
             open_events,
             close_events
         ])

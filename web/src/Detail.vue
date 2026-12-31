@@ -87,6 +87,16 @@ import StateLabel from './StateLabel.vue'
           / 连接：{{ task.connection_name }}</template
         ></small
       >
+      <p v-if="task.backup_before">
+        <RouterLink
+          v-if="task.error_code === 'backup_before_failed' || !task.ended_at"
+          :to="'/tasks/' + task.backup_before"
+          >自动备份任务 #{{ task.backup_before }}</RouterLink
+        >
+        <RouterLink v-else :to="'/backups?backup=' + task.backup_before"
+          >查看执行前自动备份 #{{ task.backup_before }}</RouterLink
+        >
+      </p>
       <template v-if="progress && !task.ended_at"
         ><p>
           {{ progress.message }}

@@ -12,7 +12,7 @@ import {
 import { defineStore } from 'pinia'
 import { useRouter, useRoute } from 'vue-router'
 import { useSession } from './session'
-import type { PresetSummary, Saved, Summary } from './api'
+import type { PresetSummary, Saved, Summary, Schedule } from './api'
 import { visible } from './connections'
 import { isTopology } from './schema'
 
@@ -42,6 +42,7 @@ export const useWorkspace = defineStore('workspace', () => {
   const connections = shallowRef<Saved[]>(),
     presets = shallowRef<PresetSummary[]>(),
     tasks = shallowRef<Summary[]>([])
+  const nextSchedule = shallowRef<Pick<Schedule, 'name' | 'next_at' | 'zone'>>()
   const counts = shallowRef<{ running: number; queued: number }>()
   const problems = reactive({ connections: '', presets: '', tasks: '' })
   let revision = 0,
@@ -127,6 +128,7 @@ export const useWorkspace = defineStore('workspace', () => {
     presets,
     tasks,
     counts,
+    nextSchedule,
     problems,
     loadConnections,
     loadPresets,
@@ -151,6 +153,7 @@ export interface Tab {
   connection?: number
   before?: number
   audit?: { event: string; action: string; from: string; to: string; connection?: number }
+  backupFilter?: string
   progress?: string
   output?: number
 }
@@ -160,7 +163,7 @@ export function useTab() {
 }
 const key = 'custos.tabs'
 const allowed =
-  /^\/(?:connections(?:\/\d+)?|tasks(?:\/\d+)?|audit|views\/[a-z][a-z0-9._-]*\/[a-z][a-z0-9._-]*\/\d+|action\/[a-z][a-z0-9._-]*\/[a-z][a-z0-9._-]*(?:\?(?:connection|preset)=\d+)?)?$/
+  /^\/(?:backups(?:\/\d+)?|connections(?:\/\d+)?|tasks(?:\/\d+)?|audit|views\/[a-z][a-z0-9._-]*\/[a-z][a-z0-9._-]*\/\d+|action\/[a-z][a-z0-9._-]*\/[a-z][a-z0-9._-]*(?:\?(?:connection|preset)=\d+)?)?$/
 function restore(): Tab[] {
   try {
     const tabs: Tab[] = JSON.parse(read(key) ?? '[]')
@@ -258,16 +261,29 @@ export function useTabs() {
       JSON.stringify(
         tabs.value
           .filter((t) => allowed.test(t.path))
-          .map(({ path, scroll, graph, selected, connection, before, audit, output }) => ({
-            path,
-            scroll,
-            graph,
-            selected,
-            connection,
-            before,
-            audit,
-            output,
-          })),
+          .map(
+            ({
+              path,
+              scroll,
+              graph,
+              selected,
+              connection,
+              before,
+              audit,
+              backupFilter,
+              output,
+            }) => ({
+              path,
+              scroll,
+              graph,
+              selected,
+              connection,
+              before,
+              audit,
+              backupFilter,
+              output,
+            }),
+          ),
       ),
     )
   }
@@ -275,6 +291,7 @@ export function useTabs() {
   onBeforeUnmount(persist)
   function owner(t: Tab) {
     const r = router.resolve(t.path)
+    if (r.path.startsWith('/backups')) return Number(r.params.id) || undefined
     if (r.params.view || r.path.startsWith('/connections/')) return Number(r.params.id)
     if (r.path.startsWith('/tasks/'))
       return (
@@ -287,6 +304,7 @@ export function useTabs() {
   function label(t: Tab) {
     const r = router.resolve(t.path),
       c = workspace.connection(owner(t))
+    if (r.path.startsWith('/backups')) return (c ? c.name + ' · ' : '') + '备份与计划'
     if (r.params.view) {
       const spec = workspace
         .plugin(String(r.params.plugin))

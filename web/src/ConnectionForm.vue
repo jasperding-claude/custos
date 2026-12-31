@@ -209,6 +209,7 @@ async function save() {
           />
         </template>
         <Field
+          :plugin="plugin"
           v-else
           v-model="value"
           :schema="{ ...parts.plain, title: undefined }"

@@ -171,6 +171,41 @@ export function createTransport(send: Fetcher): Transport {
     body: stringify(body),
   })
   return {
+    backups: (before, connection_id, status) =>
+      request(send, 'backups' + query({ before, connection_id, status })),
+    backup: (id) => request(send, 'backups/' + id),
+    patchBackup: (id, version, changes) =>
+      request(send, 'backups/' + id, json('PATCH', { version, ...changes })),
+    deleteBackup: (id, name) =>
+      request(send, 'backups/' + id, json('DELETE', { name })),
+    verifyBackup: (id) =>
+      request(send, 'backups/' + id + '/verify', { method: 'POST' }),
+    async download(id, index, signal) {
+      // 同源代理负责鉴权。交给浏览器下载管理器，页面无法追踪后续保存与取消。
+      const path = 'backups/' + id + '/files/' + index
+      await checked(send, path, { method: 'HEAD', signal })
+      signal.throwIfAborted()
+      const link = document.createElement('a')
+      link.href = '/api/' + path
+      link.download = ''
+      link.click()
+      return '已交给浏览器，请在下载列表查看结果或取消，并自行核对 SHA-256'
+    },
+    schedules: () => request(send, 'schedules'),
+    previewSchedule: (cron, zone) =>
+      request(send, 'schedules/preview', json('POST', { cron, zone })),
+    createSchedule: (plugin, action, values) =>
+      request(send, 'schedules', json('POST', { plugin, action, ...values })),
+    updateSchedule: (id, version, values) =>
+      request(send, 'schedules/' + id, json('PUT', { version, ...values })),
+    deleteSchedule: (id, version) =>
+      request(send, 'schedules/' + id + '?version=' + version, {
+        method: 'DELETE',
+      }),
+    runSchedule: (id) =>
+      request(send, 'schedules/' + id + '/run', { method: 'POST' }),
+    runs: (id, before) =>
+      request(send, 'schedules/' + id + '/runs' + query({ before })),
     view: (plugin, view, connection_id, input, signal) =>
       request(send, 'views/' + plugin + '/' + view, {
         ...json('POST', { connection_id, input }),

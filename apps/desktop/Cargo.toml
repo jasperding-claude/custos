@@ -15,7 +15,11 @@ e2e = []
 custos-platform.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+tokio = { workspace = true, features = ["rt", "fs", "io-util", "sync", "time", "macros"] }
+rfd = { version = "0.18", default-features = false, features = ["gtk3"] }
+sha2 = { version = "0.10", default-features = false }
+tempfile = "3"
+time = { version = "0.3", default-features = false }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # 只访问本机 HTTP，不启用 TLS、代理和压缩。
 reqwest = { version = "0.13", default-features = false, features = ["stream"] }
@@ -25,7 +29,6 @@ tauri = { version = "2", default-features = false, features = ["wry", "compressi
 tauri-build = { version = "2", default-features = false , features = [] }
 
 [dev-dependencies]
-tempfile = "3"
 tokio = { workspace = true, features = ["rt-multi-thread", "net"] }
 
 [lints]
