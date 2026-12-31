@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-always"] }
 ring = { version = "0.17", default-features = false, features = ["alloc"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
 serde.workspace = true

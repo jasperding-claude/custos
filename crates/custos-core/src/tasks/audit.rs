@@ -81,6 +81,8 @@ impl TaskEngine {
 
 #[derive(Default)]
 pub(super) struct Record<'a> {
+    /// 缺省为本机用户。
+    pub source: Option<&'a str>,
     pub plugin: Option<&'a str>,
     pub action: Option<&'a str>,
     pub connection_id: Option<i64>,
@@ -89,9 +91,9 @@ pub(super) struct Record<'a> {
 
 impl Record<'_> {
     pub async fn write(&self, db: &mut SqliteConnection, event: &str, detail: &str) -> Result<()> {
-        sqlx::query("INSERT INTO audit(created_at,event,plugin,action,connection_id,connection_name,result,detail)
-            VALUES(CAST(unixepoch('subsec')*1000 AS INTEGER),?,?,?,?,?,'succeeded',?) RETURNING id")
-            .bind(event).bind(self.plugin).bind(self.action).bind(self.connection_id).bind(self.connection_name)
+        sqlx::query("INSERT INTO audit(source,created_at,event,plugin,action,connection_id,connection_name,result,detail)
+            VALUES(?,CAST(unixepoch('subsec')*1000 AS INTEGER),?,?,?,?,?,'succeeded',?) RETURNING id")
+            .bind(self.source.unwrap_or("local")).bind(event).bind(self.plugin).bind(self.action).bind(self.connection_id).bind(self.connection_name)
             .bind(detail).fetch_one(db).await?;
         Ok(())
     }

@@ -9,6 +9,8 @@ type Inbox = mpsc::UnboundedReceiver<Command>;
 
 fn submission(plugin: &str) -> Submission {
     Submission {
+        schedule: None,
+        automatic: false,
         before: None,
         skipped: false,
         backup_id: None,
@@ -1152,3 +1154,5 @@ async fn exercise_views() -> Test {
     engine.shutdown().await?;
     Ok(())
 }
+
+mod schedules;

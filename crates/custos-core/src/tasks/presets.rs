@@ -75,7 +75,7 @@ fn detail(r: &SqliteRow) -> Result<Preset> {
     })
 }
 
-fn clean_name(name: &str) -> Result<String> {
+pub(super) fn clean_name(name: &str) -> Result<String> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
         return Err(TaskError::PresetName);
@@ -194,6 +194,7 @@ impl Store {
                 action: Some(&p.action),
                 connection_id: p.connection_id,
                 connection_name: connection.as_ref().map(|c| c.0.as_str()),
+                source: None,
             }
             .write(&mut tx, "preset.deleted", &format!("preset {}", p.id))
             .await?;

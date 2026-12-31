@@ -38,6 +38,10 @@ pub struct Backup {
     pub note: String,
     pub version: i64,
     pub source: &'static str,
+    /// 产生它的计划。计划删除后只剩编号。
+    pub schedule_id: Option<i64>,
+    pub schedule_name: Option<String>,
+    /// 按保留天数计算。另有份数规则或锁定时可能保留更久。
     pub retain_until: Option<i64>,
     pub encrypted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,7 +51,7 @@ pub struct Backup {
     #[serde(skip)]
     lease: Option<Arc<()>>,
 }
-const SELECT: &str = "SELECT b.*,r.marker,c.name AS current_name,EXISTS(SELECT 1 FROM tasks WHERE backup_before=b.id) AS automatic FROM backups b JOIN backup_roots r ON r.path=b.root LEFT JOIN connections c ON b.connection_id=c.id";
+const SELECT: &str = "SELECT b.*,r.marker,c.name AS current_name,EXISTS(SELECT 1 FROM tasks WHERE backup_before=b.id) AS automatic,t.schedule_id,s.name AS schedule_name,s.keep_days FROM backups b JOIN backup_roots r ON r.path=b.root LEFT JOIN connections c ON b.connection_id=c.id LEFT JOIN tasks t ON t.id=b.id LEFT JOIN schedules s ON s.id=t.schedule_id";
 fn location(r: &SqliteRow) -> Result<Location> {
     Ok(Location {
         root: Root {
@@ -84,19 +88,44 @@ impl Backup {
             locked: r.try_get("locked")?,
             note: r.try_get("note")?,
             version: r.try_get("version")?,
-            source: if r.try_get("automatic")? {
+            source: if r.try_get::<Option<i64>, _>("schedule_id")?.is_some() {
+                "schedule"
+            } else if r.try_get("automatic")? {
                 "before_change"
             } else {
                 "manual"
             },
-            retain_until: None,
+            schedule_id: r.try_get("schedule_id")?,
+            schedule_name: r.try_get("schedule_name")?,
+            retain_until: r
+                .try_get::<Option<i64>, _>("keep_days")?
+                .map(|d| r.try_get("created_at").map(|c: i64| c + d * 86_400_000))
+                .transpose()?,
             encrypted: false,
             directory: None,
             location: location(&r)?,
             lease: None,
         })
     }
-    async fn get(db: &mut SqliteConnection, id: i64) -> Result<Self> {
+    /// 先标记，再删文件，最后删记录。中断后由下次启动或下次清理继续。
+    pub(super) async fn remove(self, requests: &mpsc::Sender<Request>, edit: Edit) -> Result<()> {
+        let id = self.id;
+        let send = async |change| {
+            let (tx, rx) = oneshot::channel();
+            requests
+                .send(Request::Backup(id, change, tx))
+                .await
+                .map_err(|_| TaskError::Closed)?;
+            rx.await.map_err(|_| TaskError::Closed)?
+        };
+        let root = self.location.root;
+        blocking(move || root.check()).await?;
+        let b: Backup = send(edit).await?;
+        let _lease = b.lease;
+        blocking(move || b.location.delete(&b.files)).await?;
+        send(Edit::Removed).await.map(drop)
+    }
+    pub(super) async fn get(db: &mut SqliteConnection, id: i64) -> Result<Self> {
         Self::read(
             sqlx::query(&format!("{SELECT} WHERE b.id=?"))
                 .bind(id)
@@ -135,6 +164,7 @@ impl Backup {
             action: Some(&self.action),
             connection_id: self.connection_id,
             connection_name: Some(&self.connection_name),
+            source: (event == "backup.expired").then_some("schedule"),
         }
         .write(
             db,
@@ -159,6 +189,8 @@ pub(super) enum Edit {
     Patch(BackupPatch),
     Download,
     Delete(String),
+    /// 按计划的保留规则清理。
+    Expire,
     Removed,
 }
 pub struct Download {
@@ -222,12 +254,8 @@ impl TaskEngine {
         .await
     }
     pub async fn delete_backup(&self, id: i64, name: String) -> Result<()> {
-        let existing = Backup::get(&mut *self.readers.acquire().await?, id).await?;
-        blocking(move || existing.location.root.check()).await?;
-        let b = self.backup_edit(id, Edit::Delete(name)).await?;
-        let _lease = b.lease;
-        blocking(move || b.location.delete(&b.files)).await?;
-        self.backup_edit(id, Edit::Removed).await.map(drop)
+        let b = Backup::get(&mut *self.readers.acquire().await?, id).await?;
+        b.remove(&self.requests, Edit::Delete(name)).await
     }
     pub async fn download(&self, id: i64, n: usize) -> Result<Download> {
         let b = self.backup_edit(id, Edit::Download).await?;
@@ -262,14 +290,15 @@ impl Store {
                     .await?;
                 b.audit(&mut tx, "backup.deleted").await?;
             }
-            Edit::Delete(name) => {
+            change @ (Edit::Delete(_) | Edit::Expire) => {
                 if b.locked {
                     return Err(TaskError::BackupLocked);
                 }
-                if b.current_connection_name
-                    .as_ref()
-                    .unwrap_or(&b.connection_name)
-                    != &name
+                if let Edit::Delete(name) = &change
+                    && b.current_connection_name
+                        .as_ref()
+                        .unwrap_or(&b.connection_name)
+                        != name
                 {
                     return Err(TaskError::ConfirmationRequired("name"));
                 }
@@ -281,7 +310,11 @@ impl Store {
                     .bind(id)
                     .execute(&mut *tx)
                     .await?;
-                b.audit(&mut tx, "backup.delete_requested").await?;
+                let event = match change {
+                    Edit::Expire => "backup.expired",
+                    _ => "backup.delete_requested",
+                };
+                b.audit(&mut tx, event).await?;
                 let lease = Arc::new(());
                 self.downloads.insert(id, Arc::downgrade(&lease));
                 b.lease = Some(lease);

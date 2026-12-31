@@ -1,4 +1,5 @@
 mod backups;
+mod schedules;
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
@@ -110,6 +111,19 @@ pub fn router(
             get(preset).put(update_preset).delete(delete_preset),
         )
         .route("/api/presets/{id}/run", post(run_preset))
+        .route(
+            "/api/schedules",
+            get(schedules::list).post(schedules::create),
+        )
+        .route("/api/schedules/preview", post(schedules::preview))
+        .route(
+            "/api/schedules/{id}",
+            get(schedules::detail)
+                .put(schedules::update)
+                .delete(schedules::delete),
+        )
+        .route("/api/schedules/{id}/run", post(schedules::run))
+        .route("/api/schedules/{id}/runs", get(schedules::runs))
         .route("/api/events", get(events))
         .route("/api/shutdown", post(shutdown))
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -205,6 +219,28 @@ impl IntoResponse for ApiError {
             TaskError::InvalidInput { path, rule } => failure(
                 Status::UNPROCESSABLE_ENTITY,
                 json!({"code":"invalid_input","message":"输入校验失败","path":path,"rule":rule}),
+            ),
+            TaskError::ScheduleNotFound => {
+                error(Status::NOT_FOUND, "schedule_not_found", &self.0.to_string())
+            }
+            TaskError::ScheduleConflict => {
+                error(Status::CONFLICT, "schedule_conflict", &self.0.to_string())
+            }
+            TaskError::ScheduleExists => {
+                error(Status::CONFLICT, "schedule_exists", &self.0.to_string())
+            }
+            TaskError::ScheduleBusy => {
+                error(Status::CONFLICT, "schedule_busy", &self.0.to_string())
+            }
+            TaskError::NotSchedulable => error(
+                Status::UNPROCESSABLE_ENTITY,
+                "not_schedulable",
+                &self.0.to_string(),
+            ),
+            TaskError::InvalidSchedule(_) => error(
+                Status::UNPROCESSABLE_ENTITY,
+                "invalid_schedule",
+                &self.0.to_string(),
             ),
             TaskError::PresetNotFound => {
                 error(Status::NOT_FOUND, "preset_not_found", "已存配置不存在")
