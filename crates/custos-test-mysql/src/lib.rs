@@ -90,6 +90,10 @@ fn command(program: &Path, data: &Path) -> Command {
     if matches!(root, Ok(o) if o.stdout.trim_ascii() == b"0") {
         c.arg("--user=root");
     }
+    // Windows 默认把日志写入文件，而启动完成要从标准错误判断。
+    if cfg!(windows) {
+        c.arg("--console");
+    }
     c.stdin(Stdio::null()).stdout(Stdio::null());
     c
 }

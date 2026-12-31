@@ -16,7 +16,12 @@ use std::{
 
 /// 含选项文件中所有须转义的字符。
 const HARD: &str = " T019-\"私'密\\n#;=\t[x]\\ ";
-const ODD: &str = "-odd `库 %_";
+/// Windows 上的工具不能接收中文名称，另行验证其被拒绝。
+const ODD: &str = if cfg!(windows) {
+    "-odd `x %_"
+} else {
+    "-odd `库 %_"
+};
 
 struct Env {
     tmp: tempfile::TempDir,
@@ -389,6 +394,10 @@ fn export(env: &mut Env) -> Result {
         }
         v
     };
+    if cfg!(windows) {
+        env.refuse("export", go(json!({})), &c, "tool_incompatible")?;
+        return Ok(());
+    }
     let (out, sql, _) = env.dump(
         "export",
         go(json!({"where":"id = 1 AND name LIKE '中文%'"})),
@@ -541,22 +550,10 @@ async fn consistency(env: &mut Env) -> Result {
     Ok(())
 }
 
-/// 系统中运行着的 mysqldump 的命令行。
-fn processes() -> Result<String> {
-    let out = Command::new("ps")
-        .args(["-axww", "-o", "pid=,command="])
-        .output()?;
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    Ok(text
-        .lines()
-        .filter(|l| l.contains("--defaults-file="))
-        .collect::<Vec<_>>()
-        .join("\n"))
-}
-
 /// 等待锁期间检查密码是否外露，然后取消、断开。
 async fn interrupted(env: &mut Env) -> Result {
     let c = env.connection("hard", HARD);
+    #[cfg(unix)]
     let mark = env.tmp.path().display().to_string();
     let mut holder = connect(env.source.port, "root", "").await?;
     for cancel in [true, false] {

@@ -324,8 +324,7 @@ impl Job {
                     return Err(TaskError::BackupIo);
                 }
                 for a in &mut artifacts {
-                    a.path = dir
-                        .join(&a.path)
+                    a.path = files::at(&dir, &a.path)
                         .to_str()
                         .ok_or(TaskError::BackupIo)?
                         .into();
@@ -593,7 +592,19 @@ mod tests {
         ));
         assert_eq!(fs::read_dir(dir("user"))?.count(), 1);
         // 数据目录内的备份目录被删除后重建；外部目录可能只是没有挂载，不能重建。
-        for (root, rebuilt) in [("inside", true), ("outside", false)] {
+        // 上级目录为符号链接时同样如此，macOS 的临时目录即是。
+        #[cfg(unix)]
+        {
+            fs::create_dir(dir("real"))?;
+            std::os::unix::fs::symlink(dir("real"), dir("link"))?;
+        }
+        #[cfg(not(unix))]
+        fs::create_dir(dir("link"))?;
+        for (root, rebuilt) in [
+            ("inside", true),
+            ("outside", false),
+            ("link/outside", false),
+        ] {
             let first = open("a.db", root).await?;
             fs::remove_dir_all(dir(root))?;
             assert_eq!(open("a.db", root).await?.marker, first.marker);
@@ -661,7 +672,7 @@ mod tests {
             blocking(move || {
                 let dir = loc.prepare(0)?;
                 fs::create_dir(dir.join("nested"))?;
-                fs::write(dir.join("nested/file"), "abc")?;
+                fs::write(dir.join("nested").join("file"), "abc")?;
                 if id != 2 {
                     loc.publish(&files, &job)?;
                 }
@@ -712,7 +723,7 @@ mod tests {
                 // 登记的文件被换成链接，仍能删除且不影响链接目标。
                 #[cfg(unix)]
                 {
-                    let file = b.location.dir().join("nested/file");
+                    let file = b.location.dir().join("nested").join("file");
                     fs::remove_file(&file)?;
                     std::os::unix::fs::symlink(&path, file)?;
                 }

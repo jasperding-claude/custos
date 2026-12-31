@@ -412,6 +412,10 @@ async fn kill(env: &mut Env) -> Result {
         .query_drop("UPDATE shop.orders SET n=9 WHERE id=2")
         .await?;
     let id = victim.id();
+    let sql = format!(
+        "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_mysql_thread_id={id} AND trx_rows_modified>0"
+    );
+    until(&mut env.admin, &sql).await?;
     let out = env.plugin.ok("sessions", json!({}), &c)?;
     let list = rows(&out);
     let row = list.iter().find(|r| r["id"] == id).ok_or("victim")?;

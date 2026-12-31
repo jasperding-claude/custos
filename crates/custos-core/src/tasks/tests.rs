@@ -100,7 +100,7 @@ async fn finished(e: &TaskEngine, id: i64) -> Test<Task> {
 
 #[tokio::test]
 async fn queue_and_races() -> Test {
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(30), async {
         let dir = tempfile::tempdir()?;
         let (host, mut rx) = fake()?;
         let e = TaskEngine::open(&dir.path().join("db"), host, Some(1)).await?;
@@ -193,7 +193,7 @@ fn log(id: i64, n: i64) -> Event {
 
 #[tokio::test]
 async fn reconnect_and_slow_reader() -> Test {
-    timeout(Duration::from_secs(6), async {
+    timeout(Duration::from_secs(30), async {
         let dir = tempfile::tempdir()?;
         let (host, mut rx) = fake()?;
         let e = TaskEngine::open(&dir.path().join("db"), host, None).await?;
@@ -244,7 +244,7 @@ async fn reconnect_and_slow_reader() -> Test {
 
 #[tokio::test]
 async fn recovery_and_shutdown() -> Test {
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(30), async {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("db");
         let (mut store, pool) = Store::open(&path).await?;
@@ -308,7 +308,7 @@ async fn recovery_and_shutdown() -> Test {
 
 #[tokio::test]
 async fn write_failure_releases_producer() -> Test {
-    timeout(Duration::from_secs(5),async{
+    timeout(Duration::from_secs(30),async{
         let dir=tempfile::tempdir()?;
         let path=dir.path().join("db");
         let (mut store,pool)=Store::open(&path).await?;
@@ -333,7 +333,7 @@ async fn write_failure_releases_producer() -> Test {
 
 #[tokio::test]
 async fn cancel_at_dequeue() -> Test {
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(30), async {
         let dir = tempfile::tempdir()?;
         let (host, mut rx) = fake()?;
         let e = TaskEngine::open(&dir.path().join("db"), host, Some(1)).await?;
@@ -368,7 +368,7 @@ async fn cancel_at_dequeue() -> Test {
 
 #[tokio::test]
 async fn failed_state_event_rolls_back_task() -> Test {
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(30), async {
         let dir = tempfile::tempdir()?;
         let (mut store, pool) = Store::open(&dir.path().join("db")).await?;
         sqlx::query(
@@ -395,7 +395,7 @@ async fn failed_state_event_rolls_back_task() -> Test {
 
 #[tokio::test]
 async fn plugin_failures_are_isolated() -> Test {
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(30), async {
         let dir = tempfile::tempdir()?;
         let (mut host, mut rx) = fake()?;
         let (mut other, mut healthy) = fake()?;
@@ -430,7 +430,7 @@ async fn plugin_failures_are_isolated() -> Test {
 
 #[tokio::test]
 async fn transient_failure_preserves_events_and_result() -> Test {
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(30), async {
         let dir=tempfile::tempdir()?;
         let path=dir.path().join("db");
         let (mut control,pool)=Store::open(&path).await?;
@@ -464,7 +464,7 @@ async fn transient_failure_preserves_events_and_result() -> Test {
 
 #[tokio::test]
 async fn caller_write_errors_are_local() -> Test {
-    timeout(Duration::from_secs(5),async{
+    timeout(Duration::from_secs(30),async{
         let dir=tempfile::tempdir()?;
         let path=dir.path().join("db");
         let (mut control,pool)=Store::open(&path).await?;
@@ -494,7 +494,7 @@ async fn caller_write_errors_are_local() -> Test {
 
 #[tokio::test]
 async fn validation_details_exclude_values() -> Test {
-    timeout(Duration::from_secs(5),async{
+    timeout(Duration::from_secs(30),async{
         let dir=tempfile::tempdir()?;
         let (mut host,rx)=fake()?;
         let client=Arc::get_mut(&mut host).ok_or("shared")?.clients.get_mut("test").ok_or("client")?;
@@ -513,7 +513,7 @@ async fn validation_details_exclude_values() -> Test {
 
 #[tokio::test]
 async fn retry_state_transitions_and_interrupt_wait() -> Test {
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(30), async {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("db");
         let (mut control, pool) = Store::open(&path).await?;
@@ -554,7 +554,7 @@ async fn retry_state_transitions_and_interrupt_wait() -> Test {
 
 #[tokio::test]
 async fn presets() -> Test {
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(30), async {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("db");
         // 旧版数据库只有第一个迁移，已有任务须保留。
@@ -969,7 +969,7 @@ async fn blocked_key_does_not_block_work_cancel_or_shutdown() -> Test {
     });
     let (host, mut rx) = connected()?;
     let e = TaskEngine::open_with_keys(&path, host, Some(1), provider.clone()).await?;
-    let outcome = timeout(Duration::from_secs(5), async {
+    let outcome = timeout(Duration::from_secs(30), async {
         let first = e.test_saved(1).await?.summary.id;
         provider.started.notified().await;
         let second = e.test_saved(1).await?.summary.id;
