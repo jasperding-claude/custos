@@ -74,16 +74,11 @@ impl Process {
         self.wait()
     }
 }
-fn closed_port() -> std::io::Result<(tokio::net::TcpSocket, u16)> {
-    let socket = tokio::net::TcpSocket::new_v4()?;
-    socket.bind(([127, 0, 0, 1], 0).into())?;
-    let port = socket.local_addr()?.port();
-    Ok((socket, port))
-}
+const CLOSED: u16 = 1;
 #[test]
 fn tcp_logs_before_response() -> Result {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let (_reserved, closed) = closed_port()?;
+    let closed = CLOSED;
     let mut p = Process::start()?;
     for (ok, port) in [(true, listener.local_addr()?.port()), (false, closed)] {
         p.invoke(
@@ -317,7 +312,7 @@ fn discovers_loopback() -> Result {
         open.push(l.local_addr()?.port());
     }
     open.sort_unstable();
-    let (_reserved, closed) = closed_port()?;
+    let closed = CLOSED;
     let mut p = Process::start()?;
     p.invoke(
         "discover",
@@ -476,7 +471,7 @@ fn finds_loopback_network() -> Result {
 fn verifies_topology() -> Result {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let open = listener.local_addr()?.port();
-    let (_reserved, closed) = closed_port()?;
+    let closed = CLOSED;
     let graph = json!({
         "nodes":[
             {"id":"me","label":"本机","kind":"local"},

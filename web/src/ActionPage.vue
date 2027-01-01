@@ -86,7 +86,8 @@ if (repeat) {
 
 const connections = shallowRef<Saved[]>(),
   chosen = ref(repeat?.connection_id ?? props.connection),
-  problem = ref('')
+  problem = ref(''),
+  listing = ref(!!props.action.connection)
 const loaded = ref(!props.preset)
 const missingPreset = computed(
   () =>
@@ -110,6 +111,8 @@ async function list() {
       chosen.value = connections.value[0].id
   } catch (e) {
     problem.value = explain(e)
+  } finally {
+    listing.value = false
   }
 }
 if (props.action.connection) {
@@ -346,6 +349,7 @@ function submit() {
     target.value?.rotation_task ||
     running.value ||
     busy.value ||
+    listing.value ||
     !loaded.value ||
     missingPreset.value
   )
@@ -497,7 +501,9 @@ async function fail(e: unknown) {
     <button
       class="primary"
       type="submit"
-      :disabled="busy || !!target?.rotation_task || !loaded || (!!preview && !preview.task)"
+      :disabled="
+        busy || listing || !!target?.rotation_task || !loaded || (!!preview && !preview.task)
+      "
     >
       {{ dangerous ? '预览影响' : '执行动作' }}
     </button>

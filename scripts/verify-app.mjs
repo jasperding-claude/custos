@@ -60,7 +60,10 @@ export async function appInterface(tools) {
       () => evaluate(`!!(${find(selector, label)})`).catch(() => false),
       15,
       `可点击的“${label}”`,
-    )
+    ).catch(async (error) => {
+      log('  页面内容：\n' + (await text().catch(() => '（无法读取）')))
+      throw error
+    })
     await evaluate(`(${find(selector, label)}).click()`)
   }
   const fill = async (field, value) => {

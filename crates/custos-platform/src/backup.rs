@@ -160,9 +160,15 @@ mod os {
 
         #[test]
         fn unsupported_sync_is_optional_only_for_directories() -> io::Result<()> {
-            let device = File::open("/dev/null")?;
-            flush_dir(&device)?;
-            assert!(sync_file(&device).is_err());
+            #[cfg(target_os = "linux")]
+            {
+                let device = File::open("/dev/null")?;
+                flush_dir(&device)?;
+                assert!(sync_file(&device).is_err());
+            }
+            for (code, optional) in [(libc::ENOTSUP, true), (libc::EIO, false)] {
+                assert_eq!(unsupported(&io::Error::from_raw_os_error(code)), optional);
+            }
             Ok(())
         }
     }

@@ -353,15 +353,11 @@ mod tests {
 #[tokio::test]
 async fn injected_addresses() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let closed = tokio::net::TcpSocket::new_v4()?;
-    closed.bind("127.0.0.1:0".parse()?)?;
+    let closed: std::net::SocketAddr = "127.0.0.1:1".parse()?;
     let opt =
         Options::parse(&json!({"count":2,"interval_ms":0,"loss_percent":0,"jitter_ms":60000}))
             .map_err(|e| e.message)?;
-    for (open, address) in [
-        (true, listener.local_addr()?),
-        (false, closed.local_addr()?),
-    ] {
+    for (open, address) in [(true, listener.local_addr()?), (false, closed)] {
         let logs = std::cell::RefCell::new(vec![]);
         let target = Target {
             name: "example",
