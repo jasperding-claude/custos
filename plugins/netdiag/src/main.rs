@@ -79,8 +79,35 @@ struct Summary {
     findings: std::sync::Mutex<String>,
 }
 
+enum Events {
+    Plugin(Context),
+    #[cfg(test)]
+    Recorded(std::sync::Mutex<Vec<(LogLevel, String)>>),
+}
+
+impl Events {
+    async fn log(&self, level: LogLevel, message: impl Into<String>) {
+        match self {
+            Self::Plugin(ctx) => ctx.log(level, message).await,
+            #[cfg(test)]
+            Self::Recorded(entries) => entries.lock().unwrap().push((level, message.into())),
+        }
+    }
+
+    async fn progress(&self, percent: Option<u8>, message: impl Into<String>) {
+        match self {
+            Self::Plugin(ctx) => ctx.progress(percent, message).await,
+            #[cfg(test)]
+            Self::Recorded(entries) => entries
+                .lock()
+                .unwrap()
+                .push((LogLevel::Info, message.into())),
+        }
+    }
+}
+
 struct Task {
-    ctx: Context,
+    ctx: Events,
     commands: platform::Commands,
     summary: Summary,
 }
@@ -104,7 +131,7 @@ impl Task {
             .summary
             .findings
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if all.len() < 256 * 1024 {
             all.push('\n');
             all.push_str(finding);
@@ -129,34 +156,14 @@ const ACTIONS: [&str; 13] = [
 ];
 async fn run(ctx: Context, name: &str, input: Value) -> Result {
     let task = Task {
-        ctx,
+        ctx: Events::Plugin(ctx.clone()),
         commands: Default::default(),
         summary: Summary::default(),
     };
-    let work = async {
-        if !input.is_object() {
-            return Err(invalid());
-        }
-        match name {
-            "local_network" => traffic::local(&task).await,
-            "traffic_usage" => traffic::usage(&task, &input).await,
-            "dns_lookup" => dns::lookup(&task, &input).await,
-            "tcp_check" => probe::tcp(&task, &input).await,
-            "tls_inspect" => tls::inspect(&task, &input).await,
-            "ping" => icmp::ping(&task, &input).await,
-            "traceroute" => icmp::trace(&task, &input).await,
-            "find_networks" => discover::networks(&task, &input).await,
-            "discover" => discover::discover(&task, &input).await,
-            "verify_topology" => verify::topology(&task, &input).await,
-            "bandwidth_listen" => bandwidth::listen(&task, &input).await,
-            "bandwidth_test" => bandwidth::test(&task, &input).await,
-            "bandwidth_iperf3" => iperf::test(&task, &input).await,
-            _ => Err(invalid()),
-        }
-    };
+    let work = dispatch(&task, name, input);
     let (reason, err) = tokio::select! {
         biased;
-        _ = task.ctx.cancelled() => ("已取消", task.ctx.cancelled_error()),
+        _ = ctx.cancelled() => ("已取消", ctx.cancelled_error()),
         _ = tokio::time::sleep(LIMIT) => ("动作超时", failed("动作超时")),
         result = work => return result
     };
@@ -166,7 +173,7 @@ async fn run(ctx: Context, name: &str, input: Value) -> Result {
             .summary
             .findings
             .lock()
-            .unwrap_or_else(|e| e.into_inner()),
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
     let findings = if findings.is_empty() {
         findings
@@ -185,6 +192,28 @@ async fn run(ctx: Context, name: &str, input: Value) -> Result {
         )
         .await;
     Err(err)
+}
+
+async fn dispatch(task: &Task, name: &str, input: Value) -> Result {
+    if !input.is_object() {
+        return Err(invalid());
+    }
+    match name {
+        "local_network" => traffic::local(task).await,
+        "traffic_usage" => traffic::usage(task, &input).await,
+        "dns_lookup" => dns::lookup(task, &input).await,
+        "tcp_check" => probe::tcp(task, &input).await,
+        "tls_inspect" => tls::inspect(task, &input).await,
+        "ping" => icmp::ping(task, &input).await,
+        "traceroute" => icmp::trace(task, &input).await,
+        "find_networks" => discover::networks(task, &input).await,
+        "discover" => discover::discover(task, &input).await,
+        "verify_topology" => verify::topology(task, &input).await,
+        "bandwidth_listen" => bandwidth::listen(task, &input).await,
+        "bandwidth_test" => bandwidth::test(task, &input).await,
+        "bandwidth_iperf3" => iperf::test(task, &input).await,
+        _ => Err(invalid()),
+    }
 }
 
 fn main() -> std::result::Result<(), custos_protocol::Error> {
@@ -243,3 +272,7 @@ fn manifest() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "tests/fixtures.rs"]
+mod fixtures;

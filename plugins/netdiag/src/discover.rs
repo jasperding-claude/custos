@@ -34,8 +34,19 @@ struct Env {
 
 impl Env {
     async fn load(task: &Task) -> Self {
+        let mut env = Self::from_interfaces(traffic::networks().await);
+        for (line, gateway) in platform::routing(&task.commands).await.unwrap_or_default() {
+            env.routes
+                .extend(platform::destination(&line).map(|(ip, p)| Net::new(ip, p)));
+            env.gateways
+                .extend(gateway.and_then(|g| g.parse::<Ipv4Addr>().ok()));
+        }
+        env
+    }
+
+    fn from_interfaces(interfaces: Result<sysinfo::Networks>) -> Self {
         let mut env = Self::default();
-        if let Ok(interfaces) = traffic::networks().await {
+        if let Ok(interfaces) = interfaces {
             for network in interfaces.list().values().flat_map(|d| d.ip_networks()) {
                 if let std::net::IpAddr::V4(ip) = network.addr
                     && !ip.is_loopback()
@@ -45,12 +56,6 @@ impl Env {
             }
         }
         env.local.sort();
-        for (line, gateway) in platform::routing(&task.commands).await.unwrap_or_default() {
-            env.routes
-                .extend(platform::destination(&line).map(|(ip, p)| Net::new(ip, p)));
-            env.gateways
-                .extend(gateway.and_then(|g| g.parse::<Ipv4Addr>().ok()));
-        }
         env
     }
 
@@ -285,7 +290,23 @@ async fn alive(
         .into_iter()
         .filter(|ip| !found.contains_key(ip))
         .collect();
-    for ip in platform::neighbors(&task.commands).await {
+    add_neighbors(
+        task,
+        &mut found,
+        &silent,
+        platform::neighbors(&task.commands).await,
+    )
+    .await;
+    found
+}
+
+async fn add_neighbors(
+    task: &Task,
+    found: &mut Hosts,
+    silent: &BTreeSet<Ipv4Addr>,
+    neighbors: Vec<Ipv4Addr>,
+) {
+    for ip in neighbors {
         if silent.contains(&ip) {
             task.probe(LogLevel::Info, format!("{ip} 出现在系统邻居表中"))
                 .await;
@@ -293,7 +314,6 @@ async fn alive(
             found.insert(ip, "邻居表".into());
         }
     }
-    found
 }
 
 fn ports_of(v: &Value) -> Result<Vec<u16>> {
@@ -316,6 +336,18 @@ pub async fn discover(task: &Task, v: &Value) -> Result {
         Some(b) => b.as_bool().ok_or_else(invalid)?,
     };
     let env = Env::load(task).await;
+    survey(task, v, env, options, quality, start, (ports, trace)).await
+}
+
+async fn survey(
+    task: &Task,
+    v: &Value,
+    env: Env,
+    options: Options,
+    quality: probe::Options,
+    start: Instant,
+    (ports, trace): (Vec<u16>, bool),
+) -> Result {
     let mut notes: Vec<String> = vec![];
     let mut nets = requested(v, &env)?;
     if nets.is_empty() {
@@ -497,14 +529,16 @@ async fn measure(
         } else {
             "unstable"
         };
-        if let Some(slot) = open.get_mut(&ip).and_then(|p| p.get_mut(&port)) {
-            let message = if row["status"] == "failed" {
-                json!("扫描时开放，复测全部失败")
-            } else {
-                row["message"].clone()
-            };
-            *slot = json!({"status":status,"metrics":metrics,"message":message});
-        }
+
+        let message = if row["status"] == "failed" {
+            json!("扫描时开放，复测全部失败")
+        } else {
+            row["message"].clone()
+        };
+        open.entry(ip).or_default().insert(
+            port,
+            json!({"status":status,"metrics":metrics,"message":message}),
+        );
         progress.set((80, 90), done, total, "测量稳定性").await;
     }
     if done < total {
@@ -666,6 +700,9 @@ async fn report(task: &Task, graph: Graph, found: &Found, mut notes: Vec<String>
 pub async fn networks(task: &Task, v: &Value) -> Result {
     let options = Options::parse(v)?;
     let env = Env::load(task).await;
+    find(task, v, env, options).await
+}
+async fn find(task: &Task, v: &Value, env: Env, options: Options) -> Result {
     let mut nets = requested(v, &env)?;
     if nets.is_empty() {
         nets = candidates(&env);
@@ -720,11 +757,12 @@ pub async fn networks(task: &Task, v: &Value) -> Result {
             rows.insert(*net, json!({"address":own,"evidence":"本机地址"}));
         }
     }
-    for (ip, why) in &evidence {
-        if let Some(net) = owner.get(ip) {
-            rows.entry(*net)
-                .or_insert_with(|| json!({"address":ip,"evidence":why}));
-        }
+    for (ip, why, net) in evidence
+        .iter()
+        .filter_map(|(ip, why)| Some((ip, why, *owner.get(ip)?)))
+    {
+        rows.entry(net)
+            .or_insert_with(|| json!({"address":ip,"evidence":why}));
     }
     let note = "未列出的网段不代表不可达：网关可能使用其他地址，或禁止探测";
     task.ctx
@@ -909,3 +947,7 @@ mod tests {
         assert_eq!(out["edges"][0]["source"], "local");
     }
 }
+
+#[cfg(test)]
+#[path = "tests/surveys.rs"]
+mod surveys;

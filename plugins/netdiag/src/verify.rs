@@ -158,8 +158,8 @@ fn is_local(node: &Value, own: &HashSet<IpAddr>) -> bool {
             .is_some_and(|ip| own.contains(&ip))
 }
 
-async fn own_addresses() -> HashSet<IpAddr> {
-    let Ok(interfaces) = traffic::networks().await else {
+fn own_addresses(interfaces: Result<sysinfo::Networks>) -> HashSet<IpAddr> {
+    let Ok(interfaces) = interfaces else {
         return HashSet::new();
     };
     let networks = interfaces.list().values().flat_map(|d| d.ip_networks());
@@ -174,7 +174,7 @@ pub async fn topology(task: &Task, v: &Value) -> Result {
         None => None,
         Some(_) => Some(Duration::from_secs(integer(v, "duration_s", 1, 600, 1)?)),
     };
-    let own = own_addresses().await;
+    let own = own_addresses(traffic::networks().await);
     let mut graph = v["topology"].clone();
     let checks = plan(&graph, &own)?;
     let planned = checks.len();
@@ -389,9 +389,29 @@ async fn echo(
     limit: Duration,
     until: Option<Instant>,
 ) -> Value {
-    let label = &check.label;
+    echo_result(
+        task,
+        limiter,
+        &check.label,
+        opt,
+        limit,
+        until,
+        probe::resolve(&check.host).await,
+    )
+    .await
+}
+
+async fn echo_result(
+    task: &Task,
+    limiter: &Limiter,
+    label: &str,
+    opt: probe::Options,
+    limit: Duration,
+    until: Option<Instant>,
+    address: std::result::Result<IpAddr, &str>,
+) -> Value {
     let unverified = |message: &str| json!({"status":"unverified","message":message});
-    let ip = match probe::resolve(&check.host).await {
+    let ip = match address {
         Ok(IpAddr::V4(ip)) => ip,
         Ok(IpAddr::V6(_)) => return unverified("暂不支持对 IPv6 地址检查 ICMP，请填写端口"),
         Err(e) => {
@@ -450,6 +470,10 @@ impl Doctor<'_> {
             Ok(_) => "复查时已连通，可能是间歇性故障",
             Err(reason) => reason,
         };
+        self.diagnose(label, ip, reason).await
+    }
+
+    async fn diagnose(&mut self, label: &str, ip: IpAddr, reason: &str) -> String {
         self.task
             .ctx
             .log(
@@ -535,10 +559,14 @@ impl Doctor<'_> {
             return Some(format!("端口 {port} 有响应"));
         }
         let neighbors = platform::neighbors(&self.task.commands).await;
-        neighbors
-            .contains(&ip)
-            .then(|| "出现在同网段的邻居表中".into())
+        neighbor(&neighbors, ip)
     }
+}
+
+fn neighbor(neighbors: &[std::net::Ipv4Addr], ip: std::net::Ipv4Addr) -> Option<String> {
+    neighbors
+        .contains(&ip)
+        .then(|| "出现在同网段的邻居表中".into())
 }
 
 fn breakpoint(
@@ -764,3 +792,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests/diagnostics.rs"]
+mod diagnostics;

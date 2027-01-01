@@ -120,7 +120,7 @@ fn report(
     Ok(items)
 }
 
-async fn handshake(addr: SocketAddr, name: ServerName<'static>) -> Result {
+async fn handshake(addr: SocketAddr, name: ServerName<'static>) -> Result<Vec<Value>> {
     let socket = probe::connect(addr, Duration::from_secs(5))
         .await
         .map_err(failed)?;
@@ -130,6 +130,14 @@ async fn handshake(addr: SocketAddr, name: ServerName<'static>) -> Result {
         reason = "Diagnostic handshakes use the ring provider without post-quantum algorithms"
     )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let (config, verifier) = configuration(roots, provider)?;
+    negotiate(socket, name, addr, config, verifier).await
+}
+
+fn configuration(
+    roots: RootCertStore,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<(ClientConfig, Arc<WebPkiServerVerifier>)> {
     let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
         .build()
         .map_err(|_| failed("根证书加载失败"))?;
@@ -139,6 +147,16 @@ async fn handshake(addr: SocketAddr, name: ServerName<'static>) -> Result {
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Inspection(verifier.clone())))
         .with_no_client_auth();
+    Ok((config, verifier))
+}
+
+async fn negotiate(
+    socket: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    name: ServerName<'static>,
+    addr: SocketAddr,
+    config: ClientConfig,
+    verifier: Arc<WebPkiServerVerifier>,
+) -> Result<Vec<Value>> {
     let stream = timeout(
         Duration::from_secs(8),
         TlsConnector::from(Arc::new(config)).connect(name.clone(), socket),
@@ -162,17 +180,18 @@ async fn handshake(addr: SocketAddr, name: ServerName<'static>) -> Result {
         &name,
         &verifier,
     )?;
-    items.push(item(
-        "协议版本",
-        match conn.protocol_version() {
-            Some(rustls::ProtocolVersion::TLSv1_3) => "TLS 1.3",
-            Some(rustls::ProtocolVersion::TLSv1_2) => "TLS 1.2",
-            _ => "未知",
-        },
-    ));
+    items.push(item("协议版本", version(conn.protocol_version())));
     items.push(item("校验名称", name.to_str().into_owned()));
     items.push(item("实际地址", addr.to_string()));
-    Ok(json!({"items":items}))
+    Ok(items)
+}
+
+fn version(protocol: Option<rustls::ProtocolVersion>) -> &'static str {
+    match protocol {
+        Some(rustls::ProtocolVersion::TLSv1_3) => "TLS 1.3",
+        Some(rustls::ProtocolVersion::TLSv1_2) => "TLS 1.2",
+        _ => "未知",
+    }
 }
 
 pub async fn inspect(task: &Task, v: &Value) -> Result {
@@ -181,7 +200,18 @@ pub async fn inspect(task: &Task, v: &Value) -> Result {
     let name = ServerName::try_from(probe::host(v.get("sni").unwrap_or(&v["host"]))?.to_owned())
         .map_err(|_| invalid())?;
     let start = Instant::now();
-    let ips = match probe::addresses(host).await {
+    inspect_addresses(task, host, port, name, start, probe::addresses(host).await).await
+}
+
+async fn inspect_addresses(
+    task: &Task,
+    host: &str,
+    port: u16,
+    name: ServerName<'static>,
+    start: Instant,
+    addresses: std::result::Result<Vec<std::net::IpAddr>, &str>,
+) -> Result {
+    let ips = match addresses {
         Ok(ips) => ips,
         Err(e) => {
             task.log(false, format!("{host}:{port} 第 1 次：{e}")).await;
@@ -211,12 +241,14 @@ pub async fn inspect(task: &Task, v: &Value) -> Result {
         }
     })
     .await;
-    let (_, mut output) = success.ok_or_else(|| failed(&errors.join("、")))?;
-    if let Some(items) = output["items"].as_array_mut() {
-        items.push(item("解析耗时（毫秒）", dns));
-        if !errors.is_empty() {
-            items.push(item("未连通地址", errors.join("、")));
-        }
+    let (_, mut items) = success.ok_or_else(|| failed(&errors.join("、")))?;
+    items.push(item("解析耗时（毫秒）", dns));
+    if !errors.is_empty() {
+        items.push(item("未连通地址", errors.join("、")));
     }
-    Ok(output)
+    Ok(json!({"items":items}))
 }
+
+#[cfg(test)]
+#[path = "tests/certificates.rs"]
+mod certificates;

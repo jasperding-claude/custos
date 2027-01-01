@@ -27,7 +27,10 @@ fn broken(_: std::io::Error) -> RpcError {
     failed("对端中途断开连接")
 }
 
-async fn send(stream: &mut Control, message: Value) -> Result<()> {
+async fn send(
+    stream: &mut BufReader<impl tokio::io::AsyncWrite + tokio::io::AsyncRead + Unpin>,
+    message: Value,
+) -> Result<()> {
     let line = format!("{message}\n");
     timeout(PATIENCE, stream.get_mut().write_all(line.as_bytes()))
         .await
@@ -35,7 +38,10 @@ async fn send(stream: &mut Control, message: Value) -> Result<()> {
         .map_err(broken)
 }
 
-async fn receive(stream: &mut Control, limit: Duration) -> Result<Value> {
+async fn receive(
+    stream: &mut BufReader<impl tokio::io::AsyncRead + Unpin>,
+    limit: Duration,
+) -> Result<Value> {
     let mut line = vec![];
     let mut bounded = (&mut *stream).take(4096);
     timeout(limit, bounded.read_until(b'\n', &mut line))
@@ -51,11 +57,16 @@ async fn receive(stream: &mut Control, limit: Duration) -> Result<Value> {
         .ok_or_else(|| failed("对端不是 Custos 带宽测试服务"))
 }
 
+fn fill(
+    bytes: &mut [u8],
+    source: impl FnOnce(&mut [u8]) -> std::result::Result<(), ring::error::Unspecified>,
+) -> Result<()> {
+    source(bytes).map_err(|_| failed("无法取得安全随机数"))
+}
+
 fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
-    ring::rand::SystemRandom::new()
-        .fill(&mut bytes)
-        .map_err(|_| failed("无法取得安全随机数"))?;
+    fill(&mut bytes, |out| ring::rand::SystemRandom::new().fill(out))?;
     Ok(bytes)
 }
 
@@ -158,8 +169,12 @@ enum Greeting {
 
 async fn greet(socket: TcpStream, secret: hmac::Key) -> Greeting {
     let _ = socket.set_nodelay(true);
-    let mut stream = BufReader::new(socket);
-    let Ok(nonce) = random::<32>() else {
+    let stream = BufReader::new(socket);
+    welcome(stream, secret, random::<32>()).await
+}
+
+async fn welcome(mut stream: Control, secret: hmac::Key, nonce: Result<[u8; 32]>) -> Greeting {
+    let Ok(nonce) = nonce else {
         return Greeting::Ignored;
     };
     let server = hex(&nonce);
@@ -178,9 +193,19 @@ async fn greet(socket: TcpStream, secret: hmac::Key) -> Greeting {
         let _ = send(&mut stream, json!({"error":"denied"})).await;
         return Greeting::Denied;
     }
+    confirm(stream, &secret, &server, &client, detail).await
+}
+
+async fn confirm(
+    mut stream: Control,
+    secret: &hmac::Key,
+    server: &str,
+    client: &str,
+    detail: String,
+) -> Greeting {
     let proof = hmac::sign(
-        &secret,
-        statement("server", &server, &client, &detail).as_bytes(),
+        secret,
+        statement("server", server, client, &detail).as_bytes(),
     );
     if send(&mut stream, json!({"proof":hex(proof.as_ref())}))
         .await
@@ -189,7 +214,7 @@ async fn greet(socket: TcpStream, secret: hmac::Key) -> Greeting {
         return Greeting::Ignored;
     }
     Greeting::Accepted(Box::new(Link {
-        session: session_key(&secret, &server, &client),
+        session: session_key(secret, server, client),
         stream,
         detail,
     }))
@@ -213,18 +238,22 @@ impl<'a> Gate<'a> {
     async fn next(&mut self) -> Option<Link> {
         loop {
             tokio::select! {
-                socket = self.listener.accept(), if self.pending.len() < MAX_PENDING => match socket {
-                    Ok((socket, _)) => {
-                        self.pending.spawn(greet(socket, self.secret.clone()));
-                    }
-                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-                },
+                socket = self.listener.accept(), if self.pending.len() < MAX_PENDING => self.accepted(socket).await,
                 Some(result) = self.pending.join_next() => match result {
                     Ok(Greeting::Accepted(link)) => return Some(*link),
                     Ok(Greeting::Denied) => return None,
                     _ => (),
                 },
             }
+        }
+    }
+
+    async fn accepted(&mut self, socket: std::io::Result<(TcpStream, SocketAddr)>) {
+        match socket {
+            Ok((socket, _)) => {
+                self.pending.spawn(greet(socket, self.secret.clone()));
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
         }
     }
 
@@ -262,9 +291,7 @@ fn pump(links: Vec<Link>, limit: Option<f64>) -> Result<JoinSet<()>> {
     let rate = limit.map(|mbps| mbps * 1e6 / 8.);
     let size = rate.map_or(131072, |r| ((r / 50.) as usize).clamp(1024, 131072));
     let mut data = vec![0; size];
-    ring::rand::SystemRandom::new()
-        .fill(&mut data)
-        .map_err(|_| failed("无法取得安全随机数"))?;
+    fill(&mut data, |out| ring::rand::SystemRandom::new().fill(out))?;
     let data = Arc::new(data);
     let pace = rate.map(|rate| {
         Arc::new(Pace {
@@ -588,22 +615,9 @@ impl Meter<'_> {
     }
 }
 
-pub async fn listen(task: &Task, v: &Value) -> Result {
-    let port = integer(v, "port", 0, 65535, 15201)? as u16;
-    let wait = integer(v, "wait_s", 1, 480, 300)?;
-    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
-        .await
-        .map_err(|e| {
-            failed(&if e.kind() == std::io::ErrorKind::AddrInUse {
-                format!("端口 {port} 已被占用，请换一个端口")
-            } else {
-                format!("无法监听端口 {port}：{}", e.kind())
-            })
-        })?;
-    let port = listener.local_addr().map_err(broken)?.port();
-    let code = new_code()?;
+fn local_addresses(networks: Result<sysinfo::Networks>) -> Vec<IpAddr> {
     let mut addresses = vec![];
-    if let Ok(networks) = traffic::networks().await {
+    if let Ok(networks) = networks {
         for data in networks.list().values() {
             let ips: Vec<_> = data.ip_networks().iter().map(|n| n.addr).collect();
             if traffic::in_use(&ips) {
@@ -611,6 +625,30 @@ pub async fn listen(task: &Task, v: &Value) -> Result {
             }
         }
     }
+    addresses
+}
+
+async fn bind(addr: SocketAddr) -> Result<TcpListener> {
+    TcpListener::bind(addr)
+        .await
+        .map_err(|e| bind_error(addr.port(), e))
+}
+
+fn bind_error(port: u16, e: std::io::Error) -> RpcError {
+    failed(&if e.kind() == std::io::ErrorKind::AddrInUse {
+        format!("端口 {port} 已被占用，请换一个端口")
+    } else {
+        format!("无法监听端口 {port}：{}", e.kind())
+    })
+}
+
+pub async fn listen(task: &Task, v: &Value) -> Result {
+    let port = integer(v, "port", 0, 65535, 15201)? as u16;
+    let wait = integer(v, "wait_s", 1, 480, 300)?;
+    let listener = bind((Ipv4Addr::UNSPECIFIED, port).into()).await?;
+    let port = listener.local_addr().map_err(broken)?.port();
+    let code = new_code()?;
+    let addresses = local_addresses(traffic::networks().await);
     let list: Vec<_> = addresses.iter().map(IpAddr::to_string).collect();
     task.ctx
         .log(
@@ -657,10 +695,7 @@ pub async fn listen(task: &Task, v: &Value) -> Result {
         .await;
 
     let nic = Nic::find(local).await;
-    let used = match &nic {
-        Some(nic) => nic.used().await,
-        None => [None; 2],
-    };
+    let used = baseline(nic.as_ref()).await;
     send(&mut control.stream, json!({"used":used})).await?;
 
     let all = 2 * seconds;
@@ -747,8 +782,39 @@ async fn open(addr: SocketAddr, key: &hmac::Key, detail: &str, count: u64) -> Re
     Ok(links)
 }
 
+pub async fn baseline(nic: Option<&Nic>) -> [Option<f64>; 2] {
+    match nic {
+        Some(nic) => nic.used().await,
+        None => [None; 2],
+    }
+}
+
 pub async fn snapshot(nic: &Option<Nic>) -> Option<Snapshot> {
     nic.as_ref()?.read().await
+}
+
+async fn upload_samples(
+    stream: &mut Control,
+    seconds: u64,
+    meter: Meter<'_>,
+) -> Result<Vec<Sample>> {
+    let mut samples = vec![];
+    loop {
+        let message = receive(stream, PATIENCE).await?;
+        if message["done"] == true {
+            break;
+        }
+        let sample = Sample {
+            bytes: message["bytes"].as_u64().unwrap_or(0),
+            seconds: message["seconds"].as_f64().unwrap_or(1.),
+        };
+        samples.push(sample);
+        meter.tick(samples.len() as u64, sample).await;
+        if samples.len() as u64 > seconds {
+            return Err(failed("对端返回了无效的数据"));
+        }
+    }
+    Ok(samples)
 }
 
 pub async fn test(task: &Task, v: &Value) -> Result {
@@ -775,12 +841,7 @@ pub async fn test(task: &Task, v: &Value) -> Result {
     task.ctx
         .progress(Some(0), format!("测量现有流量，约 {BASELINE} 秒"))
         .await;
-    let used = async {
-        match &nic {
-            Some(nic) => nic.used().await,
-            None => [None; 2],
-        }
-    };
+    let used = baseline(nic.as_ref());
     let (used, reply) = tokio::join!(
         used,
         receive(
@@ -802,24 +863,8 @@ pub async fn test(task: &Task, v: &Value) -> Result {
     let links = open(addr, &control.session, "up", plan.streams).await?;
     let before = snapshot(&nic).await;
     let sending = pump(links, plan.limit)?;
-    let mut samples = vec![];
-    loop {
-        let message = receive(&mut control.stream, PATIENCE).await?;
-        if message["done"] == true {
-            break;
-        }
-        let sample = Sample {
-            bytes: message["bytes"].as_u64().unwrap_or(0),
-            seconds: message["seconds"].as_f64().unwrap_or(1.),
-        };
-        samples.push(sample);
-        meter("上行", BASELINE)
-            .tick(samples.len() as u64, sample)
-            .await;
-        if samples.len() as u64 > plan.seconds {
-            return Err(failed("对端返回了无效的数据"));
-        }
-    }
+    let samples =
+        upload_samples(&mut control.stream, plan.seconds, meter("上行", BASELINE)).await?;
     let span = before.zip(snapshot(&nic).await);
     drop(sending);
     let up = Measured::new(&samples, span, DIRECTIONS[0].1)?;
@@ -918,3 +963,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "tests/sessions.rs"]
+mod sessions;

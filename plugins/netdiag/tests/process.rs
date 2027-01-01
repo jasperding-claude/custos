@@ -590,14 +590,22 @@ fn listening(p: &mut Process, input: Value) -> Result<(u16, String)> {
 }
 
 fn closed(port: u16) -> bool {
+    let address = ([127, 0, 0, 1], port).into();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        if std::net::TcpStream::connect_timeout(&address, remaining)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+        {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(
+            Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
-    false
 }
 
 #[test]

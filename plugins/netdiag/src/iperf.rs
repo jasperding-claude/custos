@@ -83,12 +83,13 @@ pub async fn test(task: &Task, v: &Value) -> Result {
     let ip = probe::resolve(host).await.map_err(failed)?;
     let nic = Nic::towards(ip).await;
     task.ctx.progress(Some(0), "测量现有流量").await;
-    let used = match &nic {
-        Some(nic) => nic.used().await,
-        None => [None; 2],
-    };
-    let mut measured = vec![];
-    for (i, (name, index)) in DIRECTIONS.into_iter().enumerate() {
+    run(task, ip, port, plan, nic).await
+}
+
+async fn run(task: &Task, ip: std::net::IpAddr, port: u16, plan: Plan, nic: Option<Nic>) -> Result {
+    let used = bandwidth::baseline(nic.as_ref()).await;
+    let direction = async |i: usize| {
+        let (name, index) = DIRECTIONS[i];
         let done = 5 + i as u64 * plan.seconds;
         let all = 5 + 2 * plan.seconds;
         let percent = (100 * done / all) as u8;
@@ -110,11 +111,9 @@ pub async fn test(task: &Task, v: &Value) -> Result {
         for (n, sample) in samples.iter().enumerate() {
             meter.tick(n as u64 + 1, *sample).await;
         }
-        measured.push(Measured::new(&samples, before.zip(after), index)?);
-    }
-    let Ok(measured) = <[Measured; 2]>::try_from(measured) else {
-        return Err(failed("没有取得测试数据"));
+        Measured::new(&samples, before.zip(after), index)
     };
+    let measured = [direction(0).await?, direction(1).await?];
     let context = Context {
         nic: nic.as_ref(),
         used,
@@ -154,3 +153,7 @@ fn parses_output() {
         assert!(message.contains(expected), "{message}");
     }
 }
+
+#[cfg(test)]
+#[path = "tests/measurements.rs"]
+mod measurements;
