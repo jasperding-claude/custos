@@ -88,7 +88,16 @@ const NOTE: &str = "防火墙可能拦截 ICMP，无响应不代表主机不可�
 async fn target<'a>(task: &Task, v: &'a Value) -> Result<(&'a str, IpAddr, f64)> {
     let name = probe::host(&v["host"])?;
     let start = Instant::now();
-    match probe::resolve(name).await {
+    resolved(task, name, start, probe::resolve(name).await).await
+}
+
+async fn resolved<'a>(
+    task: &Task,
+    name: &'a str,
+    start: Instant,
+    answer: std::result::Result<IpAddr, &str>,
+) -> Result<(&'a str, IpAddr, f64)> {
+    match answer {
         Ok(ip) => Ok((name, ip, probe::ms(start))),
         Err(e) => {
             task.log(false, format!("{name} 第 1 次：{e}")).await;
@@ -338,3 +347,7 @@ fn traceroute_samples() {
     }
     assert_eq!(hop("无法识别的输出"), None);
 }
+
+#[cfg(test)]
+#[path = "tests/commands.rs"]
+mod commands;

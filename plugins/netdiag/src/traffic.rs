@@ -3,56 +3,46 @@ use std::collections::BTreeMap;
 use sysinfo::Networks;
 type Counts = BTreeMap<String, [u64; 2]>;
 pub async fn networks() -> Result<Networks> {
-    tokio::task::spawn_blocking(Networks::new_with_refreshed_list)
-        .await
-        .map_err(|_| failed("读取网卡失败"))
+    read_networks(tokio::task::spawn_blocking(
+        Networks::new_with_refreshed_list,
+    ))
+    .await
+}
+async fn read_networks(job: tokio::task::JoinHandle<Networks>) -> Result<Networks> {
+    job.await.map_err(|_| failed("读取网卡失败"))
 }
 
 pub async fn local(task: &Task) -> Result {
     let start = Instant::now();
-    let interfaces = networks().await.unwrap_or_else(|_| Networks::new());
+    let interfaces = networks().await;
+    describe(
+        task,
+        start,
+        interfaces,
+        platform::routing(&task.commands),
+        dns::system(),
+    )
+    .await
+}
+async fn describe(
+    task: &Task,
+    start: Instant,
+    interfaces: Result<Networks>,
+    routes: impl Future<Output = Result<Vec<(String, Option<String>)>>>,
+    servers: impl Future<Output = Result<hickory_resolver::config::ResolverConfig>>,
+) -> Result {
+    let interfaces = interfaces.unwrap_or_else(|_| Networks::new());
     let mut items = vec![];
     if interfaces.is_empty() {
         items.push(item("网卡", "未知"));
         task.log(false, "无法读取网卡信息".into()).await;
     }
-    let mut idle = vec![];
     let mut list: Vec<_> = interfaces.list().iter().collect();
     list.sort_by_key(|(name, _)| name.as_str());
-    for (name, data) in list {
-        if data.ip_networks().is_empty() {
-            idle.push(name.as_str());
-            continue;
-        }
-        let addresses = data
-            .ip_networks()
-            .iter()
-            .map(|n| {
-                let bits = if n.addr.is_ipv4() { 32 } else { 128 };
-                let host = bits - n.prefix.min(bits);
-                let network = match n.addr {
-                    std::net::IpAddr::V4(ip) => std::net::Ipv4Addr::from(
-                        ip.to_bits() & u32::MAX.checked_shl(host.into()).unwrap_or(0),
-                    )
-                    .to_string(),
-                    std::net::IpAddr::V6(ip) => std::net::Ipv6Addr::from(
-                        ip.to_bits() & u128::MAX.checked_shl(host.into()).unwrap_or(0),
-                    )
-                    .to_string(),
-                };
-                format!("{}（网段 {network}/{}）", n.addr, n.prefix)
-            })
-            .collect::<Vec<_>>()
-            .join("，");
-        items.push(item(
-            &format!("网卡 {name}"),
-            format!("{} {addresses}", data.mac_address()),
-        ));
-    }
-    if !idle.is_empty() {
-        items.push(item("无地址的网卡", idle.join("、")));
-    }
-    let routes = platform::routing(&task.commands).await.unwrap_or_default();
+    items.extend(interface_items(list.into_iter().map(|(name, data)| {
+        (name.as_str(), data.mac_address(), data.ip_networks())
+    })));
+    let routes = routes.await.unwrap_or_default();
     if routes.is_empty() {
         items.push(item("路由", "未知"));
         task.log(false, "无法读取路由和网关".into()).await;
@@ -72,7 +62,7 @@ pub async fn local(task: &Task) -> Result {
             gateways.into_iter().collect::<Vec<_>>().join("，")
         },
     ));
-    let servers = dns::system()
+    let servers = servers
         .await
         .map(|c| {
             c.name_servers()
@@ -100,6 +90,46 @@ pub async fn local(task: &Task) -> Result {
     )
     .await;
     Ok(json!({"items":items}))
+}
+
+fn interface_items<'a>(
+    list: impl Iterator<Item = (&'a str, sysinfo::MacAddr, &'a [sysinfo::IpNetwork])>,
+) -> Vec<Value> {
+    let mut idle = vec![];
+    let mut items = vec![];
+    for (name, mac, networks) in list {
+        if networks.is_empty() {
+            idle.push(name);
+            continue;
+        }
+        let addresses = networks
+            .iter()
+            .map(|n| {
+                let bits = if n.addr.is_ipv4() { 32 } else { 128 };
+                let host = bits - n.prefix.min(bits);
+                let network = match n.addr {
+                    std::net::IpAddr::V4(ip) => std::net::Ipv4Addr::from(
+                        ip.to_bits() & u32::MAX.checked_shl(host.into()).unwrap_or(0),
+                    )
+                    .to_string(),
+                    std::net::IpAddr::V6(ip) => std::net::Ipv6Addr::from(
+                        ip.to_bits() & u128::MAX.checked_shl(host.into()).unwrap_or(0),
+                    )
+                    .to_string(),
+                };
+                format!("{}（网段 {network}/{}）", n.addr, n.prefix)
+            })
+            .collect::<Vec<_>>()
+            .join("，");
+        items.push(item(
+            &format!("网卡 {name}"),
+            format!("{} {addresses}", mac),
+        ));
+    }
+    if !idle.is_empty() {
+        items.push(item("无地址的网卡", idle.join("、")));
+    }
+    items
 }
 
 trait Counters {
@@ -341,3 +371,7 @@ fn simulated_counters() {
     m.sample(Some([900125000, 900125000]), 1.);
     assert!(m.rates.iter().all(|r| r.current == Some(1.)));
 }
+
+#[cfg(test)]
+#[path = "tests/interfaces.rs"]
+mod interfaces;

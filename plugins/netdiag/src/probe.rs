@@ -43,7 +43,13 @@ pub async fn addresses(host: &str) -> std::result::Result<Vec<IpAddr>, &'static 
     if let Ok(ip) = host.parse() {
         return Ok(vec![ip]);
     }
-    timeout(Duration::from_secs(5), lookup_host((host, 0)))
+    lookup(lookup_host((host, 0))).await
+}
+
+async fn lookup<I: Iterator<Item = SocketAddr>>(
+    request: impl Future<Output = std::io::Result<I>>,
+) -> std::result::Result<Vec<IpAddr>, &'static str> {
+    timeout(Duration::from_secs(5), request)
         .await
         .map_err(|_| "域名解析超时")?
         .ok()
@@ -64,10 +70,30 @@ pub async fn connect(
     addr: SocketAddr,
     limit: Duration,
 ) -> std::result::Result<TcpStream, &'static str> {
-    timeout(platform::patience(limit), TcpStream::connect(addr))
+    connect_with(tcp_stream(addr), limit).await
+}
+
+async fn connect_with(
+    request: impl Future<Output = std::io::Result<TcpStream>>,
+    limit: Duration,
+) -> std::result::Result<TcpStream, &'static str> {
+    timeout(platform::patience(limit), request)
         .await
         .map_err(|_| "连接超时")?
         .map_err(|e| platform::reason(&e))
+}
+
+pub async fn tcp_stream(addr: SocketAddr) -> std::io::Result<TcpStream> {
+    check_peer(TcpStream::connect(addr).await?)
+}
+
+fn check_peer(stream: TcpStream) -> std::io::Result<TcpStream> {
+    if let (Ok(local), Ok(peer)) = (stream.local_addr(), stream.peer_addr())
+        && local == peer
+    {
+        return Err(std::io::ErrorKind::ConnectionRefused.into());
+    }
+    Ok(stream)
 }
 
 #[derive(Clone, Copy)]
@@ -241,7 +267,18 @@ pub async fn group<F: Future<Output = ()>>(
             })
             .or_else(|| list.first().copied());
     }
-    let mut row = opt.counted(sent).metrics(&samples);
+    let row = opt.counted(sent).metrics(&samples);
+    summary(row, name, port, fixed, elapsed, reasons)
+}
+
+fn summary(
+    mut row: Value,
+    name: &str,
+    port: u16,
+    fixed: Option<IpAddr>,
+    elapsed: f64,
+    mut reasons: Vec<String>,
+) -> Value {
     row["host"] = json!(name);
     row["ip"] = json!(fixed);
     row["port"] = json!(port);
@@ -356,7 +393,7 @@ async fn injected_addresses() -> std::result::Result<(), Box<dyn std::error::Err
     let closed: std::net::SocketAddr = "127.0.0.1:1".parse()?;
     let opt =
         Options::parse(&json!({"count":2,"interval_ms":0,"loss_percent":0,"jitter_ms":60000}))
-            .map_err(|e| e.message)?;
+            .unwrap();
     for (open, address) in [(true, listener.local_addr()?), (false, closed)] {
         let logs = std::cell::RefCell::new(vec![]);
         let target = Target {
@@ -387,3 +424,7 @@ async fn injected_addresses() -> std::result::Result<(), Box<dyn std::error::Err
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "tests/connections.rs"]
+mod connections;

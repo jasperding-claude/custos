@@ -230,3 +230,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/paths.rs"]
+mod paths;

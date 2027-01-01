@@ -199,7 +199,7 @@ async fn backup(ctx: Context, input: Value) -> Result<Value, RpcError> {
         }
         let sum=if mode=="mismatch"{"0".repeat(64)}else{SUM.into()};
         Ok(json!({"text":"echo","summary":{"kind":"echo"},"artifacts":[{"path":name,"size":DATA.len(),"sha256":sum}]}))
-    }).await.map_err(|_|invalid())??;
+    }).await.map_err(worker_error)??;
     if wait {
         ctx.progress(None, "Waiting").await;
         ctx.cancelled().await;
@@ -227,5 +227,24 @@ async fn restore(ctx: Context, _: Value) -> Result<Value, RpcError> {
         Ok(json!({"text":"echo","before":before}))
     })
     .await
-    .map_err(|_| invalid())?
+    .map_err(worker_error)?
+}
+
+fn worker_error(_: tokio::task::JoinError) -> RpcError {
+    invalid()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn interrupted_worker() {
+        let job = tokio::spawn(std::future::pending::<()>());
+        job.abort();
+        assert_eq!(
+            worker_error(job.await.unwrap_err()).code,
+            code::INVALID_PARAMS
+        );
+    }
 }

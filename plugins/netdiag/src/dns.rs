@@ -9,7 +9,12 @@ use hickory_resolver::{
 };
 
 pub async fn system() -> Result<ResolverConfig> {
-    tokio::task::spawn_blocking(read_system_conf)
+    read_config(read_system_conf).await
+}
+async fn read_config<T: Send + 'static, E: Send + 'static>(
+    read: impl FnOnce() -> std::result::Result<(ResolverConfig, T), E> + Send + 'static,
+) -> Result<ResolverConfig> {
+    tokio::task::spawn_blocking(read)
         .await
         .ok()
         .and_then(|r| r.ok())
@@ -18,13 +23,21 @@ pub async fn system() -> Result<ResolverConfig> {
 }
 
 pub async fn lookup(task: &Task, v: &Value) -> Result {
+    lookup_with(task, v, system()).await
+}
+
+async fn lookup_with(
+    task: &Task,
+    v: &Value,
+    system_config: impl Future<Output = Result<ResolverConfig>>,
+) -> Result {
     let domain = v["domain"]
         .as_str()
         .filter(|s| probe::valid_domain(s, true))
         .ok_or_else(invalid)?;
     let kind = match v.get("record_type").map(Value::as_str).unwrap_or(Some("A")) {
         Some(t @ ("A" | "AAAA" | "CNAME" | "MX" | "NS" | "TXT" | "SOA" | "PTR" | "SRV")) => {
-            t.parse::<RecordType>().map_err(|_| invalid())?
+            t.parse::<RecordType>().ok().ok_or_else(invalid)?
         }
         _ => return Err(invalid()),
     };
@@ -34,7 +47,7 @@ pub async fn lookup(task: &Task, v: &Value) -> Result {
                 .and_then(|s| s.parse().ok())
                 .ok_or_else(invalid)?,
         )]),
-        None => system().await?,
+        None => system_config.await?,
     };
     let start = Instant::now();
     let result = query(config, domain, kind, Duration::from_secs(8)).await;
@@ -54,7 +67,7 @@ pub async fn lookup(task: &Task, v: &Value) -> Result {
 async fn query(config: ResolverConfig, domain: &str, kind: RecordType, limit: Duration) -> Result {
     let mut builder = TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
     builder.options_mut().attempts = 1;
-    let resolver = builder.build().map_err(|_| failed("DNS 配置无效"))?;
+    let resolver = builder.build().ok().ok_or(failed("DNS 配置无效"))?;
     let start = Instant::now();
     let answer = timeout(
         limit,
@@ -64,20 +77,7 @@ async fn query(config: ResolverConfig, domain: &str, kind: RecordType, limit: Du
     let delay = probe::ms(start);
     let records = answer
         .map_err(|_| failed("DNS 服务器无响应"))?
-        .map_err(|e| {
-            failed(match e {
-                NetError::Dns(DnsError::NoRecordsFound(n)) => match n.response_code {
-                    ResponseCode::NXDomain => "域名不存在",
-                    ResponseCode::NoError => "域名存在但无此类型记录",
-                    _ => "DNS 服务器返回错误",
-                },
-                NetError::Dns(DnsError::ResponseCode(ResponseCode::Refused)) => {
-                    "DNS 服务器拒绝请求"
-                }
-                NetError::Timeout => "DNS 服务器无响应",
-                _ => "DNS 服务器返回错误",
-            })
-        })?;
+        .map_err(query_error)?;
     let rows = records
         .answers()
         .iter()
@@ -103,6 +103,19 @@ async fn query(config: ResolverConfig, domain: &str, kind: RecordType, limit: Du
     ))
 }
 
+fn query_error(e: NetError) -> RpcError {
+    failed(match e {
+        NetError::Dns(DnsError::NoRecordsFound(n)) => match n.response_code {
+            ResponseCode::NXDomain => "域名不存在",
+            ResponseCode::NoError => "域名存在但无此类型记录",
+            _ => "DNS 服务器返回错误",
+        },
+        NetError::Dns(DnsError::ResponseCode(ResponseCode::Refused)) => "DNS 服务器拒绝请求",
+        NetError::Timeout => "DNS 服务器无响应",
+        _ => "DNS 服务器返回错误",
+    })
+}
+
 #[tokio::test]
 async fn local_record() -> std::result::Result<(), Box<dyn std::error::Error>> {
     use hickory_resolver::proto::{
@@ -121,10 +134,14 @@ async fn local_record() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let mut ns = NameServerConfig::udp(addr.ip());
         ns.connections[0].port = addr.port();
         let config = ResolverConfig::from_name_servers(vec![ns]);
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
         let server = async {
             loop {
                 let mut buf = [0; 2048];
-                let (size, peer) = socket.recv_from(&mut buf).await?;
+                let (size, peer) = tokio::select! {
+                    _=&mut stopped=>break,
+                    packet=socket.recv_from(&mut buf)=>packet?,
+                };
                 let mut answer = Message::from_vec(&buf[..size])?;
                 let name = answer.queries[0].name().clone();
                 answer.metadata.message_type = MessageType::Response;
@@ -135,6 +152,7 @@ async fn local_record() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 }
                 socket.send_to(&answer.to_vec()?, peer).await?;
             }
+            Ok::<_, Box<dyn std::error::Error>>(())
         };
         let lookup = query(
             config,
@@ -142,10 +160,15 @@ async fn local_record() -> std::result::Result<(), Box<dyn std::error::Error>> {
             RecordType::A,
             Duration::from_secs(1),
         );
-        let result = tokio::select! {
-            result = lookup => result,
-            error = server => return error,
-        };
+        let (result, served) = tokio::join!(
+            async {
+                let result = lookup.await;
+                let _ = stop.send(());
+                result
+            },
+            server
+        );
+        served?;
         if !expected.is_empty() {
             assert_eq!(result.err().map(|e| e.message).as_deref(), Some(expected));
             continue;
@@ -170,3 +193,7 @@ async fn local_record() -> std::result::Result<(), Box<dyn std::error::Error>> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "tests/resolver.rs"]
+mod resolver;

@@ -10,7 +10,11 @@ use tokio::{
 };
 
 pub fn patience(limit: Duration) -> Duration {
-    if cfg!(windows) {
+    patience_for(NATIVE, limit)
+}
+
+fn patience_for(kind: Format, limit: Duration) -> Duration {
+    if matches!(kind, Format::Windows) {
         limit.max(Duration::from_secs(3))
     } else {
         limit
@@ -29,9 +33,13 @@ pub fn reason(e: &Error) -> &'static str {
 }
 
 fn raw_reason(code: i32) -> &'static str {
-    let (refused, timeout, unreachable) = if cfg!(windows) {
+    raw_reason_for(NATIVE, code)
+}
+
+fn raw_reason_for(kind: Format, code: i32) -> &'static str {
+    let (refused, timeout, unreachable) = if matches!(kind, Format::Windows) {
         (10061, 10060, [10050, 10051, 10064, 10065])
-    } else if cfg!(target_os = "macos") {
+    } else if matches!(kind, Format::Mac) {
         (61, 60, [50, 51, 64, 65])
     } else {
         (111, 110, [100, 101, 112, 113])
@@ -48,12 +56,16 @@ fn raw_reason(code: i32) -> &'static str {
 }
 
 pub fn ping(v6: bool) -> (&'static str, Vec<&'static str>) {
-    if cfg!(windows) {
+    ping_for(NATIVE, v6)
+}
+
+fn ping_for(kind: Format, v6: bool) -> (&'static str, Vec<&'static str>) {
+    if matches!(kind, Format::Windows) {
         (
             "ping",
             vec![if v6 { "-6" } else { "-4" }, "-n", "1", "-w", "3000"],
         )
-    } else if cfg!(target_os = "macos") {
+    } else if matches!(kind, Format::Mac) {
         if v6 {
             ("ping6", vec!["-n", "-c", "1"])
         } else {
@@ -68,12 +80,16 @@ pub fn ping(v6: bool) -> (&'static str, Vec<&'static str>) {
 }
 
 pub fn trace(v6: bool) -> (&'static str, Vec<&'static str>) {
-    if cfg!(windows) {
+    trace_for(NATIVE, v6)
+}
+
+fn trace_for(kind: Format, v6: bool) -> (&'static str, Vec<&'static str>) {
+    if matches!(kind, Format::Windows) {
         (
             "tracert",
             vec![if v6 { "-6" } else { "-4" }, "-d", "-w", "3000", "-h"],
         )
-    } else if cfg!(target_os = "macos") {
+    } else if matches!(kind, Format::Mac) {
         (
             if v6 { "traceroute6" } else { "traceroute" },
             vec!["-n", "-q", "1", "-w", "3", "-m"],
@@ -101,14 +117,18 @@ fn decode(bytes: &[u8]) -> String {
 }
 
 async fn executable(tool: &str) -> Result<PathBuf> {
-    let dirs = if cfg!(windows) {
+    executable_for(NATIVE, tool).await
+}
+
+async fn executable_for(kind: Format, tool: &str) -> Result<PathBuf> {
+    let dirs = if matches!(kind, Format::Windows) {
         vec![r"C:\Windows\System32"]
     } else {
         vec!["/sbin", "/usr/sbin", "/bin", "/usr/bin"]
     };
     let mut dirs: Vec<PathBuf> = dirs.into_iter().map(PathBuf::from).collect();
     if tool == "iperf3" {
-        if !cfg!(windows) {
+        if !matches!(kind, Format::Windows) {
             dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
         }
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -116,7 +136,7 @@ async fn executable(tool: &str) -> Result<PathBuf> {
     }
     for dir in dirs {
         let mut path = dir.join(tool);
-        if cfg!(windows) {
+        if matches!(kind, Format::Windows) {
             path.set_extension("exe");
         }
         if tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file()) {
@@ -126,8 +146,21 @@ async fn executable(tool: &str) -> Result<PathBuf> {
     Err(error(code::TOOL_MISSING, &format!("缺少系统工具 {tool}")))
 }
 
+fn read_error() -> RpcError {
+    failed("系统命令读取失败")
+}
+fn command_error(_: std::io::Error) -> RpcError {
+    read_error()
+}
+
+#[cfg(test)]
+type Outputs = std::sync::Mutex<std::collections::VecDeque<(String, Result<Option<String>>)>>;
+
 #[derive(Default)]
-pub struct Commands(tokio::sync::Mutex<Option<tokio::process::Child>>);
+pub struct Commands(
+    tokio::sync::Mutex<Option<tokio::process::Child>>,
+    #[cfg(test)] pub Outputs,
+);
 impl Commands {
     pub async fn stop(&self) {
         if let Some(mut child) = self.0.lock().await.take() {
@@ -145,6 +178,17 @@ impl Commands {
         F: FnMut(String) -> Fut,
         Fut: Future<Output = ()>,
     {
+        #[cfg(test)]
+        {
+            let scripted = self.1.lock().unwrap().pop_front();
+            if let Some((text, result)) = scripted {
+                let mut emit = emit;
+                for line in text.lines() {
+                    emit(line.into()).await;
+                }
+                return result;
+            }
+        }
         let path = executable(tool).await?;
         self.run(Command::new(path).args(args), limit, emit).await
     }
@@ -176,9 +220,9 @@ impl Commands {
                     }
                 })?,
         );
-        let err = || failed("系统命令读取失败");
-        let mut out = BufReader::new(child.stdout.take().ok_or_else(err)?).split(b'\n');
-        let mut errors = BufReader::new(child.stderr.take().ok_or_else(err)?).split(b'\n');
+
+        let mut out = BufReader::new(child.stdout.take().ok_or_else(read_error)?).split(b'\n');
+        let mut errors = BufReader::new(child.stderr.take().ok_or_else(read_error)?).split(b'\n');
         let read = async {
             let mut raw = String::new();
             let (mut stdout_open, mut stderr_open) = (true, true);
@@ -193,7 +237,7 @@ impl Commands {
                         line
                     }
                 };
-                if let Some(bytes) = bytes.map_err(|_| err())? {
+                if let Some(bytes) = bytes.map_err(command_error)? {
                     let line = decode(&bytes);
                     if raw.len() + line.len() > 4 << 20 {
                         return Err(failed("系统输出过长"));
@@ -203,7 +247,7 @@ impl Commands {
                     emit(line).await;
                 }
             }
-            child.wait().await.map_err(|_| err())?;
+            child.wait().await.map_err(command_error)?;
             Ok(raw)
         };
         let result = timeout(limit, read).await;
@@ -226,6 +270,14 @@ enum Format {
     Mac,
     Windows,
 }
+
+const NATIVE: Format = if cfg!(windows) {
+    Format::Windows
+} else if cfg!(target_os = "macos") {
+    Format::Mac
+} else {
+    Format::Linux
+};
 
 fn routes(text: &str, kind: Format) -> Vec<(String, Option<String>)> {
     use std::net::IpAddr;
@@ -306,9 +358,17 @@ fn proc_routes(text: &str) -> Vec<(String, Option<String>)> {
 }
 
 pub async fn routing(commands: &Commands) -> Result<Vec<(String, Option<String>)>> {
-    let (tool, args, kind) = if cfg!(windows) {
+    routing_for(NATIVE, commands, std::path::Path::new("/proc/net")).await
+}
+
+async fn routing_for(
+    kind: Format,
+    commands: &Commands,
+    root: &std::path::Path,
+) -> Result<Vec<(String, Option<String>)>> {
+    let (tool, args, kind) = if matches!(kind, Format::Windows) {
         ("route", vec!["print"], Format::Windows)
-    } else if cfg!(target_os = "macos") {
+    } else if matches!(kind, Format::Mac) {
         ("netstat", vec!["-rn"], Format::Mac)
     } else {
         (
@@ -328,7 +388,7 @@ pub async fn routing(commands: &Commands) -> Result<Vec<(String, Option<String>)
             }
         }
         Err(e) if matches!(kind, Format::Linux) => {
-            let text = tokio::fs::read_to_string("/proc/net/route")
+            let text = tokio::fs::read_to_string(root.join("route"))
                 .await
                 .map_err(|_| e)?;
             proc_routes(&text)
@@ -341,7 +401,7 @@ pub async fn routing(commands: &Commands) -> Result<Vec<(String, Option<String>)
             .await
         {
             list.extend(routes(&raw, kind));
-        } else if let Ok(raw) = tokio::fs::read_to_string("/proc/net/ipv6_route").await {
+        } else if let Ok(raw) = tokio::fs::read_to_string(root.join("ipv6_route")).await {
             list.extend(raw.lines().filter_map(|line| {
                 let p: Vec<_> = line.split_whitespace().collect();
                 let addr = |s: &str| {
@@ -363,14 +423,29 @@ pub async fn routing(commands: &Commands) -> Result<Vec<(String, Option<String>)
 }
 
 pub async fn speed(commands: &Commands, name: &str) -> Option<f64> {
-    let speed = if cfg!(target_os = "linux") {
-        tokio::fs::read_to_string(PathBuf::from("/sys/class/net").join(name).join("speed"))
+    speed_for(
+        NATIVE,
+        commands,
+        name,
+        std::path::Path::new("/sys/class/net"),
+    )
+    .await
+}
+
+async fn speed_for(
+    kind: Format,
+    commands: &Commands,
+    name: &str,
+    root: &std::path::Path,
+) -> Option<f64> {
+    let speed = if matches!(kind, Format::Linux) {
+        tokio::fs::read_to_string(root.join(name).join("speed"))
             .await
             .ok()?
             .trim()
             .parse::<u32>()
             .ok()?
-    } else if cfg!(target_os = "macos") {
+    } else if matches!(kind, Format::Mac) {
         let text = commands.capture("ifconfig", &[name]).await.ok()?;
         let media = text
             .lines()
@@ -462,18 +537,17 @@ mod tests {
     use super::*;
     #[test]
     fn localized() {
-        let codes = if cfg!(windows) {
-            [10061, 10060, 10051]
-        } else if cfg!(target_os = "macos") {
-            [61, 60, 51]
-        } else {
-            [111, 110, 101]
-        };
-        for (code, msg) in codes
-            .into_iter()
-            .zip(["拒绝连接", "连接超时", "无路由或网络不可达"])
-        {
-            assert_eq!(raw_reason(code), msg);
+        for (kind, codes) in [
+            (Format::Windows, [10061, 10060, 10051]),
+            (Format::Mac, [61, 60, 51]),
+            (Format::Linux, [111, 110, 101]),
+        ] {
+            for (code, msg) in codes
+                .into_iter()
+                .zip(["拒绝连接", "连接超时", "无路由或网络不可达"])
+            {
+                assert_eq!(raw_reason_for(kind, code), msg);
+            }
         }
         let sample = "来自 192.0.2.1 的回复: 字节=32 时间<1ms TTL=64";
         assert_eq!(decode(&encoding_rs::GBK.encode(sample).0), sample);
@@ -505,14 +579,27 @@ fn mac_speed() {
 }
 
 pub fn exhausted(e: &Error) -> bool {
-    let codes: &[i32] = if cfg!(windows) {
+    exhausted_for(NATIVE, e)
+}
+
+fn exhausted_for(kind: Format, e: &Error) -> bool {
+    e.raw_os_error()
+        .is_some_and(|c| exhaustion_codes(kind).contains(&c))
+}
+
+#[cfg(test)]
+pub fn exhaustion_error() -> Error {
+    Error::from_raw_os_error(exhaustion_codes(NATIVE)[0])
+}
+
+fn exhaustion_codes(kind: Format) -> &'static [i32] {
+    if matches!(kind, Format::Windows) {
         &[10024, 10048, 10049, 10055]
-    } else if cfg!(target_os = "macos") {
+    } else if matches!(kind, Format::Mac) {
         &[23, 24, 48, 49, 55]
     } else {
         &[23, 24, 98, 99, 105]
-    };
-    e.raw_os_error().is_some_and(|c| codes.contains(&c))
+    }
 }
 
 fn parse_neighbors(text: &str, kind: Format) -> Vec<std::net::Ipv4Addr> {
@@ -538,13 +625,17 @@ fn parse_neighbors(text: &str, kind: Format) -> Vec<std::net::Ipv4Addr> {
 }
 
 pub async fn neighbors(commands: &Commands) -> Vec<std::net::Ipv4Addr> {
-    if cfg!(target_os = "linux") {
+    neighbors_for(NATIVE, commands).await
+}
+
+async fn neighbors_for(kind: Format, commands: &Commands) -> Vec<std::net::Ipv4Addr> {
+    if matches!(kind, Format::Linux) {
         let text = tokio::fs::read_to_string("/proc/net/arp")
             .await
             .unwrap_or_default();
         return parse_neighbors(&text, Format::Linux);
     }
-    let (args, kind) = if cfg!(windows) {
+    let (args, kind) = if matches!(kind, Format::Windows) {
         ("-a", Format::Windows)
     } else {
         ("-an", Format::Mac)
@@ -556,6 +647,9 @@ pub async fn neighbors(commands: &Commands) -> Vec<std::net::Ipv4Addr> {
 }
 
 pub fn notable(line: &str, gateway: Option<&str>) -> bool {
+    notable_for(line, gateway, cfg!(windows))
+}
+fn notable_for(line: &str, gateway: Option<&str>, windows: bool) -> bool {
     let first = line.split_whitespace().next().unwrap_or_default();
     if first == "default" {
         return gateway.is_some();
@@ -563,7 +657,7 @@ pub fn notable(line: &str, gateway: Option<&str>) -> bool {
     if ["local", "broadcast", "multicast", "anycast"].contains(&first) {
         return false;
     }
-    match destination(line) {
+    match route_destination(line, windows) {
         Some((ip, prefix)) => {
             prefix < 32 && !ip.is_loopback() && !ip.is_link_local() && !ip.is_multicast()
         }
@@ -629,7 +723,7 @@ fn mac_gateways() {
     assert_eq!(gateways, ["10.6.0.1"]);
     let shown: Vec<_> = rows
         .iter()
-        .filter(|(line, gateway)| notable(line, gateway.as_deref()))
+        .filter(|(line, gateway)| notable_for(line, gateway.as_deref(), false))
         .filter_map(|(line, _)| line.split_whitespace().next())
         .collect();
     for (line, expected) in [
@@ -640,12 +734,13 @@ fn mac_gateways() {
         ("2001:db8::/32 dev eth0", true),
         ("fe80::/64 dev eth0", false),
     ] {
-        let line = if cfg!(windows) { continue } else { line };
-        assert_eq!(notable(line, Some("10.0.0.1")), expected, "{line}");
+        assert_eq!(
+            notable_for(line, Some("10.0.0.1"), false),
+            expected,
+            "{line}"
+        );
     }
-    if !cfg!(windows) {
-        assert_eq!(shown, ["default", "10.6/18"]);
-    }
+    assert_eq!(shown, ["default", "10.6/18"]);
 }
 
 #[test]
@@ -705,3 +800,7 @@ fn neighbor_and_route_tables() {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests/systems.rs"]
+mod systems;

@@ -4,10 +4,7 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
 };
-use tokio::{
-    net::{TcpStream, UdpSocket},
-    time::sleep_until,
-};
+use tokio::{net::UdpSocket, time::sleep_until};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Net {
@@ -185,6 +182,8 @@ pub fn ports(text: &str) -> Option<Vec<u16>> {
 }
 
 pub struct Limiter {
+    #[cfg(test)]
+    pub replies: Option<responses::Replies>,
     step: Duration,
     next: tokio::sync::Mutex<Instant>,
 }
@@ -192,6 +191,8 @@ pub struct Limiter {
 impl Limiter {
     pub fn new(rate: u64) -> Self {
         Self {
+            #[cfg(test)]
+            replies: None,
             step: Duration::from_secs_f64(1. / rate.max(1) as f64),
             next: tokio::sync::Mutex::new(Instant::now()),
         }
@@ -242,10 +243,22 @@ impl Reply {
 }
 
 pub async fn connect(limiter: &Limiter, ip: Ipv4Addr, port: u16, limit: Duration) -> Reply {
+    #[cfg(test)]
+    if let Some(script) = &limiter.replies {
+        return script.tcp(ip, port);
+    }
+    retry(limiter, limit, || probe::tcp_stream((ip, port).into())).await
+}
+
+async fn retry<T, F: Future<Output = io::Result<T>>>(
+    limiter: &Limiter,
+    limit: Duration,
+    mut dial: impl FnMut() -> F,
+) -> Reply {
     for attempt in 0..20 {
         limiter.acquire().await;
         let start = Instant::now();
-        match timeout(platform::patience(limit), TcpStream::connect((ip, port))).await {
+        match timeout(platform::patience(limit), dial()).await {
             Err(_) => return Reply::Silent,
             Ok(Ok(_)) => return Reply::Open(probe::ms(start)),
             Ok(Err(e)) if platform::exhausted(&e) => {
@@ -293,12 +306,54 @@ pub async fn sweep<F: Future<Output = ()>>(
     limiter: &Limiter,
     targets: &[Ipv4Addr],
     wait: Duration,
-    mut event: impl FnMut(Ipv4Addr, u8, f64) -> F,
+    event: impl FnMut(Ipv4Addr, u8, f64) -> F,
 ) -> io::Result<HashMap<Ipv4Addr, f64>> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4))?;
+    #[cfg(test)]
+    if let Some(script) = &limiter.replies {
+        return script.sweep(targets, event).await;
+    }
+    sweep_with(limiter, targets, wait, event, socket2::Protocol::ICMPV4).await
+}
+
+async fn sweep_with<F: Future<Output = ()>>(
+    limiter: &Limiter,
+    targets: &[Ipv4Addr],
+    wait: Duration,
+    event: impl FnMut(Ipv4Addr, u8, f64) -> F,
+    protocol: socket2::Protocol,
+) -> io::Result<HashMap<Ipv4Addr, f64>> {
+    let socket = datagram(protocol)?;
+    exchange(limiter, targets, wait, event, &socket).await
+}
+
+fn datagram(protocol: socket2::Protocol) -> io::Result<UdpSocket> {
+    use socket2::{Domain, Socket, Type};
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(protocol))?;
     socket.set_nonblocking(true)?;
-    let socket = UdpSocket::from_std(socket.into())?;
+    UdpSocket::from_std(socket.into())
+}
+
+trait Datagram {
+    async fn send(&self, data: &[u8], addr: SocketAddr);
+    async fn receive(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)>;
+}
+
+impl Datagram for UdpSocket {
+    async fn send(&self, data: &[u8], addr: SocketAddr) {
+        let _ = self.send_to(data, addr).await;
+    }
+    async fn receive(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        self.recv_from(buf).await
+    }
+}
+
+async fn exchange<F: Future<Output = ()>>(
+    limiter: &Limiter,
+    targets: &[Ipv4Addr],
+    wait: Duration,
+    mut event: impl FnMut(Ipv4Addr, u8, f64) -> F,
+    socket: &impl Datagram,
+) -> io::Result<HashMap<Ipv4Addr, f64>> {
     let mut sent: HashMap<Ipv4Addr, Instant> = HashMap::new();
     let mut alive = HashMap::new();
     let mut buf = [0; 1500];
@@ -315,16 +370,14 @@ pub async fn sweep<F: Future<Output = ()>>(
         let mut permit = Box::pin(limiter.acquire());
         while next.is_some() || (Instant::now() < deadline && alive.len() < targets.len()) {
             tokio::select! {
-                _ = &mut permit, if next.is_some() => {
-                    if let Some((i, ip)) = next {
-                        let _ = socket.send_to(&echo(i as u16), SocketAddr::from((ip, 0))).await;
-                        sent.insert(ip, Instant::now());
-                    }
+                Some((i,ip)) = async { (&mut permit).await; next }, if next.is_some() => {
+                    socket.send(&echo(i as u16), SocketAddr::from((ip, 0))).await;
+                    sent.insert(ip, Instant::now());
                     next = queue.next();
                     permit = Box::pin(limiter.acquire());
                     deadline = Instant::now() + wait;
                 }
-                result = socket.recv_from(&mut buf) => match result {
+                result = socket.receive(&mut buf) => match result {
                     Ok((n, from)) => {
                         if let IpAddr::V4(ip) = from.ip()
                             && is_echo_reply(&buf[..n])
@@ -491,3 +544,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "tests/responses.rs"]
+mod responses;
