@@ -223,3 +223,12 @@ UNLOCK TABLES;
         assert!(!s.completed);
     }
 }
+
+#[test]
+fn clipped_comment_and_partial_header() {
+    let mut s = Scanner::new();
+    let mut events = vec![];
+    s.feed(format!("-- {}\n-- Dumping data for table `t`\nINSERT INTO `t`\nINSERT INTO `t` VALUES (1);\nUNLOCK TABLES;\n","x".repeat(LINE)).as_bytes(),&mut events);
+    assert_eq!(events, [Event::Table("t".into()), Event::Data(1)]);
+    assert!(!s.completed);
+}

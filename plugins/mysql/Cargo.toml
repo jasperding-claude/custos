@@ -24,6 +24,7 @@ default-features = false
 features = ["std", "ring", "tls12"]
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 custos-test-mysql = { path = "../../crates/custos-test-mysql" }
 
 [lints]

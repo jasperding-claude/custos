@@ -1,11 +1,11 @@
 use super::{Result, item};
+use crate::Context;
 use crate::{
     client::{Db, Fault, QUERY, count, named, text},
     grants::Grants,
     scan::{Event, Scanner},
     tools::{self, Tool},
 };
-use custos_plugin_sdk::Context;
 use custos_protocol::LogLevel;
 use mysql_async::{Params, Value as Field};
 use serde_json::{Value, json};
@@ -407,10 +407,8 @@ impl Plan {
         Ok(())
     }
 
-    async fn encoding(&self, db: &mut Db, tool: &Tool, input: &Value) -> Result<()> {
-        if cfg!(windows)
-            && let Some(name) = self.arguments().into_iter().find(|a| !a.is_ascii())
-        {
+    async fn encoding(&self, db: &mut Db, tool: &Tool, input: &Value, windows: bool) -> Result<()> {
+        if windows && let Some(name) = self.arguments().into_iter().find(|a| !a.is_ascii()) {
             return Err(Fault::new(
                 "tool_incompatible",
                 format!(
@@ -614,27 +612,52 @@ pub async fn errors(mut from: impl AsyncRead + Unpin) -> Vec<u8> {
     kept
 }
 
-fn diagnose(raw: &[u8]) -> (Vec<String>, Vec<String>) {
-    String::from_utf8_lossy(raw)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|l| l.chars().take(500).collect::<String>())
-        .partition(|l| {
-            let l = l.strip_prefix("mysqldump: ").unwrap_or(l).to_lowercase();
+fn classify(raw: &str) -> (Vec<&str>, Vec<&str>) {
+    raw.lines()
+        .filter(|line| !line.trim().is_empty())
+        .partition(|line| {
+            let line = line.trim();
+            let line = line
+                .strip_prefix("mysqldump: ")
+                .unwrap_or(line)
+                .to_lowercase();
             ["[warning]", "warning:", "-- warning:"]
                 .iter()
-                .any(|p| l.starts_with(p))
+                .any(|p| line.starts_with(p))
         })
 }
 
-fn explain(errors: &[String]) -> Fault {
-    let text = errors
-        .iter()
-        .take(3)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("；");
+async fn diagnose(raw: &[u8], ctx: &Context) -> Result<()> {
+    let diagnostic = String::from_utf8_lossy(raw);
+    let (warnings, errors) = classify(&diagnostic);
+    let errors = &errors[..errors.len().min(3)];
+    let cause = (!errors.is_empty()).then(|| explain(errors));
+    let password = ctx
+        .connection()
+        .and_then(|c| c.secrets.get("password"))
+        .map(|v| v.expose())
+        .filter(|p| !p.is_empty());
+    let display = |line: &str| {
+        let safe = password.map_or_else(|| line.to_owned(), |p| tools::redact(line, p));
+        safe.trim().chars().take(500).collect::<String>()
+    };
+    for line in warnings {
+        ctx.log(LogLevel::Warn, display(line)).await;
+    }
+    if let Some((reason, hint)) = cause {
+        let text = errors
+            .iter()
+            .copied()
+            .map(display)
+            .collect::<Vec<_>>()
+            .join("；");
+        return Err(Fault::new(reason, format!("{hint}。工具输出：{text}")));
+    }
+    Ok(())
+}
+
+fn explain(errors: &[&str]) -> (&'static str, &'static str) {
+    let text = errors.join("；");
     let has = |codes: &[&str]| {
         codes.iter().any(|c| {
             [
@@ -646,7 +669,7 @@ fn explain(errors: &[String]) -> Fault {
             .any(|p| text.contains(p))
         })
     };
-    let (reason, hint) = if has(&["1412", "1146"]) || text.contains("Error in field count") {
+    if has(&["1412", "1146"]) || text.contains("Error in field count") {
         (
             "changed",
             "备份期间有表被修改结构、清空或删除，请避开此类操作后重试",
@@ -669,8 +692,7 @@ fn explain(errors: &[String]) -> Fault {
         ("tls_failed", "工具无法建立加密连接，请检查证书与 TLS 版本")
     } else {
         ("dump_failed", "备份工具报告错误")
-    };
-    Fault::new(reason, format!("{hint}。工具输出：{text}"))
+    }
 }
 
 struct Progress<'a> {
@@ -763,44 +785,55 @@ impl Progress<'_> {
     }
 }
 
+async fn stalled(ctx: &Context, idle: &mut Duration) -> Result<()> {
+    *idle += Duration::from_secs(60);
+    if *idle >= STALL {
+        return Err(Fault::new("disconnected", "长时间没有收到数据，已停止"));
+    }
+    let minutes = idle.as_secs() / 60;
+    ctx.log(
+        LogLevel::Warn,
+        format!("已 {minutes} 分钟没有收到数据，可能在等待表上的锁，或网络已中断"),
+    )
+    .await;
+    Ok(())
+}
+
+fn lost() -> Fault {
+    Fault::new("dump_failed", "无法读取备份工具的输出")
+}
+fn send_error(_: mpsc::error::SendError<Part>) -> Fault {
+    Fault::new("write_failed", "无法写入备份文件")
+}
+async fn read_chunk(
+    ctx: &Context,
+    stdout: &mut (impl AsyncRead + Unpin),
+    data: &mut Vec<u8>,
+) -> Result<usize> {
+    let mut idle = Duration::ZERO;
+    loop {
+        match timeout(Duration::from_secs(60), stdout.read_buf(data)).await {
+            Ok(n) => return n.map_err(|_| lost()),
+            Err(_) => stalled(ctx, &mut idle).await?,
+        }
+    }
+}
 async fn pump(
     progress: &mut Progress<'_>,
     child: &mut Child,
     parts: mpsc::Sender<Part>,
     options: tools::Options,
 ) -> Result<()> {
-    let lost = || Fault::new("dump_failed", "无法读取备份工具的输出");
     let mut stdout = child.stdout.take().ok_or_else(lost)?;
     let stderr = child.stderr.take().ok_or_else(lost)?;
     let mut options = Some(options);
     let mut scanner = Scanner::new();
     let output = async {
         let mut events = vec![];
-        let mut idle = Duration::ZERO;
         loop {
             let mut data = Vec::with_capacity(CHUNK);
-            let n = match timeout(Duration::from_secs(60), stdout.read_buf(&mut data)).await {
-                Ok(n) => n.map_err(|_| lost())?,
-                Err(_) => {
-                    idle += Duration::from_secs(60);
-                    if idle >= STALL {
-                        return Err(Fault::new("disconnected", "长时间没有收到数据，已停止"));
-                    }
-                    let minutes = idle.as_secs() / 60;
-                    progress
-                        .ctx
-                        .log(
-                            LogLevel::Warn,
-                            format!(
-                                "已 {minutes} 分钟没有收到数据，可能在等待表上的锁，或网络已中断"
-                            ),
-                        )
-                        .await;
-                    continue;
-                }
-            };
+            let n = read_chunk(progress.ctx, &mut stdout, &mut data).await?;
             options.take();
-            idle = Duration::ZERO;
             if n == 0 {
                 break;
             }
@@ -809,31 +842,19 @@ async fn pump(
                 progress.event(event).await;
             }
             progress.report(n).await;
-            parts
-                .send(Part::Data(data))
-                .await
-                .map_err(|_| Fault::new("write_failed", "无法写入备份文件"))?;
+            parts.send(Part::Data(data)).await.map_err(send_error)?;
         }
-        Ok(())
+        Ok::<_, Fault>(())
     };
     let ((), raw) = tokio::try_join!(output, async { Ok(errors(stderr).await) })?;
     let status = child.wait().await.map_err(|_| lost())?;
     progress.finish_table().await;
-    let (warnings, errors) = diagnose(&raw);
-    for w in warnings {
-        progress.ctx.log(LogLevel::Warn, w).await;
-    }
-    verify(status, &errors, scanner.completed, progress.plan)?;
-    parts
-        .send(Part::Finish)
-        .await
-        .map_err(|_| Fault::new("write_failed", "无法写入备份文件"))
+    diagnose(&raw, progress.ctx).await?;
+    verify(status, scanner.completed, progress.plan)?;
+    parts.send(Part::Finish).await.map_err(send_error)
 }
 
-fn verify(status: ExitStatus, errors: &[String], completed: bool, plan: &Plan) -> Result<()> {
-    if !errors.is_empty() {
-        return Err(explain(errors));
-    }
+fn verify(status: ExitStatus, completed: bool, plan: &Plan) -> Result<()> {
     if !status.success() {
         return Err(Fault::new(
             "dump_failed",
@@ -936,24 +957,7 @@ pub async fn run(ctx: &Context, name: &str, input: &Value) -> Result {
     if result.is_err() {
         let _ = child.kill().await;
     }
-    let written = writer
-        .await
-        .map_err(|_| Fault::new("internal", "写入线程异常退出"))?;
-    let written = match (result, written) {
-        (Ok(()), Ok(w)) => w,
-        (Err(e), Err(io)) if io.kind() == ErrorKind::Interrupted || e.reason == "cancelled" => {
-            return Err(e);
-        }
-        (_, Err(e)) => {
-            return Err(match e.kind() {
-                ErrorKind::StorageFull | ErrorKind::QuotaExceeded => {
-                    Fault::new("disk_full", "备份磁盘空间已耗尽")
-                }
-                _ => Fault::new("write_failed", "无法写入备份文件，请检查磁盘和权限"),
-            });
-        }
-        (Err(e), Ok(_)) => return Err(e),
-    };
+    let written = finish(result, writer.await)?;
     let rows: u64 = plan
         .databases
         .values()
@@ -994,7 +998,7 @@ async fn prepare_dump(
     let mut db = Db::open(ctx).await?;
     let tool = tools::select(ctx, &db).await?;
     let plan = Plan::new(&mut db, name, input).await?;
-    plan.encoding(&mut db, &tool, input).await?;
+    plan.encoding(&mut db, &tool, input, cfg!(windows)).await?;
     let options = tools::options(ctx, &db, "mysqldump", plan.options(&db, &tool, input)).await?;
     db.close().await;
     Ok::<_, Fault>((db, tool, plan, options))
@@ -1009,14 +1013,14 @@ mod tests {
         let raw = "mysqldump: [Warning] Using a password on the command line interface can be insecure.\n\
             -- Warning: column statistics not supported by the server.\nWARNING: x\n\
             mysqldump: Error 1412: Table definition has changed, please retry transaction when dumping table `a` at row: 0\nmysqldump: Got error: 9: odd\n";
-        let (warnings, errors) = diagnose(raw.as_bytes());
+        let (warnings, errors) = classify(raw);
         assert_eq!((warnings.len(), errors.len()), (3, 2));
-        assert_eq!(explain(&errors[..1]).reason, "changed");
-        assert_eq!(explain(&errors[1..]).reason, "dump_failed");
-        let e = ["mysqldump: Got error: 2059: Authentication plugin".into()];
-        assert_eq!(explain(&e).reason, "tool_incompatible");
-        let e = ["mysqldump: Couldn't execute 'show events': Access denied (1044)".into()];
-        assert_eq!(explain(&e).reason, "permission_denied");
+        assert_eq!(explain(&errors[..1]).0, "changed");
+        assert_eq!(explain(&errors[1..]).0, "dump_failed");
+        let e = ["mysqldump: Got error: 2059: Authentication plugin"];
+        assert_eq!(explain(&e).0, "tool_incompatible");
+        let e = ["mysqldump: Couldn't execute 'show events': Access denied (1044)"];
+        assert_eq!(explain(&e).0, "permission_denied");
     }
 
     #[test]
@@ -1026,3 +1030,29 @@ mod tests {
         assert_eq!(size(3 << 30), "3.00 GiB");
     }
 }
+
+fn finish(
+    result: Result<()>,
+    written: std::result::Result<std::io::Result<Written>, tokio::task::JoinError>,
+) -> Result<Written> {
+    let written = written.map_err(|_| Fault::new("internal", "写入线程异常退出"))?;
+    Ok(match (result, written) {
+        (Ok(()), Ok(w)) => w,
+        (Err(e), Err(io)) if io.kind() == ErrorKind::Interrupted || e.reason == "cancelled" => {
+            return Err(e);
+        }
+        (_, Err(e)) => {
+            return Err(match e.kind() {
+                ErrorKind::StorageFull | ErrorKind::QuotaExceeded => {
+                    Fault::new("disk_full", "备份磁盘空间已耗尽")
+                }
+                _ => Fault::new("write_failed", "无法写入备份文件，请检查磁盘和权限"),
+            });
+        }
+        (Err(e), Ok(_)) => return Err(e),
+    })
+}
+
+#[cfg(test)]
+#[path = "dump/tests/cases.rs"]
+pub(crate) mod cases;

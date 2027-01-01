@@ -221,6 +221,8 @@ async fn real_backup() -> Result {
     permissions(&mut env).await?;
     tools_missing(&mut env)?;
     consistency(&mut env).await?;
+    #[cfg(unix)]
+    fake::failures(&mut env).await?;
     interrupted(&mut env).await?;
     changed(&mut env).await?;
     crash(&mut env).await
@@ -622,3 +624,7 @@ async fn crash(env: &mut Env) -> Result {
     assert_eq!(env.options()?.len(), 0);
     Ok(())
 }
+
+#[cfg(unix)]
+#[path = "backup/fake.rs"]
+mod fake;

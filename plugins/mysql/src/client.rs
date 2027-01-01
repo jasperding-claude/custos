@@ -1,5 +1,5 @@
 use super::Result;
-use custos_plugin_sdk::Context;
+use crate::Context;
 use custos_protocol::{LogLevel, RpcError, code};
 use mysql_async::{
     Conn, DriverError, Error, IoError, OptsBuilder, Params, Row, SslOpts, prelude::Queryable,
@@ -122,6 +122,12 @@ fn io(e: &std::io::Error) -> Fault {
     }
 }
 
+fn query_timeout(_: tokio::time::error::Elapsed) -> Fault {
+    Fault::timeout()
+}
+fn login_timeout(_: tokio::time::error::Elapsed) -> Fault {
+    connect_timeout()
+}
 fn connect_timeout() -> Fault {
     Fault::new(
         "connect_timeout",
@@ -337,7 +343,7 @@ impl Db {
         let attempt = async |opts: OptsBuilder| {
             timeout(CONNECT, Conn::new(opts))
                 .await
-                .map_err(|_| connect_timeout())
+                .map_err(login_timeout)
         };
         let mut result = attempt(self.opts.clone()).await?;
         if self.mode == Tls::Preferred
@@ -352,14 +358,13 @@ impl Db {
         }
         self.conn = Some(result?);
         self.login = start.elapsed();
-        if self.version.is_empty() {
-            self.version = self
-                .one("SELECT VERSION()")
-                .await?
-                .ok_or_else(|| Fault::new("protocol", "无法读取服务端版本"))?;
-            self.maria = self.version.contains("MariaDB");
-            self.number = numbers(&self.version);
-        }
+
+        self.version = self
+            .one("SELECT VERSION()")
+            .await?
+            .ok_or_else(|| Fault::new("protocol", "无法读取服务端版本"))?;
+        self.maria = self.version.contains("MariaDB");
+        self.number = numbers(&self.version);
         Ok(())
     }
 
@@ -397,6 +402,8 @@ impl Db {
         let params = params.into();
         let start = Instant::now();
         let work = async {
+            #[cfg(test)]
+            let (sql, params) = self.ctx.query(sql, params);
             match conn.query_drop(guard).await {
                 Err(e) if e.is_fatal() => return Err(e),
                 _ => (),
@@ -430,9 +437,11 @@ impl Db {
             return Err(disconnected());
         };
         let start = Instant::now();
+        #[cfg(test)]
+        let (sql, _) = self.ctx.query(sql, Params::Empty);
         let row: Option<Row> = timeout(QUERY, conn.query_first(sql))
             .await
-            .map_err(|_| Fault::timeout())??;
+            .map_err(query_timeout)??;
         self.trace(sql, usize::from(row.is_some()), start).await;
         Ok(row.and_then(|r| text(&r, 0)))
     }
@@ -483,9 +492,11 @@ async fn ca(path: &str) -> Result<Vec<u8>> {
     if !meta.is_file() || meta.len() > 1024 * 1024 {
         return Err(wrong("CA 证书文件应为不超过 1 MiB 的普通文件"));
     }
-    let data = tokio::fs::read(path)
-        .await
-        .map_err(|_| wrong("没有读取 CA 证书文件的权限"))?;
+    validate_ca(tokio::fs::read(path).await)
+}
+fn validate_ca(data: std::io::Result<Vec<u8>>) -> Result<Vec<u8>> {
+    let wrong = |m: &str| Fault::new("ca_invalid", m);
+    let data = data.map_err(|_| wrong("没有读取 CA 证书文件的权限"))?;
     if !data
         .windows(27)
         .any(|w| w == b"-----BEGIN CERTIFICATE-----")
@@ -504,8 +515,11 @@ pub fn numbers(version: &str) -> (u16, u16, u16) {
 }
 
 pub fn text(row: &Row, index: usize) -> Option<String> {
+    value_text(row.as_ref(index)?)
+}
+fn value_text(value: &mysql_async::Value) -> Option<String> {
     use mysql_async::Value;
-    match row.as_ref(index)? {
+    match value {
         Value::NULL => None,
         Value::Bytes(b) => Some(String::from_utf8_lossy(b).into_owned()),
         Value::Int(n) => Some(n.to_string()),
@@ -532,9 +546,11 @@ pub fn named(row: &Row, names: &[&str]) -> Option<String> {
 impl Db {
     pub async fn alter(&mut self, sql: &str, rules: &str) -> Result<()> {
         let conn = self.conn.as_mut().ok_or_else(disconnected)?;
+        #[cfg(test)]
+        let (sql, _) = self.ctx.query(sql, Params::Empty);
         let result = timeout(QUERY, conn.query_drop(sql))
             .await
-            .map_err(|_| Fault::timeout())?;
+            .map_err(query_timeout)?;
         match result {
             Err(Error::Server(e)) => Err(match e.code {
                 3892 => Fault::new("current_required", "服务端要求验证当前密码"),
@@ -559,7 +575,7 @@ impl Db {
     pub async fn verify_password(&self, password: &str, account: &str) -> Result<()> {
         let mut conn = timeout(CONNECT, Conn::new(self.opts.clone().pass(Some(password))))
             .await
-            .map_err(|_| connect_timeout())?
+            .map_err(login_timeout)?
             .map_err(|e| {
                 Fault::new(
                     "verification",
@@ -571,7 +587,7 @@ impl Db {
             })?;
         let matched: Option<String> = timeout(QUERY, conn.query_first("SELECT CURRENT_USER()"))
             .await
-            .map_err(|_| Fault::timeout())??;
+            .map_err(query_timeout)??;
         if matched.as_deref() != Some(account) {
             return Err(Fault::new(
                 "verification",
@@ -584,7 +600,7 @@ impl Db {
 }
 
 #[cfg(test)]
-mod tests {
+mod versions_and_errors {
     use super::*;
 
     #[test]
@@ -613,3 +629,6 @@ mod tests {
         assert!(!format!("{e:?}").contains("private"));
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

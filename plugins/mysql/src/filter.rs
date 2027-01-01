@@ -434,6 +434,27 @@ last";
     }
 
     #[test]
+    fn limits_and_bodies() {
+        assert_eq!(unquoted("ß' fake'", "fake"), None);
+        let event = "x ON COMPLETION PRESERVE DISABLE";
+        assert_eq!(paused(event).as_deref(), Some(event));
+        let text = "DELIMITER ;;\n-- Current Database: `mysql`\nSELECT 1;;\n";
+        assert_eq!(apply(|| rules(false), text).unwrap(), text);
+        let mut f = Filter::new(rules(false));
+        let mut out = vec![];
+        f.feed(b"USE `", &mut out).unwrap();
+        assert!(
+            f.feed(&vec![b'a'; LINE], &mut out)
+                .unwrap_err()
+                .message
+                .contains("单行过长")
+        );
+        assert!(out.is_empty());
+        let mut c = Contents::default();
+        c.feed(b"/* DROP DATABASE a */ CREATE DATABASE b;\n");
+        assert!(c.drops.is_empty() && c.databases.contains("b"));
+    }
+    #[test]
     fn refuse() {
         for (single, text) in [
             (true, "USE `a``b`;\n"),

@@ -3,7 +3,7 @@ use super::{
     client::{QUERY, text},
     item,
 };
-use custos_plugin_sdk::Context;
+use crate::Context;
 use serde_json::{Value, json};
 
 async fn policy(db: &mut Db) -> Result<String> {

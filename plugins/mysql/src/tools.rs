@@ -1,6 +1,6 @@
 use super::{Result, item};
+use crate::Context;
 use crate::client::{Db, Fault, Tls, address};
-use custos_plugin_sdk::Context;
 use serde_json::json;
 use std::{
     collections::HashSet,
@@ -40,7 +40,7 @@ impl Tool {
                     format!(
                         "{} 所在目录中没有 mysql 客户端，恢复需要它。{}",
                         self.path.display(),
-                        install()
+                        install(env::consts::OS)
                     ),
                 )
             })
@@ -60,6 +60,9 @@ fn executable(dir: &Path, name: &str) -> PathBuf {
 }
 
 fn directories() -> Vec<PathBuf> {
+    search_paths(|key| env::var_os(key))
+}
+fn search_paths(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
     let mut dirs = vec![];
     for prefix in ["/opt/homebrew/opt", "/usr/local/opt"] {
         for name in [
@@ -88,14 +91,14 @@ fn directories() -> Vec<PathBuf> {
         ("HOME", ".local/share/mise/installs/mysql"),
         ("ProgramFiles", "MySQL"),
     ] {
-        roots.extend(env::var_os(variable).map(|v| Path::new(&v).join(tail)));
+        roots.extend(get(variable).map(|v| Path::new(&v).join(tail)));
     }
     for root in roots {
         for entry in fs::read_dir(root).into_iter().flatten().flatten() {
             dirs.extend([entry.path().join("bin"), entry.path()]);
         }
     }
-    dirs.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
+    dirs.extend(env::split_paths(&get("PATH").unwrap_or_default()));
     dirs
 }
 
@@ -149,9 +152,15 @@ async fn find(ctx: &Context) -> Result<Vec<Tool>> {
     if chosen.as_ref().is_some_and(|d| !d.is_absolute()) {
         return Err(Fault::new("invalid_input", "客户端工具目录须为绝对路径"));
     }
+    discover(chosen, directories).await
+}
+async fn discover(
+    chosen: Option<PathBuf>,
+    dirs: impl FnOnce() -> Vec<PathBuf> + Send + 'static,
+) -> Result<Vec<Tool>> {
     let explicit = chosen.clone();
     let paths = tokio::task::spawn_blocking(move || {
-        candidates(chosen.map_or_else(directories, |d| vec![d.join("bin"), d]))
+        candidates(chosen.map_or_else(dirs, |d| vec![d.join("bin"), d]))
     })
     .await
     .map_err(|_| Fault::new("internal", "查找工具失败"))?;
@@ -178,14 +187,14 @@ async fn find(ctx: &Context) -> Result<Vec<Tool>> {
         };
         return Err(Fault::new(
             "tool_missing",
-            format!("{place}。{}", install()),
+            format!("{place}。{}", install(env::consts::OS)),
         ));
     }
     Ok(tools)
 }
 
-fn install() -> String {
-    let how = match env::consts::OS {
+fn install(os: &str) -> String {
+    let how = match os {
         "macos" => "可执行 brew install mysql-client@8.4 安装",
         "windows" => "可用 MySQL Installer 安装客户端程序",
         _ => {
@@ -236,7 +245,7 @@ pub async fn select(ctx: &Context, db: &Db) -> Result<Tool> {
                 "已找到 {}，不能用于 MySQL {}。工具不得来自 MariaDB，主版本不得低于服务端。{}",
                 found.join("、"),
                 db.version,
-                install()
+                install(env::consts::OS)
             ),
         )
     })
@@ -312,6 +321,15 @@ pub async fn options(
     group: &str,
     extra: Vec<(&'static str, String)>,
 ) -> Result<Options> {
+    option_file(ctx, db, group, extra, &BUNDLES).await
+}
+async fn option_file(
+    ctx: &Context,
+    db: &Db,
+    group: &str,
+    extra: Vec<(&'static str, String)>,
+    bundles: &[&str],
+) -> Result<Options> {
     let c = ctx
         .connection()
         .ok_or_else(|| Fault::new("invalid_input", "缺少连接"))?;
@@ -333,7 +351,7 @@ pub async fn options(
     } else if db.mode == Tls::Verify {
         let mut ca = config("ca_file");
         if ca.is_empty() {
-            ca = BUNDLES
+            ca = bundles
                 .iter()
                 .find(|p| Path::new(p).is_file())
                 .map(|p| (*p).to_owned())
@@ -469,4 +487,110 @@ mod tests {
         assert_eq!(quote("\0"), None);
         assert_eq!(quote(&"数".repeat(2000)), None);
     }
+}
+
+#[cfg(test)]
+pub(crate) mod cases {
+    use super::*;
+    #[tokio::test]
+    async fn search() {
+        let mut ctx = Context::new(1);
+        ctx.config()["tools_dir"] = "relative".into();
+        assert_eq!(find(&ctx).await.unwrap_err().reason, "invalid_input");
+        let base = ctx.data_dir().to_owned();
+        let home = base.join(".local/share/mise/installs/mysql/8");
+        tokio::fs::create_dir_all(&home).await.unwrap();
+        let dirs = search_paths(|key| (key == "HOME").then(|| base.clone().into_os_string()));
+        assert!(dirs.contains(&home.join("bin")));
+        assert!(directories().contains(&PathBuf::from("/usr/bin")));
+        assert!(install("macos").contains("brew") && install("windows").contains("Installer"));
+        assert_eq!(
+            discover(None, Vec::new).await.unwrap_err().reason,
+            "tool_missing"
+        );
+        let broken = discover(None, || panic!("broken search"))
+            .await
+            .unwrap_err();
+        assert_eq!(broken.reason, "internal");
+        let path = executable(&base, "mysqldump");
+        tokio::fs::write(&path, "invalid").await.unwrap();
+        assert_eq!(
+            discover(Some(base), Vec::new).await.unwrap_err().reason,
+            "tool_missing"
+        );
+        let tool = Tool {
+            path,
+            version: (8, 0, 0),
+            maria: false,
+        };
+        assert_eq!(tool.client().unwrap_err().reason, "tool_missing");
+        assert_eq!(quote("\r\u{8}").unwrap(), "\"\\r\\b\"");
+        for key in ["password", "where"] {
+            let e = render(&[(key, "private\0".into())]).unwrap_err();
+            assert!(!e.message.contains("private") && e.reason == "invalid_input");
+        }
+    }
+    pub(crate) async fn files(port: u16) {
+        let mut ctx = Context::new(port);
+        let mut db = ctx.db().await;
+        db.maria = true;
+        assert_eq!(select(&ctx, &db).await.unwrap_err().reason, "unsupported");
+        db.maria = false;
+        assert_eq!(
+            options(&ctx, &db, "mysql", vec![])
+                .await
+                .err()
+                .unwrap()
+                .reason,
+            "internal"
+        );
+        clean(&ctx).await;
+        let dir = directory(&ctx);
+        let other = dir.join("keep.txt");
+        tokio::fs::write(&other, "x").await.unwrap();
+        clean(&ctx).await;
+        assert!(other.exists());
+        db.encrypted = true;
+        db.mode = Tls::Verify;
+        assert_eq!(
+            option_file(&ctx, &db, "mysql", vec![], &[])
+                .await
+                .err()
+                .unwrap()
+                .reason,
+            "ca_invalid"
+        );
+        let file = option_file(&ctx, &db, "mysql", vec![], &[other.to_str().unwrap()])
+            .await
+            .unwrap();
+        let path = file.path().to_owned();
+        let data = tokio::fs::read_to_string(&path).await.unwrap();
+        assert!(
+            data.contains("VERIFY_IDENTITY")
+                && data.contains("keep.txt")
+                && !data.contains("password=")
+        );
+        drop(file);
+        assert!(!path.exists());
+        ctx.connection = None;
+        assert_eq!(
+            options(&ctx, &db, "mysql", vec![])
+                .await
+                .err()
+                .unwrap()
+                .reason,
+            "invalid_input"
+        );
+    }
+}
+
+pub fn redact(text: &str, password: &str) -> String {
+    let mut safe = text.to_owned();
+    if let Some(quoted) = quote(password) {
+        safe = safe.replace(&quoted[1..quoted.len() - 1], "***");
+    }
+    for part in password.lines().filter(|part| !part.is_empty()) {
+        safe = safe.replace(part, "***");
+    }
+    safe
 }
