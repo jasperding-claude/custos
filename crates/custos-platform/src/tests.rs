@@ -75,3 +75,12 @@ async fn normal_exit_without_descendants() -> Result {
     })
     .await?
 }
+
+#[cfg(unix)]
+#[test]
+fn only_the_expected_error_is_ignored() {
+    let denied = || Err(io::Error::from_raw_os_error(libc::EPERM));
+    assert!(except(denied(), libc::EPERM).is_ok());
+    assert!(except(denied(), libc::ESRCH).is_err());
+    assert!(except(Ok(()), libc::ESRCH).is_ok());
+}

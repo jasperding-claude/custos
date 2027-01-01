@@ -28,7 +28,7 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
-    let config = files::Config::parse()?;
+    let config = files::Config::parse(env::args_os().skip(1))?;
     let _lock = config.lock()?;
     let token = config.token()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -55,28 +55,37 @@ impl axum::serve::Listener for Listener {
     }
 }
 
+async fn overdue(mut stopping: watch::Receiver<bool>) {
+    let _ = stopping.wait_for(|stop| *stop).await;
+    tokio::time::sleep(Duration::from_secs(13)).await;
+    tracing::error!("daemon shutdown timed out");
+}
+
 async fn serve(config: files::Config, token: Vec<u8>) -> Result<()> {
     let mut signals = Signals::install()?;
     let (stop, mut stopped) = watch::channel(false);
-    let mut deadline = stopped.clone();
-    tokio::spawn(async move {
-        if deadline.changed().await.is_ok() {
-            tokio::time::sleep(Duration::from_secs(13)).await;
-            tracing::error!("daemon shutdown timed out");
-            std::process::exit(1);
-        }
-    });
+    let deadline = stopped.clone();
     let trigger = stop.clone();
     tokio::spawn(async move {
-        signals.recv().await;
-        if !trigger.send_replace(true) {
+        let interrupted = async {
             signals.recv().await;
+            if !trigger.send_replace(true) {
+                signals.recv().await;
+            }
+        };
+        tokio::select! {
+            () = overdue(deadline) => (),
+            () = interrupted => (),
         }
         std::process::exit(1)
     });
     let host = Arc::new(PluginHost::load(&config.plugins, &config.data, Default::default()).await?);
-    let listener = TcpListener::bind(("127.0.0.1", config.port)).await?;
-    let port = listener.local_addr()?.port();
+    let (streams, closed) = watch::channel(());
+    let listener = Listener {
+        tcp: TcpListener::bind(("127.0.0.1", config.port)).await?,
+        _streams: streams,
+    };
+    let port = axum::serve::Listener::local_addr(&listener)?.port();
     let engine = Arc::new(
         TaskEngine::open_with_backups(
             &config.data.join("tasks.db"),
@@ -88,11 +97,6 @@ async fn serve(config: files::Config, token: Vec<u8>) -> Result<()> {
         )
         .await?,
     );
-    let (streams, closed) = watch::channel(());
-    let listener = Listener {
-        tcp: listener,
-        _streams: streams,
-    };
     let app = api::router(
         host,
         engine.clone(),
@@ -114,9 +118,7 @@ async fn serve(config: files::Config, token: Vec<u8>) -> Result<()> {
         tracing::info!(port, "listening on loopback");
         tokio::select! {
             _=stopped.changed()=>(),
-            result=engine.wait_stopped()=>{
-                if result.is_err(){tracing::error!("task engine stopped unexpectedly: storage failure");}
-            },
+            _=engine.wait_stopped()=>(),
             result=&mut server=>served=Some(result),
         }
     }
@@ -126,9 +128,8 @@ async fn serve(config: files::Config, token: Vec<u8>) -> Result<()> {
     }
     let shutdown = timeout(Duration::from_secs(10), engine.shutdown()).await;
     tokio::task::spawn_blocking(move || runtime?.cleanup()).await??;
-    shutdown
-        .map_err(|_| "task engine shutdown timed out")?
-        .map_err(|_| "task engine stopped unexpectedly: storage failure")?;
+    let shutdown = shutdown.map_err(|_| "task engine shutdown timed out")?;
+    shutdown.map_err(|_| "task engine stopped unexpectedly: storage failure")?;
     served.transpose()?;
     Ok(())
 }

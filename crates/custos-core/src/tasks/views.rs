@@ -90,12 +90,8 @@ impl TaskEngine {
                 .find(|a| a.id == spec.action && a.connection && a.risk == Risk::Safe)
                 .ok_or(TaskError::Unknown)?;
             let (_, params) = self.validate(plugin, &action.id, input).await?;
-            let guard = self
-                .views
-                .gates
-                .gate(connection)?
-                .try_read_owned()
-                .map_err(|_| TaskError::Pending)?;
+            let guard = self.views.gates.gate(connection)?.try_read_owned();
+            let guard = guard.map_err(|_| TaskError::Pending)?;
             let snapshot =
                 connections::Snapshot::read(&mut *self.readers.acquire().await?, connection)
                     .await?;
@@ -129,12 +125,12 @@ impl TaskEngine {
         lease: tokio::sync::OwnedRwLockReadGuard<()>,
     ) -> Result<watch::Receiver<Option<Result<ViewResult>>>> {
         let flights = self.views.flights.clone();
-        let mut map = self.views.flights.lock().map_err(|_| TaskError::Closed)?;
-        if let Some(tx) = map.get(&key) {
-            let rx = tx.subscribe();
-            if tx.receiver_count() > 1 {
-                return Ok(rx);
-            }
+        let mut map = crate::lock(&self.views.flights);
+        let shared = map
+            .get(&key)
+            .map(|tx| (tx.subscribe(), tx.receiver_count()));
+        if let Some((rx, 2..)) = shared {
+            return Ok(rx);
         }
         let permit = self
             .views
@@ -194,11 +190,7 @@ impl TaskEngine {
                 _=stop.wait_for(|s|*s)=>Err(TaskError::Closed),
                 r=timeout_at(deadline,work)=>r.unwrap_or(Err(TaskError::ViewTimeout)),
             };
-            if let Ok(mut map) = flights.lock()
-                && map.get(&key).is_some_and(|other| tx.same_channel(other))
-            {
-                map.remove(&key);
-            }
+            crate::lock(&flights).retain(|_, other| !tx.same_channel(other));
             let _ = tx.send(Some(result));
         });
         Ok(rx)

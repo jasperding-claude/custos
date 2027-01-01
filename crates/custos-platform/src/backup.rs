@@ -12,6 +12,7 @@ use std::{
 #[cfg(unix)]
 mod os {
     use super::*;
+    use crate::check;
     use std::{
         ffi::CString,
         os::unix::{
@@ -25,9 +26,7 @@ mod os {
         let path = CString::new(path.as_os_str().as_bytes())?;
         let mut info = std::mem::MaybeUninit::uninit();
         unsafe {
-            if libc::statvfs(path.as_ptr(), info.as_mut_ptr()) != 0 {
-                return Err(io::Error::last_os_error());
-            }
+            check(libc::statvfs(path.as_ptr(), info.as_mut_ptr()))?;
             let info = info.assume_init();
             #[allow(
                 clippy::unnecessary_cast,
@@ -73,9 +72,7 @@ mod os {
             | if directory { libc::O_DIRECTORY } else { 0 };
         unsafe {
             let fd = libc::openat(dir.as_raw_fd(), name.as_ptr(), flags);
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
+            check(fd)?;
             Ok(File::from_raw_fd(fd))
         }
     }
@@ -89,11 +86,8 @@ mod os {
             return Err(io::ErrorKind::InvalidData.into());
         }
         if seal {
-            f.set_permissions(fs::Permissions::from_mode(if directory {
-                0o700
-            } else {
-                0o400
-            }))?;
+            let mode = if directory { 0o700 } else { 0o400 };
+            f.set_permissions(fs::Permissions::from_mode(mode))?;
         }
         Ok(f)
     }
@@ -106,16 +100,8 @@ mod os {
     }
     pub fn remove(path: &Path, directory: bool) -> io::Result<()> {
         let (dir, name) = parent(path)?;
-        if unsafe {
-            libc::unlinkat(
-                dir.as_raw_fd(),
-                name.as_ptr(),
-                if directory { libc::AT_REMOVEDIR } else { 0 },
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        let flags = if directory { libc::AT_REMOVEDIR } else { 0 };
+        check(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) })?;
         flush_dir(&dir)
     }
     fn unsupported(e: &io::Error) -> bool {
@@ -136,19 +122,55 @@ mod os {
     }
     pub fn sync_file(f: &File) -> io::Result<()> {
         match f.sync_all() {
-            Err(e) if unsupported(&e) => {
-                if unsafe { libc::fsync(f.as_raw_fd()) } == 0 {
-                    Ok(())
-                } else {
-                    Err(io::Error::last_os_error())
-                }
-            }
+            Err(e) if unsupported(&e) => check(unsafe { libc::fsync(f.as_raw_fd()) }),
             r => r,
         }
     }
     pub fn publish(from: &Path, to: &Path) -> io::Result<()> {
         fs::rename(from, to)?;
         sync_dir(to.parent().ok_or(io::ErrorKind::InvalidInput)?)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn rejects_unsafe_paths_and_shared_files() -> io::Result<()> {
+            let kind = |r: io::Result<File>| r.err().map(|e| e.kind());
+            let dir = tempfile::tempdir()?;
+            let root = dir.path().canonicalize()?;
+            let file = root.join("a");
+            fs::write(&file, "data")?;
+            let climb = root.join("x/../a");
+            assert_eq!(
+                kind(open(&climb, false, false)),
+                Some(io::ErrorKind::InvalidInput)
+            );
+            fs::hard_link(&file, root.join("b"))?;
+            assert_eq!(
+                kind(open(&file, false, true)),
+                Some(io::ErrorKind::InvalidData)
+            );
+            assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o200, 0o200);
+            assert!(available(&root.join("missing")).is_err());
+            assert!(remove(&root.join("missing"), false).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn unsupported_sync_is_optional_only_for_directories() -> io::Result<()> {
+            #[cfg(target_os = "linux")]
+            {
+                let device = File::open("/dev/null")?;
+                flush_dir(&device)?;
+                assert!(sync_file(&device).is_err());
+            }
+            for (code, optional) in [(libc::ENOTSUP, true), (libc::EIO, false)] {
+                assert_eq!(unsupported(&io::Error::from_raw_os_error(code)), optional);
+            }
+            Ok(())
+        }
     }
 }
 

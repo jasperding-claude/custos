@@ -1,6 +1,5 @@
 use super::Result;
 use std::{
-    env,
     fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -17,12 +16,11 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn parse() -> Result<Self> {
+    pub fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Self> {
         let (mut data, mut plugins, mut port) = (None, None, 0);
         let mut audit_days = custos_core::tasks::DEFAULT_AUDIT_DAYS;
         let mut backup_dir = None;
         let mut key_store = None;
-        let mut args = env::args_os().skip(1);
         while let Some(key) = args.next() {
             let value = args.next().ok_or("missing option value")?;
             match key.to_str() {
@@ -37,11 +35,8 @@ impl Config {
                     })
                 }
                 Some("--audit-retention-days") => {
-                    audit_days = value
-                        .to_str()
-                        .ok_or("invalid retention")?
-                        .parse::<std::num::NonZeroU32>()?
-                        .get()
+                    let days = value.to_str().ok_or("invalid retention")?;
+                    audit_days = days.parse::<std::num::NonZeroU32>()?.get()
                 }
                 Some("--port") => port = value.to_str().ok_or("invalid port")?.parse()?,
                 _ => {
@@ -79,12 +74,11 @@ impl Config {
             .create(true)
             .truncate(false)
             .open(self.data.join("custosd.lock"))?;
-        lock.try_lock().map_err(|e| match e {
-            fs::TryLockError::WouldBlock => {
-                io::Error::other("custosd already running in this data directory")
-            }
-            fs::TryLockError::Error(e) => e,
-        })?;
+        if let Err(e) = lock.try_lock() {
+            let busy = matches!(e, fs::TryLockError::WouldBlock);
+            let running = "custosd already running in this data directory";
+            return Err(if busy { running.into() } else { e.into() });
+        }
         fs::create_dir_all(&self.plugins)?;
         Ok(lock)
     }

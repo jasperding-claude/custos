@@ -3,7 +3,7 @@
   "type": "object",
   "properties": {
     "backup_id": { "type": "integer", "minimum": 1, "format": "custos-backup" },
-    "before": { "enum": ["none", "success", "fail", "skip", "invalid"] }
+    "before": { "enum": ["none", "success", "fail", "skip", "invalid", "unknown"] }
   },
   "required": ["backup_id"],
   "additionalProperties": false

@@ -159,6 +159,10 @@ impl From<sqlx::Error> for TaskError {
         Self::Storage
     }
 }
+fn optional_json<T: serde::de::DeserializeOwned>(text: Option<&str>) -> Result<Option<T>> {
+    Ok(text.map(serde_json::from_str).transpose()?)
+}
+
 impl From<serde_json::Error> for TaskError {
     fn from(_: serde_json::Error) -> Self {
         Self::Storage
@@ -249,10 +253,8 @@ impl Subscription {
                 .await?
                 .into();
             if self.buffer.is_empty() {
-                self.signal
-                    .changed()
-                    .await
-                    .map_err(|_| TaskError::Storage)?;
+                let changed = self.signal.changed().await;
+                changed.map_err(|_| TaskError::Storage)?;
             }
         }
     }
@@ -574,10 +576,8 @@ impl TaskEngine {
         if *self.stop.borrow() {
             return Err(self.unavailable());
         }
-        self.requests
-            .send(req)
-            .await
-            .map_err(|_| self.unavailable())?;
+        let sent = self.requests.send(req).await;
+        sent.map_err(|_| self.unavailable())?;
         rx.await.map_err(|_| self.unavailable())
     }
 
@@ -630,7 +630,6 @@ async fn checked(
         .await
         .map_err(|e| match e {
             Error::Unknown => TaskError::Unknown,
-            Error::Closed => TaskError::Closed,
             Error::InvalidInput { path, rule } => TaskError::InvalidInput { path, rule },
             _ => TaskError::Closed,
         })?;
@@ -757,6 +756,22 @@ impl Runner {
         }
         Ok(())
     }
+    async fn prepared(
+        &mut self,
+        task: Box<Task>,
+        result: Result<Box<connections::Snapshot>>,
+        ready: &mut VecDeque<(Box<Task>, Box<connections::Snapshot>)>,
+    ) -> Result<bool> {
+        let id = task.summary.id;
+        if !self.active.contains_key(&id) {
+            return Ok(false);
+        }
+        match result {
+            Ok(snapshot) => ready.push_back((task, snapshot)),
+            Err(e) => self.connection_failed(id, e).await?,
+        }
+        Ok(true)
+    }
     async fn invoke_ready(
         &mut self,
         task: Box<Task>,
@@ -827,16 +842,7 @@ impl Runner {
                         if end.state=="cancelled" && closing && !self.active.get(&id).is_some_and(|t|t.cancelled){end.state="interrupted";}
                         self.finish(id,*end).await?;
                     }
-                    Update::Ready(task, result) => {
-                        let id = task.summary.id;
-                        if self.active.contains_key(&id) {
-                            match result {
-                                Ok(snapshot) => ready.push_back((task,snapshot)),
-                                Err(e) => self.connection_failed(id,e).await?,
-                            }
-                            queued = true;
-                        }
-                    }
+                    Update::Ready(task, result) => queued |= self.prepared(task, result, &mut ready).await?,
                     Update::Batch(id, events) => self.persist(async move |db| db.batch(id, &events).await).await?,
                     Update::Done(id, outcome) => {
                         let rotated = outcome.is_ok() && self.active.get(&id).is_some_and(|t| t.rotating && !t.cancelled);

@@ -486,10 +486,7 @@ mod tests {
             connect(&limiter, ip, port, limit).await,
             Reply::Open(_)
         ));
-        let closed = tokio::net::TcpSocket::new_v4()?;
-        closed.bind((ip, 0).into())?;
-        let port = closed.local_addr()?.port();
-        assert_eq!(connect(&limiter, ip, port, limit).await, Reply::Refused);
+        assert_eq!(connect(&limiter, ip, 1, limit).await, Reply::Refused);
         assert!(Reply::Refused.alive() && !Reply::Silent.alive() && !Reply::Unreachable.alive());
         Ok(())
     }

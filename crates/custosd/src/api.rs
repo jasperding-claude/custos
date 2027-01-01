@@ -16,7 +16,6 @@ use custos_core::{
     PluginHost,
     tasks::{AuditFilter, Confirmation, ConnectionInput, SecretPatch, TaskEngine, TaskError},
 };
-use custos_protocol::{ResultView, Risk};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -50,11 +49,7 @@ pub fn router(
             let relative = path
                 .strip_prefix(&root)
                 .unwrap_or(std::path::Path::new("."));
-            let reason = if root.is_absolute() {
-                reason.replace(root.to_string_lossy().as_ref(), ".")
-            } else {
-                reason.clone()
-            };
+            let reason = conceal(&root, reason);
             tracing::warn!(path = %relative.display(), reason = %reason, "plugin load failed");
             json!({
                 "path": relative.to_string_lossy(), "code": "plugin_load_failed",
@@ -136,6 +131,13 @@ pub fn router(
 
 #[derive(Clone)]
 struct ErrorBody;
+fn conceal(root: &std::path::Path, reason: &str) -> String {
+    let root = Some(root).filter(|r| r.is_absolute());
+    root.map_or(reason.into(), |r| {
+        reason.replace(r.to_string_lossy().as_ref(), ".")
+    })
+}
+
 fn error(status: Status, code: &str, message: &str) -> Response {
     failure(status, json!({"code":code,"message":message}))
 }
@@ -333,21 +335,9 @@ async fn plugins(State(app): State<Shared>) -> Json<Value> {
                 .actions
                 .iter()
                 .map(|a| {
-                    let risk = match a.risk {
-                        Risk::Safe => "safe",
-                        Risk::Caution => "caution",
-                        Risk::Dangerous => "dangerous",
-                    };
-                    let view = match a.result_view {
-                        ResultView::Table => "table",
-                        ResultView::KeyValue => "keyvalue",
-                        ResultView::Chart => "chart",
-                        ResultView::Text => "text",
-                        ResultView::Topology => "topology",
-                    };
                     json!({
-                        "id": a.id, "title": a.title, "risk": risk,
-                        "result_view": view, "mobile": a.mobile, "implements": a.implements,
+                        "id": a.id, "title": a.title, "risk": a.risk,
+                        "result_view": a.result_view, "mobile": a.mobile, "implements": a.implements,
                         "connection":a.connection,"preview":a.preview,
                         "input_schema": app.host.input_schema(&p.id, &a.id)
                     })
@@ -836,3 +826,6 @@ async fn test_unsaved(
         Json(app.engine.test_draft(&plugin, input, id).await?),
     ))
 }
+
+#[cfg(test)]
+mod tests;

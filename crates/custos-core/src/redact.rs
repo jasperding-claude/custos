@@ -85,3 +85,19 @@ pub fn clear(connection: &mut Value) {
         }
     }
 }
+
+#[test]
+fn clearing_removes_every_secret_value() {
+    let mut connection = serde_json::json!({
+        "config":{"host":"kept"},
+        "secrets":{"password":"private-1","pin":1234},
+        "staged":{"password":"private-2"}
+    });
+    clear(&mut connection);
+    let text = connection.to_string();
+    assert!(!text.contains("private") && !text.contains("1234"));
+    assert!(text.contains("kept") && text.contains("password"));
+    let mut empty = Value::Null;
+    clear(&mut empty);
+    assert!(empty.is_null());
+}

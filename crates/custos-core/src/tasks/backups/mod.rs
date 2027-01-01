@@ -11,9 +11,8 @@ use jobs::Job;
 pub(super) use jobs::{CORE, Commit, check_reference, completed, reference};
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|_| TaskError::BackupIo)?
+    let done = tokio::task::spawn_blocking(f).await;
+    done.map_err(|_| TaskError::BackupIo)?
 }
 
 #[derive(Clone, Serialize)]
@@ -60,6 +59,8 @@ fn location(r: &SqliteRow) -> Result<Location> {
 impl Backup {
     fn read(r: SqliteRow) -> Result<Self> {
         let verified = r.try_get("verified")?;
+        let created_at: i64 = r.try_get("created_at")?;
+        let keep_days: Option<i64> = r.try_get("keep_days")?;
         Ok(Self {
             id: r.try_get("id")?,
             connection_id: r.try_get("connection_id")?,
@@ -67,7 +68,7 @@ impl Backup {
             current_connection_name: r.try_get("current_name")?,
             plugin: r.try_get("plugin")?,
             action: r.try_get("action")?,
-            created_at: r.try_get("created_at")?,
+            created_at,
             size: r.try_get("size")?,
             files: serde_json::from_str(r.try_get("files")?)?,
             summary: serde_json::from_str(r.try_get("summary")?)?,
@@ -93,10 +94,7 @@ impl Backup {
             },
             schedule_id: r.try_get("schedule_id")?,
             schedule_name: r.try_get("schedule_name")?,
-            retain_until: r
-                .try_get::<Option<i64>, _>("keep_days")?
-                .map(|d| r.try_get("created_at").map(|c: i64| c + d * 86_400_000))
-                .transpose()?,
+            retain_until: keep_days.map(|d| created_at + d * 86_400_000),
             encrypted: false,
             directory: None,
             location: location(&r)?,
@@ -107,10 +105,8 @@ impl Backup {
         let id = self.id;
         let send = async |change| {
             let (tx, rx) = oneshot::channel();
-            requests
-                .send(Request::Backup(id, change, tx))
-                .await
-                .map_err(|_| TaskError::Closed)?;
+            let sent = requests.send(Request::Backup(id, change, tx)).await;
+            sent.map_err(|_| TaskError::Closed)?;
             rx.await.map_err(|_| TaskError::Closed)?
         };
         let root = self.location.root;

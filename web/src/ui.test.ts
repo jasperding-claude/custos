@@ -365,3 +365,30 @@ it('时长列按秒筛选，显示分秒或时分秒，保留原始顺序', asyn
     '01:00',
   ])
 })
+it('连接列表加载完成前不能执行', async () => {
+  const saved = { id: 7, plugin: 'p', name: '库', version: 1, environment: 'test', config: {} }
+  let deliver: (v: { items: never[] }) => void = () => {}
+  const root = await mount(
+    ActionPage,
+    {
+      plugin: 'p',
+      connection: 7,
+      action: { id: 'a', title: '恢复验证', risk: 'caution', connection: true, input_schema: {} },
+    },
+    { connections: () => new Promise((resolve) => (deliver = resolve)) },
+  )
+  const button = root.querySelector<HTMLButtonElement>('button.primary')!
+  const dialog = [...root.querySelectorAll('dialog')].find((d) =>
+    d.textContent.includes('确认执行'),
+  )!
+  dialog.showModal = () => dialog.setAttribute('open', '')
+  expect(button.disabled).toBe(true)
+  root.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+  await nextTick()
+  expect(root.textContent).not.toContain('请选择连接')
+  deliver({ items: [saved] as never[] })
+  await vi.waitFor(() => expect(button.disabled).toBe(false))
+  button.click()
+  await nextTick()
+  expect(dialog.hasAttribute('open')).toBe(true)
+})

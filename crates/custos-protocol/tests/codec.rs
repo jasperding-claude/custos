@@ -83,3 +83,21 @@ async fn byte_limit() -> Test {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn closed_peer_and_scalar_params() {
+    let shutdown = |params| Message::Request {
+        id: Id::Null,
+        method: "shutdown".into(),
+        params,
+    };
+    let (mut tx, rx) = duplex(16);
+    let error = write_message(&mut tx, &shutdown(Some(json!(1)))).await;
+    assert!(matches!(error, Err(Error::InvalidMessage)));
+    drop(rx);
+    let error = write_message(&mut tx, &shutdown(None)).await;
+    assert!(matches!(
+        error,
+        Err(Error::Io(std::io::ErrorKind::BrokenPipe))
+    ));
+}

@@ -22,6 +22,9 @@ fn peer(exe: &Path) -> Result {
     let mut input = io::stdin().lock();
     loop {
         let mut line = String::new();
+        if name == "bad_init" {
+            println!("{}", json!({"jsonrpc":"2.0","id":"init","result":5}));
+        }
         if input.read_line(&mut line)? == 0 {
             break;
         }
@@ -31,11 +34,7 @@ fn peer(exe: &Path) -> Result {
         match message["method"].as_str() {
             Some("initialize") => {
                 if name.starts_with("storage_") {
-                    let dir = Path::new(params["data_dir"].as_str().ok_or("missing data_dir")?);
-                    if !dir.is_dir() {
-                        return Err("missing directory at initialize".into());
-                    }
-                    saved = params["data_dir"].clone();
+                    saved = storage(params)?;
                 }
                 if name == "timeout" {
                     io::stderr().write_all(b"initialize received")?;
@@ -49,6 +48,13 @@ fn peer(exe: &Path) -> Result {
                 );
             }
             Some("action.invoke") => match name {
+                "bad_result" => println!("{}", json!({"jsonrpc":"2.0","id":id,"result":5})),
+                "bad_log" => println!(
+                    "{}",
+                    json!({"jsonrpc":"2.0","method":"task.log","params":{"task_id":7}})
+                ),
+                "asks" => ask_core(&mut input, id)?,
+                "stuck" => std::thread::park(),
                 "leaky" => {
                     leak_credentials(params, id)?;
                 }
@@ -59,20 +65,7 @@ fn peer(exe: &Path) -> Result {
                     })
                 ),
                 n if n.starts_with("burst") || n == "unread" => {
-                    let mut output = Vec::new();
-                    for i in 0..500 {
-                        writeln!(
-                            output,
-                            "{}",
-                            json!({"jsonrpc":"2.0","method":"task.log","params":{"task_id":params["task_id"],"level":"info","message":i.to_string()}})
-                        )?;
-                    }
-                    writeln!(
-                        output,
-                        "{}",
-                        json!({"jsonrpc":"2.0","id":id,"result":{"output":true}})
-                    )?;
-                    io::stdout().write_all(&output)?;
+                    burst(params, id)?;
                     if n == "unread" {
                         std::thread::park();
                     }
@@ -124,7 +117,12 @@ fn peer(exe: &Path) -> Result {
                         json!({"jsonrpc":"2.0","id":saved,"result":{"output":true}})
                     );
                 }
-                println!("{}", json!({"jsonrpc":"2.0","id":id,"result":null}));
+                let result = if name == "bad_shutdown" {
+                    json!(5)
+                } else {
+                    Value::Null
+                };
+                println!("{}", json!({"jsonrpc":"2.0","id":id,"result":result}));
                 break;
             }
             _ => return Err("unexpected method".into()),
@@ -206,6 +204,22 @@ async fn check_initialize_timeout(root: &Path, exe: &Path) -> Result {
         Some(b"initialize received".as_slice())
     );
     host.shutdown().await;
+    let host = Arc::new(load(root).await?);
+    let h = host.clone();
+    let starting = tokio::spawn(async move { invoke(&h, "timeout", "c").await });
+    while host.stderr("timeout").is_none_or(|text| text.is_empty()) {
+        tokio::task::yield_now().await;
+    }
+    host.shutdown().await;
+    assert!(matches!(starting.await?, Err(Error::Closed)));
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff"));
+        let host = PluginHost::load(root, dir, Timeouts::default()).await?;
+        let result = invoke(&host, "timeout", "d").await;
+        assert!(matches!(result, Err(Error::Startup)));
+    }
     Ok(())
 }
 
@@ -252,11 +266,16 @@ fn main() -> Result {
         "blocked",
         "also_blocked",
         "third_blocked",
+        "bad_init",
+        "bad_result",
+        "bad_log",
+        "bad_shutdown",
+        "asks",
     ] {
         install(root.path(), &exe, name, "0.1.0")?;
     }
     let views = tempfile::tempdir()?;
-    for id in ["leaky", "partial", "burst_view"] {
+    for id in ["leaky", "partial", "burst_view", "stuck"] {
         let path = install(views.path(), &exe, id, "0.1.0")?.join("plugin.toml");
         let source = std::fs::read_to_string(&path)?;
         std::fs::write(
@@ -340,6 +359,19 @@ async fn check_redaction(host: &PluginHost) -> Result {
     Ok(())
 }
 
+async fn abandoned_views_block_new_ones(
+    engine: &custos_core::tasks::TaskEngine,
+    id: i64,
+) -> Result {
+    let first = engine.query_view("stuck", "live", id, json!({}));
+    assert!(timeout(Duration::from_secs(2), first).await.is_err());
+    let next = engine
+        .query_view("stuck", "live", id, json!({"mode":"fail"}))
+        .await;
+    assert_eq!(next.err(), Some(custos_core::tasks::TaskError::ViewBusy));
+    Ok(())
+}
+
 async fn check_views(root: &Path) -> Result {
     use custos_core::tasks::{ConnectionInput, TaskEngine, TaskError};
     let host = Arc::new(load(root).await?);
@@ -351,7 +383,7 @@ async fn check_views(root: &Path) -> Result {
     )
     .await?;
     let secret = "live-credential\\\"\n";
-    for name in ["leaky", "burst_view", "partial"] {
+    for name in ["leaky", "burst_view", "partial", "stuck"] {
         let saved = engine
             .create_connection(
                 name,
@@ -375,6 +407,10 @@ async fn check_views(root: &Path) -> Result {
                     .await,
                 Err(TaskError::ConnectionInvalid)
             ));
+        }
+        if name == "stuck" {
+            abandoned_views_block_new_ones(&engine, saved.id).await?;
+            continue;
         }
         let result = engine.query_view(name, "live", saved.id, json!({})).await;
         match name {
@@ -463,7 +499,7 @@ async fn protocol_errors(host: &PluginHost) -> Result {
         invoke(host, "partial", "bad").await,
         Err(Error::Exited)
     ));
-    for name in ["invalid", "oversize"] {
+    for name in ["invalid", "oversize", "bad_init", "bad_result", "bad_log"] {
         assert!(matches!(
             invoke(host, name, "bad").await,
             Err(Error::Protocol)
@@ -473,7 +509,75 @@ async fn protocol_errors(host: &PluginHost) -> Result {
         invoke(host, "mismatch", "m").await,
         Err(Error::Mismatch)
     ));
+    let answer = invoke(host, "asks", "q").await?;
+    assert_eq!(answer["id"], "q");
+    assert_eq!(answer["error"]["code"], -32601);
+    internal_parameters_are_rejected(host).await?;
+    abandoned_calls_are_skipped(host).await?;
 
+    Ok(())
+}
+
+fn storage(params: &Value) -> Result<Value> {
+    let dir = &params["data_dir"];
+    if !Path::new(dir.as_str().ok_or("missing data_dir")?).is_dir() {
+        return Err("missing directory at initialize".into());
+    }
+    Ok(dir.clone())
+}
+
+fn ask_core(input: &mut impl BufRead, id: &Value) -> Result {
+    let log = json!({"task_id":"gone","level":"info","message":"stray"});
+    println!(
+        "{}\n{}\n{}",
+        json!({"jsonrpc":"2.0","method":"custom.event","params":{}}),
+        json!({"jsonrpc":"2.0","method":"task.log","params":log}),
+        json!({"jsonrpc":"2.0","id":"q","method":"core.unknown"})
+    );
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    let answer: Value = serde_json::from_str(&answer)?;
+    println!(
+        "{}",
+        json!({"jsonrpc":"2.0","id":id,"result":{"output":answer}})
+    );
+    Ok(())
+}
+
+fn burst(params: &Value, id: &Value) -> Result {
+    let mut output = Vec::new();
+    for i in 0..500 {
+        let log = json!({"task_id":params["task_id"],"level":"info","message":i.to_string()});
+        let message = json!({"jsonrpc":"2.0","method":"task.log","params":log});
+        writeln!(output, "{message}")?;
+    }
+    let done = json!({"jsonrpc":"2.0","id":id,"result":{"output":true}});
+    writeln!(output, "{done}")?;
+    io::stdout().write_all(&output)?;
+    Ok(())
+}
+
+async fn internal_parameters_are_rejected(host: &PluginHost) -> Result {
+    let mut p = params("w", "hang_preview", json!({}));
+    p.workspace = Some("/tmp".into());
+    let result = host.invoke(ID, p, mpsc::channel(1).0).await;
+    assert!(matches!(result, Err(Error::Unknown)));
+    let p = params("c", "test_connection", json!({}));
+    let result = host.invoke(ID, p, mpsc::channel(1).0).await;
+    assert!(matches!(result, Err(Error::InvalidInput { path, .. }) if path == "/connection"));
+    Ok(())
+}
+
+async fn abandoned_calls_are_skipped(host: &PluginHost) -> Result {
+    for plugin in ["bad_shutdown", ID] {
+        host.cancel(plugin, "idle").await?;
+        tokio::select! {
+            biased;
+            _ = invoke(host, plugin, "dropped") => return Err("finished before drop".into()),
+            () = std::future::ready(()) => (),
+        }
+        assert!(invoke(host, plugin, "dropped").await?.is_u64());
+    }
     Ok(())
 }
 

@@ -56,6 +56,15 @@ pub enum Message {
 
 crate::redacted_debug!(Id, Message, RpcError);
 
+impl Message {
+    pub fn params_mut(&mut self) -> Option<&mut Value> {
+        match self {
+            Self::Request { params, .. } | Self::Notification { params, .. } => params.as_mut(),
+            Self::Response { .. } => None,
+        }
+    }
+}
+
 fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> Result<Option<T>, D::Error> {

@@ -52,16 +52,14 @@ impl Plugin {
             .build()?;
         std::panic::set_hook(Box::new(|info| {
             use std::io::Write;
-            if let Some(location) = info.location() {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "Plugin panic at {}:{}",
-                    location.file(),
-                    location.line()
-                );
-            } else {
-                let _ = writeln!(std::io::stderr(), "Plugin panic");
-            }
+            let place = info
+                .location()
+                .map(|l| format!(" at {}:{}", l.file(), l.line()));
+            let _ = writeln!(
+                std::io::stderr(),
+                "Plugin panic{}",
+                place.unwrap_or_default()
+            );
         }));
         let result =
             rt.block_on(async { self.serve(tokio::io::stdin(), tokio::io::stdout()).await });
@@ -142,7 +140,7 @@ impl Context {
 
     async fn notify(&self, method: &str, params: serde_json::Result<Value>) {
         let Ok(params) = params else { return };
-        if *self.closed.lock().unwrap_or_else(|e| e.into_inner()) {
+        if *lock(&self.closed) {
             return;
         }
         let slot = tokio::select! {
@@ -150,7 +148,7 @@ impl Context {
             slot = self.events.reserve() => slot,
             _ = self.cancelled() => return,
         };
-        let closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
+        let closed = lock(&self.closed);
         if !*closed && let Ok(slot) = slot {
             slot.send(Message::Notification {
                 method: method.into(),
@@ -158,6 +156,12 @@ impl Context {
             });
         }
     }
+}
+
+fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    value
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]

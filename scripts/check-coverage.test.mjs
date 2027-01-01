@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { evaluate, parseDiff, parseLcov } from './check-coverage.mjs'
 
 const lcov = (name, hits) =>
@@ -42,4 +47,16 @@ test('从差异中取出新增与修改的行', () => {
   const diff =
     '--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +3,2 @@\n+a\n+b\n@@ -9 +12 @@\n+c\n@@ -20,3 +22,0 @@\n-d\n--- a/y.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-e\n'
   assert.deepEqual([...parseDiff(diff)], [['x.rs', new Set([3, 4, 12])]])
+})
+
+test('没有对比基准时只看总体，基准无法读取时失败', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'coverage-'))
+  const report = path.join(dir, 'lcov.info')
+  writeFileSync(report, lcov('src/a.ts', [1]))
+  const script = fileURLToPath(new URL('check-coverage.mjs', import.meta.url))
+  const run = (...base) => spawnSync(process.execPath, [script, 'frontend', report, ...base]).status
+  assert.equal(run(), 0)
+  assert.equal(run(''), 0)
+  assert.equal(run('0'.repeat(40)), 1)
+  rmSync(dir, { recursive: true })
 })

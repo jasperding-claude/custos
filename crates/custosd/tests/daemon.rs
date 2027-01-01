@@ -279,28 +279,54 @@ async fn reconnect_and_shutdown() -> Result {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn second_signal_forces_exit() -> Result {
+async fn signal(kind: &str, pid: &str) -> Result {
+    let status = Command::new("kill").args([kind, pid]).status().await?;
+    assert!(status.success());
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn interrupted_shutdown(over_http: bool) -> Result {
     let tmp = tempfile::tempdir()?;
-    timeout(Duration::from_secs(30), async {
-        let mut server = Server::start(tmp.path()).await?;
-        let pid = server.child.id().ok_or("missing pid")?.to_string();
-        let mut events = server.open("events", None, None, 200).await?;
-        let mut pending = BufReader::new(TcpStream::connect(("127.0.0.1", server.port)).await?);
-        let headers = format!(
-            "POST /api/tasks HTTP/1.1\r\nHost: localhost:{}\r\nAuthorization: Bearer {}\r\nExpect: 100-continue\r\nContent-Length: 100\r\n\r\n",
-            server.port, server.token
-        );
-        pending.write_all(headers.as_bytes()).await?;
-        let mut line = String::new();
-        pending.read_line(&mut line).await?;
-        assert!(line.contains("100 Continue"));
-        assert!(Command::new("kill").args(["-INT", &pid]).status().await?.success());
-        assert_eq!(events.read_to_end(&mut Vec::new()).await?,0);
-        assert!(Command::new("kill").args(["-TERM", &pid]).status().await?.success());
-        assert_eq!(server.child.wait().await?.code(),Some(1));
-        Result::Ok(())
-    }).await?
+    let mut server = Server::start(tmp.path()).await?;
+    let pid = server.child.id().ok_or("missing pid")?.to_string();
+    let mut events = server.open("events", None, None, 200).await?;
+    let mut pending = BufReader::new(TcpStream::connect(("127.0.0.1", server.port)).await?);
+    let headers = format!(
+        "POST /api/tasks HTTP/1.1\r\nHost: localhost:{}\r\nAuthorization: Bearer {}\r\nExpect: 100-continue\r\nContent-Length: 100\r\n\r\n",
+        server.port, server.token
+    );
+    pending.write_all(headers.as_bytes()).await?;
+    let mut line = String::new();
+    pending.read_line(&mut line).await?;
+    assert!(line.contains("100 Continue"));
+    if over_http {
+        server.call("shutdown", Some(json!({})), 202).await?;
+    } else {
+        signal("-INT", &pid).await?;
+    }
+    assert_eq!(events.read_to_end(&mut Vec::new()).await?, 0);
+    signal("-TERM", &pid).await?;
+    assert_eq!(server.child.wait().await?.code(), Some(1));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn signal_during_shutdown_forces_exit() -> Result {
+    timeout(Duration::from_secs(30), interrupted_shutdown(false)).await??;
+    timeout(Duration::from_secs(30), interrupted_shutdown(true)).await?
+}
+
+#[tokio::test]
+async fn unpublishable_address_stops_the_daemon() -> Result {
+    let tmp = tempfile::tempdir()?;
+    fs::create_dir_all(tmp.path().join("runtime.json/occupied"))?;
+    let mut child = launch(tmp.path())?;
+    let status = timeout(Duration::from_secs(30), child.wait()).await??;
+    assert_eq!(status.code(), Some(1));
+    assert!(tmp.path().join("runtime.json/occupied").is_dir());
+    Ok(())
 }
 
 #[path = "common/connections.rs"]

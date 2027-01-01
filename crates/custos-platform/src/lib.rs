@@ -49,10 +49,9 @@ impl ProcessTree {
         let pipes = (c.stdin.take(), c.stdout.take(), c.stderr.take());
         #[cfg(windows)]
         let pipes = (c.stdin().take(), c.stdout().take(), c.stderr().take());
-        match pipes {
-            (Some(i), Some(o), Some(e)) => Ok((tree, i, o, e)),
-            _ => Err(io::Error::other("missing child pipes")),
-        }
+        let pipes = pipes.0.zip(pipes.1).zip(pipes.2);
+        let ((i, o), e) = pipes.ok_or_else(|| io::Error::other("missing child pipes"))?;
+        Ok((tree, i, o, e))
     }
 
     pub async fn wait(&mut self) -> io::Result<()> {
@@ -61,20 +60,12 @@ impl ProcessTree {
             use tokio::signal::unix::{SignalKind, signal};
             let mut changes = signal(SignalKind::child())?;
             while let Some(pid) = self.child.id() {
-                match exited(pid) {
-                    Ok(true) => break,
-                    Ok(false) => {
-                        changes.recv().await;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e),
+                if exited(pid)? {
+                    break;
                 }
+                changes.recv().await;
             }
-            if let Err(e) = self.terminate()
-                && e.raw_os_error() != Some(libc::EPERM)
-            {
-                return Err(e);
-            }
+            except(self.terminate(), libc::EPERM)?;
             self.child.wait().await?;
         }
         #[cfg(windows)]
@@ -91,15 +82,11 @@ impl ProcessTree {
         reason = "killpg requires an unreaped process group leader"
     )]
     fn terminate(&self) -> io::Result<()> {
-        if let Some(pid) = self.child.id()
-            && unsafe { libc::killpg(pid as _, libc::SIGKILL) } != 0
-        {
-            let e = io::Error::last_os_error();
-            if e.raw_os_error() != Some(libc::ESRCH) {
-                return Err(e);
-            }
-        }
-        Ok(())
+        let Some(pid) = self.child.id() else {
+            return Ok(());
+        };
+        let result = check(unsafe { libc::killpg(pid as _, libc::SIGKILL) });
+        except(result, libc::ESRCH)
     }
 }
 
@@ -109,19 +96,28 @@ impl ProcessTree {
     reason = "waitid with WNOWAIT retains the leader until group cleanup"
 )]
 fn exited(pid: u32) -> io::Result<bool> {
+    let flags = libc::WEXITED | libc::WNOWAIT | libc::WNOHANG;
     unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
-        if libc::waitid(
-            libc::P_PID,
-            pid as _,
-            &mut info,
-            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
-        ) == 0
-        {
-            return Ok(info.si_pid() != 0);
-        }
+        check(libc::waitid(libc::P_PID, pid as _, &mut info, flags))?;
+        Ok(info.si_pid() != 0)
     }
-    Err(io::Error::last_os_error())
+}
+
+#[cfg(unix)]
+pub(crate) fn check(result: libc::c_int) -> io::Result<()> {
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn except(result: io::Result<()>, code: i32) -> io::Result<()> {
+    match result {
+        Err(e) if e.raw_os_error() == Some(code) => Ok(()),
+        result => result,
+    }
 }
 
 #[cfg(unix)]

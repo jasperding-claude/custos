@@ -430,3 +430,75 @@ fn panic_hook_reports_location_only() {
     assert!(stdout.contains("-32006"));
     assert!(!stdout.contains("private payload"));
 }
+
+#[tokio::test]
+async fn malformed_parameters_are_rejected_without_starting() {
+    exercise(plugin(), async |mut p| {
+        for params in [json!([]), json!({})] {
+            p.send(json!({"id":2,"method":"initialize","params":params}))
+                .await;
+            assert_eq!(p.response(2).await["error"]["code"], code::INVALID_PARAMS);
+        }
+        p.ready().await;
+        p.send(json!({"method":"action.cancel","params":[]})).await;
+        p.send(json!({"id":3,"method":"action.invoke","params":[]}))
+            .await;
+        assert_eq!(p.response(3).await["error"]["code"], code::INVALID_PARAMS);
+        p.send(json!({"id":4,"method":"shutdown","params":{"force":true}}))
+            .await;
+        assert_eq!(p.response(4).await["error"]["code"], code::INVALID_PARAMS);
+        p.send(json!({"id":5,"method":"shutdown","params":[]}))
+            .await;
+        assert_eq!(p.response(5).await["result"], Value::Null);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn oversized_log_is_dropped() {
+    let plugin = plugin().action("large", |ctx, _| async move {
+        ctx.log(LogLevel::Info, "x".repeat(4 * 1024 * 1024)).await;
+        ctx.log(LogLevel::Info, "after").await;
+        Ok(Value::Null)
+    });
+    exercise(plugin, async |mut p| {
+        p.ready().await;
+        p.invoke(2, "x", "large").await;
+        assert_eq!(p.read().await["params"]["message"], "after");
+        assert!(p.response(2).await["result"].is_object());
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn closed_output_cancels_running_actions() {
+    let (tx, mut cancelled) = mpsc::channel(1);
+    let plugin = plugin().action("wait", move |ctx, _| {
+        let tx = tx.clone();
+        async move {
+            ctx.log(LogLevel::Info, "started").await;
+            ctx.cancelled().await;
+            ctx.log(LogLevel::Info, "too late").await;
+            tx.send(()).await.unwrap();
+            Ok(Value::Null)
+        }
+    });
+    let (tx, input) = tokio::io::duplex(512);
+    let (output, rx) = tokio::io::duplex(512);
+    let mut p = Peer(tx, MessageReader::new(rx));
+    let (result, _tx) = tokio::join!(plugin.serve(input, output), async {
+        p.ready().await;
+        p.invoke(2, "x", "wait").await;
+        assert_eq!(p.read().await["params"]["message"], "started");
+        let Peer(tx, reader) = p;
+        drop(reader);
+        let mut p = Peer(tx, MessageReader::new(tokio::io::duplex(1).0));
+        p.send(json!({"id":3,"method":"unknown"})).await;
+        p.0
+    });
+    assert!(matches!(
+        result,
+        Err(Error::Io(std::io::ErrorKind::BrokenPipe))
+    ));
+    assert_eq!(cancelled.recv().await, Some(()));
+}

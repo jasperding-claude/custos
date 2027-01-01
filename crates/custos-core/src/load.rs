@@ -25,32 +25,33 @@ impl Catalog {
     pub fn scan(root: &Path) -> io::Result<Self> {
         let mut catalog = Self::default();
         for id in catalog.directories(root)? {
-            let versions = match catalog.directories(&id) {
-                Ok(v) => v,
+            catalog.add(id);
+        }
+        Ok(catalog)
+    }
+
+    fn add(&mut self, id: PathBuf) {
+        let versions = match self.directories(&id) {
+            Ok(versions) => versions,
+            Err(e) => {
+                self.errors.insert(id, e.to_string());
+                return;
+            }
+        };
+        for dir in versions {
+            match load(&dir) {
                 Err(e) => {
-                    catalog.errors.insert(id, e.to_string());
-                    continue;
+                    self.errors.insert(dir, e.to_string());
                 }
-            };
-            for dir in versions {
-                match load(&dir) {
-                    Err(e) => {
-                        catalog.errors.insert(dir, e.to_string());
-                    }
-                    Ok(plugin) => {
-                        let m = &plugin.manifest;
-                        if catalog
-                            .plugins
-                            .get(&m.id)
-                            .is_none_or(|old| old.manifest.version < m.version)
-                        {
-                            catalog.plugins.insert(m.id.clone(), plugin);
-                        }
+                Ok(plugin) => {
+                    let m = &plugin.manifest;
+                    let old = self.plugins.get(&m.id);
+                    if old.is_none_or(|old| old.manifest.version < m.version) {
+                        self.plugins.insert(m.id.clone(), plugin);
                     }
                 }
             }
         }
-        Ok(catalog)
     }
 
     fn directories(&mut self, root: &Path) -> io::Result<Vec<PathBuf>> {
@@ -242,24 +243,6 @@ fn check_sensitive<'a>(
     Ok(())
 }
 
-#[test]
-fn sensitive_fields_are_top_level_strings() {
-    use serde_json::json;
-    for (name, schema) in [
-        ("number", json!({"type":"number","writeOnly":true})),
-        (
-            "nested",
-            json!({"properties":{"child":{"type":"string","writeOnly":true}}}),
-        ),
-        ("array", json!({"items":{"type":"string","writeOnly":true}})),
-    ] {
-        let result = ConnectionSchema::compile(json!({"type":"object","properties":{name:schema}}));
-        assert!(
-            matches!(result,Err(e) if e.to_string().contains(name)&&e.to_string().contains("writeOnly"))
-        );
-    }
-}
-
 pub(crate) fn backup_field(schema: &Value) -> Option<&str> {
     fn count(v: &Value) -> usize {
         match v {
@@ -279,3 +262,6 @@ pub(crate) fn backup_field(schema: &Value) -> Option<&str> {
         .find(|(_, v)| v["format"] == "custos-backup" && v["type"] == "integer")
         .map(|(k, _)| k.as_str())
 }
+
+#[cfg(test)]
+mod tests;

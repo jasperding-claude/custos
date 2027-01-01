@@ -4,11 +4,11 @@ use std::{
 };
 
 pub fn default_data_dir() -> io::Result<PathBuf> {
-    let var = |key| {
-        env::var_os(key)
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-    };
+    data_dir(|key| env::var_os(key).map(PathBuf::from))
+}
+
+fn data_dir(lookup: impl Fn(&str) -> Option<PathBuf>) -> io::Result<PathBuf> {
+    let var = |key| lookup(key).filter(|p| p.is_absolute());
     #[cfg(windows)]
     let base = var("LOCALAPPDATA");
     #[cfg(target_os = "macos")]
@@ -48,7 +48,12 @@ fn check_owner(meta: &fs::Metadata) -> io::Result<()> {
         reason = "Read the effective uid via libc to verify ownership"
     )]
     let uid = unsafe { libc::geteuid() };
-    if meta.uid() != uid {
+    owned_by(meta.uid(), uid)
+}
+
+#[cfg(unix)]
+fn owned_by(owner: u32, uid: u32) -> io::Result<()> {
+    if owner != uid {
         return Err(io::Error::other("unexpected owner"));
     }
     Ok(())
@@ -172,12 +177,7 @@ pub fn spawn_detached(
         use std::os::unix::process::CommandExt;
         #[allow(unsafe_code, reason = "Run only async-signal-safe setsid before exec")]
         unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
+            command.pre_exec(|| crate::check(libc::setsid()));
         }
     }
     #[cfg(windows)]
@@ -216,5 +216,31 @@ mod tests {
         }
         assert!(dir.join("out.log.1").exists());
         fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn data_dir_ignores_relative_paths() -> io::Result<()> {
+        let home = |key: &str| (key == "HOME").then(|| PathBuf::from("/home/a"));
+        let dir = data_dir(home)?;
+        assert!(dir.starts_with("/home/a") && dir.ends_with("custos"));
+        let error = data_dir(|_| Some("relative".into())).err();
+        assert!(error.is_some_and(|e| e.to_string().contains("--data-dir")));
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            data_dir(|key| Some(format!("/{key}").into()))?,
+            Path::new("/XDG_DATA_HOME/custos")
+        );
+        let default = default_data_dir().ok();
+        assert!(default.is_none_or(|dir| dir.is_absolute()));
+        Ok(())
+    }
+
+    #[test]
+    fn token_must_be_owned_regular_file() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let error = read_token(dir.path()).err();
+        assert!(error.is_some_and(|e| e.to_string() == "invalid token file"));
+        assert!(owned_by(0, 1).is_err());
+        Ok(())
     }
 }

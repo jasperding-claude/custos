@@ -296,3 +296,73 @@ async fn interruption_matrix() -> Test {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn staged_credentials_must_match_their_task() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let key = Arc::new(MasterKey::new([33; 32]));
+    let mut store = upgrade(&tmp.path().join("db"), &key).await?;
+    let data = serde_json::from_value(json!({"id":1,"name":"db","config":{},"secrets":{}}))?;
+    let draft = Credential::Draft(Box::new(data), Some((1, 99)));
+    let conflict = draft.check(&mut store.db, None, None).await;
+    assert_eq!(conflict.err(), Some(TaskError::ConnectionConflict));
+    let probe = Credential::Probe(5, true);
+    let conflict = probe.check(&mut store.db, Some(1), None).await;
+    assert_eq!(conflict.err(), Some(TaskError::ConnectionConflict));
+    let s = confirmed(&mut store, key.clone()).await?;
+    let conflict = s.credential.check(&mut store.db, Some(1), Some(8)).await;
+    assert_eq!(conflict.err(), Some(TaskError::ConnectionConflict));
+
+    let id = store.insert(&s).await?.summary.id;
+    let mut task = store.dequeue(false).await?.ok_or("not started")?;
+    sqlx::query("DELETE FROM staged_secrets")
+        .execute(&mut store.db)
+        .await?;
+    let keys = Arc::new(crypto::Keys::new(&mut store.db, Arc::new(FixedKey)).await?);
+    let (host, _) = connected()?;
+    let mut resolve = async |task: Option<&Task>| {
+        let snapshot = connections::Snapshot::read(&mut store.db, 1).await?;
+        let data = snapshot.resolve(&host, "test", &keys, task).await;
+        data.map(|d| d.secrets.len())
+    };
+    assert_eq!(resolve(None).await, Err(TaskError::Pending));
+    assert_eq!(resolve(Some(&task)).await, Err(TaskError::Cipher));
+    task.summary.id = id + 1;
+    assert_eq!(resolve(Some(&task)).await, Err(TaskError::Pending));
+    task.credential_test = Some("staged".into());
+    assert_eq!(resolve(Some(&task)).await, Err(TaskError::Cipher));
+    task.credential_test = Some("current".into());
+    assert_eq!(resolve(Some(&task)).await, Ok(1));
+
+    store.finish(id, "running", &End::plain("failed")).await?;
+    let mut probe = submission("test");
+    probe.connection_id = Some(1);
+    probe.test = true;
+    probe.risk = Risk::Safe;
+    probe.credential = Credential::Probe(id, true);
+    let tested = store.insert(&probe).await?.summary.id;
+    store.dequeue(false).await?;
+    store
+        .finish(tested, "running", &End::plain("succeeded"))
+        .await?;
+    let chosen = store.edit(connections::Edit::Resolve {
+        id: 1,
+        version: 7,
+        staged: true,
+    });
+    assert_eq!(chosen.await.err(), Some(TaskError::Cipher));
+
+    let (nonce, cipher) = crypto::encrypt(&key, 1, "legacy", &Secret::new("old".to_owned()))?;
+    sqlx::query("INSERT INTO connection_secrets VALUES(1,'legacy',1,?,?)")
+        .bind(nonce.to_vec())
+        .bind(cipher)
+        .execute(&mut store.db)
+        .await?;
+    sqlx::query("UPDATE connections SET rotation_task=NULL")
+        .execute(&mut store.db)
+        .await?;
+    let snapshot = connections::Snapshot::read(&mut store.db, 1).await?;
+    let removed = snapshot.resolve(&host, "test", &keys, None).await;
+    assert_eq!(removed.err(), Some(TaskError::ConnectionInvalid));
+    Ok(())
+}
