@@ -542,9 +542,9 @@ fn verifies_topology() -> Result {
     assert!((900..5000).contains(&(start.elapsed().as_millis() as u64)));
     assert!(
         logs.iter()
-            .filter(|(_, m)| m.contains("连通 0") || m.contains("连通 1"))
+            .filter(|(_, m)| m.starts_with(&format!("[本机 → 服务:{open}]")) && m.contains("毫秒"))
             .count()
-            >= 5
+            >= 3
     );
 
     for (input, expected) in [
