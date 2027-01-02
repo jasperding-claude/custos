@@ -5,22 +5,22 @@ mod e2e;
 #[cfg(all(feature = "e2e", not(debug_assertions)))]
 compile_error!("feature `e2e` must not be enabled in release builds");
 
+fn app_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
 fn main() -> std::process::ExitCode {
     #[cfg(feature = "e2e")]
     let attach = e2e::attach;
     #[cfg(not(feature = "e2e"))]
     let attach = drop;
-    custos_desktop::run(
-        tauri::Builder::default(),
-        tauri::generate_context!(),
-        attach,
-    )
+    custos_desktop::run(tauri::Builder::default(), app_context(), attach)
 }
 
 #[test]
 fn bundled_window_security() {
     use serde_json::{Value, json};
-    let context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+    let context = app_context();
     let app = &context.config().app;
     assert_eq!(app.windows.len(), 1);
     assert_eq!(app.windows[0].label, "main");

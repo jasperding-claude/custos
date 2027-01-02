@@ -72,7 +72,7 @@ impl PageLoad<'_> for PageLoadEvent {
 
 #[test]
 fn startup_and_page_lifetime() {
-    let code = run(test_builder(), context(), |window| {
+    let check = |window: Window| {
         let streams = window.state::<Streams>();
         let page = streams.page();
         let loaded = page_load::<_, PageLoadEvent>();
@@ -86,7 +86,22 @@ fn startup_and_page_lifetime() {
         window_event(&window, &tauri::WindowEvent::Destroyed);
         assert_eq!(streams.page(), page + 2);
         window.close().unwrap();
-    });
+    };
+    #[cfg(target_os = "macos")]
+    let code = {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_owned();
+        let builder = desktop(
+            test_builder(),
+            Some(path.clone()),
+            Some(path),
+            |_| std::future::ready(None),
+            check,
+        );
+        exit_code(builder.run(context()))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let code = run(test_builder(), context(), check);
     assert_eq!(code, ExitCode::SUCCESS);
     assert_eq!(
         exit_code(Err(tauri::Error::AssetNotFound("missing".into()))),
