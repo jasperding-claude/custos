@@ -260,3 +260,28 @@ async fn view_failures_keep_their_kind() -> Test {
     e.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn closed_host_preserves_due_schedule_at_startup_and_tick() -> Test {
+    let mut f = fixture().await?;
+    let now = 1_767_225_600_000_i64;
+    f.runner.store.clock = Arc::new(move || (now, 0));
+    sqlx::query(
+        "INSERT INTO schedules(name,plugin,action,input,cron,zone,enabled,catch_up,next_at,created_at,updated_at)
+         VALUES('due','test','run','\"x\"','0 0 * * *','UTC',1,0,?1,1,1)",
+    )
+    .bind(now)
+    .execute(&mut f.runner.store.db)
+    .await?;
+    f.runner.host.begin_shutdown();
+    let mut timer = f.runner.begin_schedules().await?;
+    let state = "SELECT next_at,problem,(SELECT count(*) FROM tasks),(SELECT count(*) FROM schedule_runs) FROM schedules WHERE id=1";
+    let read =
+        || sqlx::query_as::<_, (Option<i64>, Option<String>, i64, i64)>(state).fetch_one(&f.pool);
+    assert_eq!(read().await?, (Some(now), None, 0, 0));
+    assert!(!f.runner.tick(&mut timer).await?);
+    assert_eq!(read().await?, (Some(now), None, 0, 0));
+    assert!(f.runner.active.is_empty());
+    assert!(f.inbox.try_recv().is_err());
+    Ok(())
+}

@@ -23,6 +23,7 @@ async fn releases_connections() -> Result<(), Box<dyn std::error::Error>> {
     let (second, reloaded) = forward();
     assert!(streams.register(page, second.abort_handle()).is_some());
     streams.close(id);
+    streams.close(id);
     assert!(timeout(limit, closed).await?.is_err());
     assert!(!second.is_finished());
     streams.reset();

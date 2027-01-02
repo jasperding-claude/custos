@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tokio::{io::AsyncWriteExt, task::spawn_blocking};
 
-fn write_error() -> Failure {
+fn write_error<E>(_: E) -> Failure {
     failure("write_failed", "无法保存文件，请检查目录权限与磁盘空间")
 }
 
@@ -14,13 +14,9 @@ pub struct VerifiedDownload {
 
 impl VerifiedDownload {
     pub async fn publish(self) -> Result<()> {
-        spawn_blocking(move || {
-            self.file
-                .persist(self.destination)
-                .map_err(|_| write_error())
-        })
-        .await
-        .map_err(|_| write_error())?
+        spawn_blocking(move || self.file.persist(self.destination).map_err(write_error))
+            .await
+            .map_err(write_error)?
     }
 }
 
@@ -98,7 +94,7 @@ impl Service {
     }
 }
 
-async fn save(mut response: reqwest::Response, path: PathBuf) -> Result<VerifiedDownload> {
+async fn save(response: reqwest::Response, path: PathBuf) -> Result<VerifiedDownload> {
     let invalid = || failure("checksum", "SHA-256 校验失败，未保存文件");
     let expected = response
         .headers()
@@ -109,14 +105,24 @@ async fn save(mut response: reqwest::Response, path: PathBuf) -> Result<Verified
         .ok_or_else(invalid)?
         .to_owned();
     let (file, temp, path) = spawn_blocking(move || {
-        let (file, temp) = NamedTempFile::new_in(path.parent().ok_or_else(write_error)?)
-            .map_err(|_| write_error())?
+        let (file, temp) = NamedTempFile::new_in(path.parent().ok_or_else(|| write_error(()))?)
+            .map_err(write_error)?
             .into_parts();
         Ok((file, temp, path))
     })
     .await
-    .map_err(|_| write_error())??;
-    let mut file = tokio::fs::File::from_std(file);
+    .map_err(write_error)??;
+    let digest = write_body(response, tokio::fs::File::from_std(file)).await?;
+    if !digest.eq_ignore_ascii_case(&expected) {
+        return Err(invalid());
+    }
+    Ok(VerifiedDownload {
+        file: temp,
+        destination: path,
+    })
+}
+
+async fn write_body(mut response: reqwest::Response, mut file: tokio::fs::File) -> Result<String> {
     let mut digest = Sha256::new();
     while let Some(bytes) = response
         .chunk()
@@ -124,18 +130,11 @@ async fn save(mut response: reqwest::Response, path: PathBuf) -> Result<Verified
         .map_err(|_| failure("interrupted", "下载中断，请重试"))?
     {
         digest.update(&bytes);
-        file.write_all(&bytes).await.map_err(|_| write_error())?;
+        file.write_all(&bytes).await.map_err(write_error)?;
     }
-    file.flush().await.map_err(|_| write_error())?;
-    file.sync_all().await.map_err(|_| write_error())?;
-    drop(file);
-    if !format!("{:x}", digest.finalize()).eq_ignore_ascii_case(&expected) {
-        return Err(invalid());
-    }
-    Ok(VerifiedDownload {
-        file: temp,
-        destination: path,
-    })
+    file.flush().await.map_err(write_error)?;
+    file.sync_all().await.map_err(write_error)?;
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 #[cfg(test)]
@@ -181,6 +180,13 @@ mod tests {
             .await?)
     }
 
+    async fn wait_for_files(dir: &std::path::Path, count: usize) -> io::Result<()> {
+        while fs::read_dir(dir)?.count() != count {
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn cancelling_keeps_destination() -> Test {
         let dir = tempfile::tempdir()?;
@@ -188,17 +194,10 @@ mod tests {
         fs::write(&path, b"old")?;
         let pending = tokio::spawn(save(response("n").await?, path.clone()));
         tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                let mut files = tokio::fs::read_dir(dir.path()).await?;
-                if files.next_entry().await?.is_some() && files.next_entry().await?.is_some() {
-                    break;
-                }
-            }
+            wait_for_files(dir.path(), 2).await?;
             pending.abort();
             assert!(matches!(pending.await,Err(e) if e.is_cancelled()));
-            while fs::read_dir(dir.path())?.count() != 1 {
-                tokio::task::yield_now().await
-            }
+            wait_for_files(dir.path(), 1).await?;
             Ok::<_, io::Error>(())
         })
         .await??;
@@ -224,6 +223,82 @@ mod tests {
             );
             assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         }
+        Ok(())
+    }
+
+    use crate::tests::{Server, TOKEN, discovery, reply};
+
+    #[tokio::test]
+    async fn rejects_invalid_metadata_and_incomplete_files() {
+        let hash = Sha256::digest(b"new");
+        let server = Server::new(discovery().into_iter().chain([
+            reply(404, TOKEN),
+            reply(200, "invalid"),
+            reply(200, r#"{"files":[],"created_at":0}"#),
+            reply(
+                200,
+                r#"{"files":[{"path":"../bad:*?.sql..."}],"created_at":9223372036854775807}"#,
+            ),
+            reply(409, TOKEN),
+            reply(200, "new"),
+            format!("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nETag: W/\"{hash:x}\"\r\n\r\nnew"),
+            format!("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nETag: \"{hash:x}\"\r\n\r\nnew"),
+            String::new(),
+        ]))
+        .await;
+        let service = &server.service;
+        for _ in 0..3 {
+            let err = service.download_name(5, 0, 0).await.unwrap_err();
+            assert_eq!(err.code, "download_failed");
+            assert!(!format!("{err:?}").contains(TOKEN));
+        }
+        assert_eq!(service.download_name(5, 0, 0).await.unwrap(), "bad.sql");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("destination");
+        fs::write(&path, "original").unwrap();
+        for code in [
+            "download_failed",
+            "checksum",
+            "checksum",
+            "interrupted",
+            "offline",
+        ] {
+            let err = service.download(5, 0, path.clone()).await.err().unwrap();
+            assert_eq!(err.code, code);
+            assert!(!serde_json::to_string(&err).unwrap().contains(TOKEN));
+            assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn write_failures() -> Test {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("file");
+        fs::write(&file, "original")?;
+        let readonly = tokio::fs::File::open(&file).await?;
+        let err = write_body(response("new").await?, readonly)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "write_failed");
+        let err = save(response("new").await?, file.join("invalid"))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.code, "write_failed");
+        let root = dir.path().ancestors().last().unwrap();
+        let err = save(response("new").await?, root.into())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.code, "write_failed");
+        let folder = dir.path().join("folder");
+        fs::create_dir(&folder)?;
+        let ready = save(response("new").await?, folder.clone()).await.unwrap();
+        assert_eq!(ready.publish().await.unwrap_err().code, "write_failed");
+        assert!(folder.is_dir());
+        assert_eq!(fs::read_to_string(&file)?, "original");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 2);
         Ok(())
     }
 }

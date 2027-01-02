@@ -7,12 +7,11 @@ pub fn plugins(source: &Path, data: &Path) -> io::Result<()> {
     let target = data.join("plugins");
     fs::create_dir_all(&target)?;
     let staging = data.join(format!(".install-{}", std::process::id()));
-    for plugin in directories(source)? {
-        for version in directories(&plugin)? {
-            let relative = version
-                .strip_prefix(source)
-                .map_err(|_| io::Error::other("unexpected plugin path"))?;
-            let destination = target.join(relative);
+    for name in directories(source)? {
+        let plugin = source.join(&name);
+        for entry in directories(&plugin)? {
+            let version = plugin.join(&entry);
+            let destination = target.join(&name).join(entry);
             if same(&version, &destination)? {
                 continue;
             }
@@ -26,19 +25,21 @@ pub fn plugins(source: &Path, data: &Path) -> io::Result<()> {
 }
 
 fn replace(source: &Path, destination: &Path, staging: &Path) -> io::Result<()> {
-    let (new, old) = (staging.join("new"), staging.join("old"));
+    let new = staging.join("new");
     copy(source, &new)?;
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let replaced = match fs::rename(destination, &old) {
+    fs::create_dir_all(destination.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    publish(&new, destination, &staging.join("old"))
+}
+
+fn publish(new: &Path, destination: &Path, old: &Path) -> io::Result<()> {
+    let replaced = match fs::rename(destination, old) {
         Ok(()) => true,
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => return Err(e),
     };
-    fs::rename(&new, destination).inspect_err(|_| {
+    fs::rename(new, destination).inspect_err(|_| {
         if replaced {
-            let _ = fs::rename(&old, destination);
+            let _ = fs::rename(old, destination);
         }
     })
 }
@@ -48,7 +49,7 @@ fn directories(path: &Path) -> io::Result<Vec<PathBuf>> {
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
-            found.push(entry.path());
+            found.push(PathBuf::from(entry.file_name()));
         }
     }
     found.sort();
@@ -144,7 +145,58 @@ mod tests {
         assert_eq!(fs::read_to_string(installed.join("plugin.toml"))?, "two");
         assert!(!installed.join("stale").exists());
         assert_eq!(fs::read_to_string(user.join("plugin.toml"))?, "user");
-        assert_eq!(directories(&data)?, [data.join("plugins")]);
+        assert_eq!(directories(&data)?, [PathBuf::from("plugins")]);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_publish_preserves_previous_version() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let installed = root.path().join("installed");
+        let old = root.path().join("old");
+        let missing = root.path().join("missing");
+        fs::create_dir(&installed)?;
+        fs::write(installed.join("plugin"), "original")?;
+        fs::write(&old, "occupied")?;
+        assert!(publish(&missing, &installed, &old).is_err());
+        assert_eq!(fs::read_to_string(&old)?, "occupied");
+        fs::remove_file(&old)?;
+        assert!(publish(&missing, &installed, &old).is_err());
+        assert!(!old.exists());
+        assert_eq!(fs::read_to_string(installed.join("plugin"))?, "original");
+        assert!(publish(&missing, &old, &installed).is_err());
+        assert!(installed.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn compares_contents_and_rejects_non_directory() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let file = root.path().join("file");
+        fs::write(&file, "one")?;
+        fs::write(other.path().join("file"), "two")?;
+        assert!(directories(root.path())?.is_empty());
+        assert!(!same(root.path(), other.path())?);
+        assert!(same(root.path(), &file).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_link_and_cleans_staging() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source");
+        let version = source.join("demo/1");
+        fs::create_dir_all(&version)?;
+        std::os::unix::fs::symlink(root.path(), version.join("link"))?;
+        let data = root.path().join("data");
+        assert_eq!(
+            plugins(&source, &data).unwrap_err().to_string(),
+            "bundled plugin contains a link"
+        );
+        assert_eq!(fs::read_dir(&data)?.count(), 1);
+        assert!(!data.join("plugins/demo").exists());
         Ok(())
     }
 }
