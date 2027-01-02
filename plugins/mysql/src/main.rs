@@ -1,6 +1,13 @@
 mod cache;
 use client::{Db, Fault};
-use custos_plugin_sdk::{Context, Plugin};
+#[cfg(not(test))]
+use custos_plugin_sdk::Context;
+#[cfg(not(test))]
+use custos_plugin_sdk::Plugin;
+#[cfg(test)]
+use tests::Context;
+#[cfg(test)]
+mod tests;
 use custos_protocol::code;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -163,6 +170,7 @@ async fn run(
     Ok(output)
 }
 
+#[cfg(not(test))]
 fn main() -> std::result::Result<(), custos_protocol::Error> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -175,18 +183,20 @@ fn main() -> std::result::Result<(), custos_protocol::Error> {
         let handle = rt.handle().clone();
         plugin = plugin.action(name, move |ctx, input| {
             let job = handle.spawn(run(cache.clone(), ctx, name, input));
-            async move {
-                job.await.map_err(|_| custos_protocol::RpcError {
-                    code: code::EXECUTION_FAILED,
-                    message: "内部错误".into(),
-                    data: None,
-                })?
-            }
+            async move { job.await.map_err(internal)? }
         });
     }
     let result = plugin.run();
     rt.shutdown_background();
     result
+}
+
+fn internal(_: tokio::task::JoinError) -> custos_protocol::RpcError {
+    custos_protocol::RpcError {
+        code: code::EXECUTION_FAILED,
+        message: "内部错误".into(),
+        data: None,
+    }
 }
 
 #[test]

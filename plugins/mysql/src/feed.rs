@@ -1,11 +1,11 @@
 use super::Result;
+use crate::Context;
 use crate::{
     client::{Db, Fault, QUERY},
     dump::{self, cancelled, size},
     filter::{Filter, quoted},
     tools::{self, Tool},
 };
-use custos_plugin_sdk::Context;
 use custos_protocol::LogLevel;
 use std::{
     fs::File,
@@ -19,7 +19,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::{Child, ChildStdin},
+    process::Child,
     sync::{mpsc, oneshot},
     time::{Duration, Instant},
 };
@@ -136,7 +136,7 @@ struct Sender<'a> {
 impl Sender<'_> {
     async fn run(
         &self,
-        mut stdin: ChildStdin,
+        mut stdin: impl tokio::io::AsyncWrite + Unpin,
         connected: oneshot::Receiver<()>,
         mut parts: mpsc::Receiver<Result<Option<Vec<u8>>>>,
         touched: &std::sync::atomic::AtomicBool,
@@ -238,7 +238,7 @@ fn explain(raw: &[u8], action: &str) -> Fault {
     Fault::new(reason, format!("{hint}（MySQL 错误 {code}{place}）"))
 }
 
-async fn end_session(ctx: &Context, id: u64) -> Result<()> {
+async fn end_session(ctx: &Context, id: u64, interval: Duration) -> Result<()> {
     let mut db = Db::open(ctx).await?;
     match db.rows(&format!("KILL CONNECTION {id}"), (), QUERY).await {
         Err(e) if e.reason != "session_missing" => return Err(e),
@@ -250,7 +250,7 @@ async fn end_session(ctx: &Context, id: u64) -> Result<()> {
             db.close().await;
             return Ok(());
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(interval).await;
     }
     Err(Fault::timeout())
 }
@@ -314,7 +314,7 @@ pub async fn run(
         let _ = child.kill().await;
         let id = session.load(Ordering::Relaxed);
         if id > 0
-            && let Err(e) = end_session(ctx, id).await
+            && let Err(e) = end_session(ctx, id, Duration::from_millis(200)).await
         {
             ctx.log(
                 LogLevel::Error,
@@ -333,6 +333,9 @@ pub async fn run(
     })
 }
 
+fn lost() -> Fault {
+    Fault::new("restore_failed", "无法与 mysql 客户端通信")
+}
 async fn execute(
     child: &mut Child,
     send: &Sender<'_>,
@@ -341,7 +344,6 @@ async fn execute(
     touched: &std::sync::atomic::AtomicBool,
     options: tools::Options,
 ) -> Result<()> {
-    let lost = || Fault::new("restore_failed", "无法与 mysql 客户端通信");
     let stdin = child.stdin.take().ok_or_else(lost)?;
     let stdout = child.stdout.take().ok_or_else(lost)?;
     let stderr = child.stderr.take().ok_or_else(lost)?;
@@ -371,14 +373,16 @@ async fn execute(
 }
 
 pub fn open(path: &Path) -> std::io::Result<File> {
-    if !std::fs::metadata(path)?.is_file() {
-        return Err(ErrorKind::InvalidInput.into());
-    }
+    regular(std::fs::metadata(path)?)?;
     let file = File::open(path)?;
-    if !file.metadata()?.is_file() {
+    regular(file.metadata()?)?;
+    Ok(file)
+}
+fn regular(meta: std::fs::Metadata) -> std::io::Result<()> {
+    if !meta.is_file() {
         return Err(ErrorKind::InvalidInput.into());
     }
-    Ok(file)
+    Ok(())
 }
 
 #[test]
@@ -393,3 +397,6 @@ fn explanations() {
     assert_eq!(e.reason, "disconnected");
     assert_eq!(explain(b"?", "备份").reason, "restore_failed");
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

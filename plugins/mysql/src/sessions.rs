@@ -634,3 +634,15 @@ fn session_filters(
 
     (sql, params)
 }
+
+#[test]
+fn vanished_participants() {
+    let rows = hierarchy(
+        vec![json!({"id":1})],
+        &[
+            json!({"waiting_id":1,"blocking_id":2}),
+            json!({"waiting_id":3,"blocking_id":1}),
+        ],
+    );
+    assert_eq!(rows[0]["state"], "等待 #2");
+}

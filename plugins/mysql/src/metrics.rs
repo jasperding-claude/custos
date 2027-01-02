@@ -2,7 +2,7 @@ use super::{
     Db, Result,
     client::{QUERY, text},
 };
-use custos_plugin_sdk::Context;
+use crate::Context;
 use mysql_async::Row;
 use serde_json::json;
 use std::{

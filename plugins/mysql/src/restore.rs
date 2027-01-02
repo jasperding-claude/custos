@@ -1,4 +1,5 @@
 use super::{Result, duration, item};
+use crate::Context;
 use crate::{
     client::{Db, Fault, QUERY, count, numbers, text},
     dump::{SYSTEM, cancelled, denied, invalid, sample, size},
@@ -7,7 +8,6 @@ use crate::{
     grants::Grants,
     tools::{self, Tool},
 };
-use custos_plugin_sdk::Context;
 use custos_protocol::LogLevel;
 use mysql_async::{Params, Value as Field};
 use serde_json::{Value, json};
@@ -615,7 +615,7 @@ impl Active {
     fn new(id: &str) -> Self {
         ACTIVE
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(id.into());
         Self(id.into())
     }
@@ -624,7 +624,7 @@ impl Drop for Active {
     fn drop(&mut self) {
         ACTIVE
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|x| *x != self.0);
     }
 }
@@ -686,7 +686,10 @@ impl Record {
 
     async fn leftovers(ctx: &Context, db: &mut Db) -> Result<()> {
         let (dir, endpoint) = (Self::directory(ctx), Self::endpoint(ctx));
-        let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let active = ACTIVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let old = tokio::task::spawn_blocking(move || {
             let mut old = vec![];
             for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -722,7 +725,10 @@ impl Record {
         let rows = db
             .rows("SHOW DATABASES LIKE 'custos\\_verify\\_%'", (), QUERY)
             .await?;
-        let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let active = ACTIVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let others: Vec<_> = rows
             .iter()
             .filter_map(|r| text(r, 0))
@@ -748,10 +754,9 @@ pub async fn verify(ctx: &Context) -> Result {
     if source.is("data") {
         return Err(invalid("该导出只含数据，没有表结构，无法单独恢复验证"));
     }
-    let mut bytes = [0; 8];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
-        .map_err(|_| Fault::new("internal", "无法生成临时库名"))?;
-    let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let id = verification_id(|bytes| {
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), bytes)
+    })?;
     let _active = Active::new(&id);
     let prepare = async {
         let mut db = Db::open(ctx).await?;
@@ -969,9 +974,10 @@ impl Import {
         let opened = path.clone();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stopped = Stop(stop.clone());
-        let (file, contents) = tokio::task::spawn_blocking(move || inspect(&opened, &stop))
-            .await
-            .map_err(|_| Fault::new("internal", "检查文件失败"))??;
+        let (file, contents) =
+            tokio::task::spawn_blocking(move || inspect(&opened, &stop, std::time::Instant::now))
+                .await
+                .map_err(|_| Fault::new("internal", "检查文件失败"))??;
         drop(stopped);
         if contents.size == 0 {
             return Err(invalid("文件是空的"));
@@ -1012,6 +1018,7 @@ impl Drop for Stop {
 fn inspect(
     path: &std::path::Path,
     stop: &std::sync::atomic::AtomicBool,
+    now: impl Fn() -> std::time::Instant,
 ) -> Result<(fs::File, Contents)> {
     use std::io::{Read, Seek};
     let failed = |_| {
@@ -1025,7 +1032,7 @@ fn inspect(
     let mut input = feed::decode(copy, Arc::new(AtomicU64::new(0))).map_err(failed)?;
     let mut contents = Contents::default();
     let mut buf = vec![0; 256 * 1024];
-    let deadline = std::time::Instant::now() + INSPECT;
+    let deadline = now() + INSPECT;
     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
         let n = input
             .read(&mut buf)
@@ -1036,7 +1043,7 @@ fn inspect(
             break;
         }
         contents.feed(&buf[..n]);
-        if std::time::Instant::now() > deadline {
+        if now() > deadline {
             break;
         }
     }
@@ -1048,6 +1055,9 @@ fn inspect(
 pub async fn import_preview(ctx: &Context, db: &mut Db, input: &Value) -> Result {
     tools::select(ctx, db).await?.client()?;
     let i = Import::new(ctx, db, input).await?;
+    Ok(import_details(&i, input))
+}
+fn import_details(i: &Import, input: &Value) -> Value {
     let c = &i.contents;
     let on_disk = i.file.metadata().map_or(0, |m| m.len());
     let mut items = vec![
@@ -1100,7 +1110,7 @@ pub async fn import_preview(ctx: &Context, db: &mut Db, input: &Value) -> Result
     let mut output =
         json!({"items":items,"command":format!("mysql{place} < {}", i.path.display())});
     before(&mut output, input, &i.states);
-    Ok(output)
+    output
 }
 
 pub async fn import(ctx: &Context, input: &Value) -> Result {
@@ -1147,3 +1157,13 @@ pub async fn import(ctx: &Context, input: &Value) -> Result {
     items.extend(saved(ctx));
     Ok(json!({"items":items}))
 }
+
+fn verification_id(
+    fill: impl FnOnce(&mut [u8]) -> std::result::Result<(), ring::error::Unspecified>,
+) -> Result<String> {
+    let mut bytes = [0; 8];
+    fill(&mut bytes).map_err(|_| Fault::new("internal", "无法生成临时库名"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+#[cfg(test)]
+pub(crate) mod tests;

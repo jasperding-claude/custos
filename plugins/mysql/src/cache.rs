@@ -1,5 +1,5 @@
 use super::{Db, Result, item, overview, sessions};
-use custos_plugin_sdk::Context;
+use crate::Context;
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -28,7 +28,10 @@ pub struct Cache {
 
 impl Cache {
     fn slot(&self, id: i64) -> Arc<Slot> {
-        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         slots.retain(|_, s| s.strong_count() > 0);
         let entry = slots.entry(id).or_default();
         if let Some(slot) = entry.upgrade() {
@@ -46,7 +49,10 @@ impl Cache {
         {
             let uuid = db.one("SELECT @@server_uuid").await?.unwrap_or_default();
             let identity = Arc::new((uuid, id));
-            let mut list = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let mut list = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             list.retain(|s| s.strong_count() > 0);
             list.push(Arc::downgrade(&identity));
             db.identity = Some(identity);
@@ -60,7 +66,7 @@ impl Cache {
         };
         self.sessions
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .filter_map(Weak::upgrade)
             .filter(|other| other.0 == me.0 && other.1 != me.1)
@@ -69,7 +75,10 @@ impl Cache {
     }
 
     fn sizes(self: &Arc<Self>, id: i64, ctx: &Context) -> Vec<Value> {
-        let mut entries = self.sizes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = self
+            .sizes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         entries.retain(|_, entry| entry.strong_count() > 0);
         let entry = entries.entry(id).or_default();
         let pending = vec![item("数据库大小", "统计中")];
@@ -169,6 +178,11 @@ impl Cache {
             drop(db);
             db = self.open(ctx).await?;
         };
+        Self::park(slot.clone(), idle, db);
+        Ok(output)
+    }
+
+    fn park(slot: Arc<Slot>, mut idle: tokio::sync::MutexGuard<'_, Option<(Instant, Db)>>, db: Db) {
         if db.session().is_some() {
             let expires = Instant::now() + IDLE;
             *idle = Some((expires, db));
@@ -184,6 +198,41 @@ impl Cache {
                 }
             });
         }
-        Ok(output)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    pub(crate) async fn expiry(port: u16) {
+        let ctx = Context::new(port);
+        let cache = Arc::new(Cache::default());
+        let slot = cache.slot(2);
+        let mut db = ctx.db().await;
+        db.close().await;
+        Cache::park(slot.clone(), slot.lock().await, db);
+        assert!(slot.lock().await.is_none());
+        cache.sizes(1, &ctx);
+        let old = cache.sizes.lock().unwrap()[&1].upgrade().unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        while old.result.get().is_none() {
+            assert!(Instant::now() < until);
+            tokio::task::yield_now().await;
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(121)).await;
+        assert!(
+            serde_json::json!(cache.sizes(1, &ctx))
+                .to_string()
+                .contains("分钟前")
+        );
+        tokio::time::advance(SIZE_TTL).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        assert_eq!(cache.sizes(1, &ctx)[0]["value"], "统计中");
+        assert!(!Arc::ptr_eq(
+            &old,
+            &cache.sizes.lock().unwrap()[&1].upgrade().unwrap()
+        ));
     }
 }

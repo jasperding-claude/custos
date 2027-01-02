@@ -331,7 +331,7 @@ async fn locks(env: &mut Env) -> Result {
     assert_eq!(found[0]["blocking_id"], blocking);
     assert_eq!(found[0]["blocking_user"], "ops");
     assert_eq!(found[0]["object"], "shop.orders");
-    check_blocking_sessions(env, &c, blocking, waiting)?;
+    check_blocking_sessions(env, &c, blocking, waiting).await?;
     assert!(found[0]["statement"].to_string().contains("UPDATE"));
     let limited = connection(env.secure.port, "limited", PASSWORD, "preferred");
     let denied = env.plugin.ok("locks", json!({}), &limited)?;
@@ -339,7 +339,11 @@ async fn locks(env: &mut Env) -> Result {
     assert!(denied["notes"].to_string().contains("PROCESS"), "{denied}");
     holder.query_drop("ROLLBACK").await?;
     task.await??;
+    metadata_lock(env, &c, holder).await
+}
 
+async fn metadata_lock(env: &mut Env, c: &Value, mut holder: Conn) -> Result {
+    let blocking = holder.id();
     holder.query_drop("BEGIN").await?;
     holder.query_drop("SELECT * FROM shop.orders").await?;
     let mut waiter = connect(env.secure.port, "ops", PASSWORD).await?;
@@ -354,7 +358,7 @@ async fn locks(env: &mut Env) -> Result {
         "SELECT COUNT(*) FROM information_schema.processlist WHERE state='Waiting for table metadata lock'",
     )
     .await?;
-    let out = env.plugin.ok("locks", json!({}), &c)?;
+    let out = env.plugin.ok("locks", json!({}), c)?;
     if env.version.starts_with("5.7") {
         assert!(out["notes"].to_string().contains("不支持"), "{out}");
     } else {
@@ -490,6 +494,35 @@ async fn unavailable_sizes(env: &mut Env) -> Result {
     Ok(())
 }
 
+async fn retained_ids(admin: &mut Conn, sql: &str, expected: usize) -> Result<Vec<u32>> {
+    let deadline = Instant::now() + LIMIT;
+    let mut poll = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        poll.tick().await;
+        let ids: Vec<u32> = admin.query(sql).await?;
+        if ids.len() <= expected {
+            assert_eq!(ids.len(), expected, "retained sessions: {ids:?}");
+            return Ok(ids);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("expected {expected} retained sessions, got {ids:?}").into());
+        }
+    }
+}
+
+fn cached_session_queries(p: &mut Plugin, c: &Value) -> Result {
+    for first in [true, false] {
+        p.begin("sessions", json!({}), c)?;
+        let (out, logs) = p.end()?;
+        assert!(out.is_ok());
+        assert_eq!(logs.contains("user_privileges"), first);
+        assert_eq!(logs.contains("setup_instruments"), first);
+        assert!(!logs.contains("JOIN information_schema.innodb_trx"));
+        assert!(!logs.contains("JOIN performance_schema.metadata_locks"));
+    }
+    Ok(())
+}
+
 async fn retained(env: &mut Env) -> Result {
     let c = connection(env.secure.port, "ops", PASSWORD, "preferred");
     let p = &mut env.plugin;
@@ -521,16 +554,8 @@ async fn retained(env: &mut Env) -> Result {
     p.live = true;
     let cached = p.ok("overview", json!({}), &c)?;
     assert!(field(&cached, "数据库 shop").contains("1 张表"));
-    for first in [true, false] {
-        p.begin("sessions", json!({}), &c)?;
-        let (out, logs) = p.end()?;
-        assert!(out.is_ok());
-        assert_eq!(logs.contains("user_privileges"), first);
-        assert_eq!(logs.contains("setup_instruments"), first);
-        assert!(!logs.contains("JOIN information_schema.innodb_trx"));
-        assert!(!logs.contains("JOIN performance_schema.metadata_locks"));
-    }
-    let first: u32 = env.admin.query_first(&sql).await?.ok_or("not retained")?;
+    cached_session_queries(p, &c)?;
+    let first = retained_ids(&mut env.admin, &sql, 1).await?[0];
     let mut another = c.clone();
     another["id"] = json!(2);
     p.ok("locks", json!({}), &another)?;
@@ -542,14 +567,15 @@ async fn retained(env: &mut Env) -> Result {
     assert_eq!(rows(&out).len(), 1);
     assert_eq!(rows(&out)[0]["id"], env.admin.id());
     p.live = true;
-    let ids: Vec<u32> = env.admin.query(&sql).await?;
+    let ids = retained_ids(&mut env.admin, &sql, 2).await?;
     assert!(ids.len() == 2 && ids.contains(&first));
     env.admin
         .query_drop(format!("KILL CONNECTION {first}"))
         .await?;
     p.ok("sessions", json!({}), &c)?;
-    let new: Vec<u32> = env.admin.query(&sql).await?;
+    let new = retained_ids(&mut env.admin, &sql, 2).await?;
     assert!(new.len() == 2 && !new.contains(&first));
+    assert_eq!(ids.iter().filter(|id| new.contains(id)).count(), 1);
     let mut wrong = c.clone();
     wrong["secrets"]["password"] = json!(WRONG);
     p.fail("overview", json!({}), &wrong, "auth_failed")?;
@@ -569,7 +595,27 @@ async fn retained(env: &mut Env) -> Result {
     Ok(())
 }
 
-fn check_blocking_sessions(env: &mut Env, c: &Value, blocking: u32, waiting: u32) -> Result {
+async fn stable_count(env: &mut Env) -> Result {
+    let deadline = Instant::now() + LIMIT;
+    let mut poll = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        poll.tick().await;
+        let status: Option<(String, String)> = env
+            .admin
+            .query_first("SHOW GLOBAL STATUS LIKE 'Threads_connected'")
+            .await?;
+        let (_, value) = status.ok_or("missing Threads_connected")?;
+        if value == "7" {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("expected seven fixture connections, got {value}").into());
+        }
+    }
+}
+
+async fn check_blocking_sessions(env: &mut Env, c: &Value, blocking: u32, waiting: u32) -> Result {
+    stable_count(env).await?;
     let sessions = env.plugin.ok("sessions", json!({}), c)?;
     let list = rows(&sessions);
     let parent = list
@@ -586,6 +632,7 @@ fn check_blocking_sessions(env: &mut Env, c: &Value, blocking: u32, waiting: u32
         json!({"limit":2}),
         json!({"limit":1,"include_idle":false,"user":"missing","database":"absent","min_seconds":99999}),
     ] {
+        stable_count(env).await?;
         let filtered = env.plugin.ok("sessions", input, c)?;
         let shown = rows(&filtered);
         assert_eq!(shown[0]["id"], blocking);

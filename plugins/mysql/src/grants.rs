@@ -170,3 +170,11 @@ fn grants() {
     assert!(g.global("SHOW_ROUTINE") && g.database("shop", "SELECT"));
     assert!(!g.database("hr", "SELECT") && g.database("hr", "TRIGGER"));
 }
+
+#[test]
+fn malformed_and_wildcards() {
+    assert!(identifier("`unfinished").is_none());
+    let grants = Grants(vec![parse("GRANT SELECT ON `x_`.* TO u").unwrap()]);
+    assert!(grants.database("x中", "SELECT"));
+    assert!(!grants.database("x", "SELECT"));
+}
