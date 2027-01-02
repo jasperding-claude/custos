@@ -157,10 +157,13 @@ mod tests {
         let missing = root.path().join("missing");
         fs::create_dir(&installed)?;
         fs::write(installed.join("plugin"), "original")?;
-        fs::write(&old, "occupied")?;
+        fs::create_dir(&old)?;
+        let marker = old.join("marker");
+        fs::write(&marker, "occupied")?;
         assert!(publish(&missing, &installed, &old).is_err());
-        assert_eq!(fs::read_to_string(&old)?, "occupied");
-        fs::remove_file(&old)?;
+        assert_eq!(fs::read_to_string(&marker)?, "occupied");
+        assert_eq!(fs::read_to_string(installed.join("plugin"))?, "original");
+        fs::remove_dir_all(&old)?;
         assert!(publish(&missing, &installed, &old).is_err());
         assert!(!old.exists());
         assert_eq!(fs::read_to_string(installed.join("plugin"))?, "original");

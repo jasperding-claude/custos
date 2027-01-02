@@ -294,9 +294,12 @@ mod tests {
         assert_eq!(err.code, "write_failed");
         let folder = dir.path().join("folder");
         fs::create_dir(&folder)?;
+        let marker = folder.join("marker");
+        fs::write(&marker, "occupied")?;
         let ready = save(response("new").await?, folder.clone()).await.unwrap();
         assert_eq!(ready.publish().await.unwrap_err().code, "write_failed");
         assert!(folder.is_dir());
+        assert_eq!(fs::read_to_string(marker)?, "occupied");
         assert_eq!(fs::read_to_string(&file)?, "original");
         assert_eq!(fs::read_dir(dir.path())?.count(), 2);
         Ok(())
