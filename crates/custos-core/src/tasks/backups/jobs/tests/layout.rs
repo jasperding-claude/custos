@@ -419,3 +419,15 @@ async fn unreachable_roots_keep_their_records() -> Test {
     store.db.close().await?;
     Ok(())
 }
+
+#[test]
+fn deleting_backup_stays_deleting_after_file_removal() -> Test {
+    let f = fixture()?;
+    let loc = f.publish("deleting")?;
+    fs::remove_file(loc.dir().join("file"))?;
+    let mut b = backup(loc, Value::Null);
+    b.status = "deleting";
+    b.refresh();
+    assert_eq!(b.status, "deleting");
+    Ok(())
+}

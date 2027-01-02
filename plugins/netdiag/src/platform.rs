@@ -497,34 +497,53 @@ async fn missing_tool() {
 mod tests {
     #[test]
     fn fixture() {
-        if std::env::var_os("CUSTOS_NETDIAG_FIXTURE").is_some() {
-            use std::io::Write;
-            let mut out = std::io::stdout();
-            assert!(writeln!(out, "ready").and_then(|_| out.flush()).is_ok());
+        if let Ok(address) = std::env::var("CUSTOS_NETDIAG_FIXTURE") {
+            use std::io::Read;
+            let mut control = std::net::TcpStream::connect(address).unwrap();
             loop {
-                std::thread::park()
+                let mut byte = [0];
+                control.read_exact(&mut byte).unwrap();
+                assert_eq!(byte, [1]);
+                println!("ready");
             }
         }
     }
+
     #[tokio::test]
     async fn stream_and_reap() -> std::io::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let commands = Commands::default();
         let mut cmd = Command::new(std::env::current_exe()?);
         cmd.args(["--exact", "platform::tests::fixture", "--nocapture"])
-            .env("CUSTOS_NETDIAG_FIXTURE", "1");
+            .env("CUSTOS_NETDIAG_FIXTURE", listener.local_addr()?.to_string());
         let ready = tokio::sync::Notify::new();
-        let run = commands.run(&mut cmd, Duration::from_secs(3), |line| {
+        let run = commands.run(&mut cmd, Duration::from_secs(15), |line| {
             if line.contains("ready") {
                 ready.notify_one()
             }
             async {}
         });
-        tokio::select! {
-            _ = ready.notified() => {},
+        let handshake = async {
+            let (mut control, _) = listener.accept().await?;
+            control.write_all(&[1]).await?;
+            ready.notified().await;
+            Ok::<_, Error>(control)
+        };
+        let mut control = tokio::select! {
+            result = handshake => result?,
             _ = run => return Err(Error::other("missing live output"))
+        };
+        {
+            let mut child = commands.0.lock().await;
+            assert_eq!(child.as_mut().unwrap().try_wait().unwrap(), None);
         }
-        assert!(commands.0.lock().await.is_some());
         commands.stop().await;
+        let closed = timeout(Duration::from_secs(15), control.read(&mut [0])).await?;
+        assert!(matches!(
+            closed.as_ref().map_err(Error::kind),
+            Ok(0) | Err(ErrorKind::ConnectionReset)
+        ));
         assert!(commands.0.lock().await.is_none());
         assert!(matches!(
             commands.run(&mut cmd, Duration::ZERO, |_| async {}).await,

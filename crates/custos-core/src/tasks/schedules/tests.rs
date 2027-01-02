@@ -156,3 +156,27 @@ async fn invalid_rows_and_closed_hosts_are_tolerated() -> Test {
     store.db.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn free_skips_started_runs_but_keeps_missed_times() -> Test {
+    let dir = tempfile::tempdir()?;
+    let (mut store, pool) = Store::open(&dir.path().join("db")).await?;
+    let first = NOW + 120 * MINUTE;
+    let second = first + 24 * 60 * MINUTE;
+    insert(&mut store.db, "daily", "UTC", Some(first)).await?;
+    let rule = Rule::new("0 2 * * *", "UTC")?;
+    assert_eq!(rule.free(&mut store.db, 1, NOW).await?, Some(first));
+    sqlx::query(
+        "INSERT INTO schedule_runs(schedule_id,kind,outcome,scheduled_at,created_at)
+                 VALUES(1,'scheduled','started',?1,?1),(1,'scheduled','missed',?2,?2)",
+    )
+    .bind(first)
+    .bind(second)
+    .execute(&mut store.db)
+    .await?;
+    assert_eq!(rule.free(&mut store.db, 1, NOW).await?, Some(second));
+    assert_eq!(rule.free(&mut store.db, 1, first).await?, Some(second));
+    pool.close().await;
+    store.db.close().await?;
+    Ok(())
+}

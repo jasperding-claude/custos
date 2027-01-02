@@ -61,9 +61,38 @@ pub struct Service {
     timeout: Duration,
 }
 
+fn launch_args<'a>(data: &'a std::path::Path, store: Option<&OsStr>) -> Vec<&'a OsStr> {
+    let mut args: Vec<&OsStr> = vec![
+        "--data-dir".as_ref(),
+        data.as_ref(),
+        "--port".as_ref(),
+        "0".as_ref(),
+    ];
+    if store == Some(OsStr::new("file")) {
+        args.extend([OsStr::new("--key-store"), OsStr::new("file")]);
+    }
+    args
+}
+
+fn start_result<T>(
+    result: std::result::Result<T, tokio::task::JoinError>,
+    fail: impl FnOnce(String) -> Failure,
+) -> Result<T> {
+    result.map_err(|_| fail("启动服务时发生内部错误".into()))
+}
+
 impl Service {
     pub fn new(data: PathBuf, runtime: PathBuf, timeout: Duration) -> Result<Self> {
-        let client = Client::builder()
+        Self::with_client(data, runtime, timeout, Client::builder())
+    }
+
+    fn with_client(
+        data: PathBuf,
+        runtime: PathBuf,
+        timeout: Duration,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<Self> {
+        let client = builder
             .pool_max_idle_per_host(1)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -83,12 +112,15 @@ impl Service {
     fn cached(&self) -> Option<Endpoint> {
         self.endpoint
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
     fn cache(&self, endpoint: Option<Endpoint>) {
-        *self.endpoint.lock().unwrap_or_else(|e| e.into_inner()) = endpoint;
+        *self
+            .endpoint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = endpoint;
     }
 
     async fn discover(&self) -> Option<Endpoint> {
@@ -159,7 +191,7 @@ impl Service {
             log: Some(log.to_string_lossy().into_owned()),
         };
         let data = self.data.clone();
-        let _lock = tokio::task::spawn_blocking(move || -> io::Result<_> {
+        let worker = tokio::task::spawn_blocking(move || -> io::Result<_> {
             custos_platform::private_dir(&data)?;
             let lock = fs::File::options()
                 .write(true)
@@ -169,29 +201,21 @@ impl Service {
             lock.lock()?;
             Ok(lock)
         })
-        .await
-        .map_err(|_| fail("启动服务时发生内部错误".into()))?
-        .map_err(|e| fail(format!("无法使用数据目录：{e}")))?;
+        .await;
+        let _lock =
+            start_result(worker, fail)?.map_err(|e| fail(format!("无法使用数据目录：{e}")))?;
         if self.refresh().await.is_some() {
             return Ok(());
         }
         let (data, runtime, path) = (self.data.clone(), self.runtime.clone(), log.clone());
-        let child = tokio::task::spawn_blocking(move || -> io::Result<_> {
+        let worker = tokio::task::spawn_blocking(move || -> io::Result<_> {
             install::plugins(&runtime.join("plugins"), &data)?;
             let program = runtime.join(format!("custosd{}", std::env::consts::EXE_SUFFIX));
-            let mut args: Vec<&OsStr> = vec![
-                "--data-dir".as_ref(),
-                data.as_ref(),
-                "--port".as_ref(),
-                "0".as_ref(),
-            ];
-            if std::env::var_os("CUSTOS_KEY_STORE").as_deref() == Some(OsStr::new("file")) {
-                args.extend([OsStr::new("--key-store"), OsStr::new("file")]);
-            }
+            let args = launch_args(&data, std::env::var_os("CUSTOS_KEY_STORE").as_deref());
             custos_platform::spawn_detached(&program, &args, custos_platform::private_log(&path)?)
         })
-        .await
-        .map_err(|_| fail("启动服务时发生内部错误".into()))?;
+        .await;
+        let child = start_result(worker, fail)?;
         let mut child = child
             .map_err(|e| fail(format!("无法启动服务：{e}。请检查数据目录的权限和磁盘空间")))?;
 
@@ -241,18 +265,18 @@ impl Service {
 
     pub async fn stop(&self, confirmed: bool) -> Result<Status> {
         let _guard = self.lifecycle.lock().await;
-        self.halt(confirmed).await?;
+        self.halt(confirmed, Duration::from_secs(20)).await?;
         Ok(self.status().await)
     }
 
     pub async fn restart(&self, confirmed: bool) -> Result<Status> {
         let _guard = self.lifecycle.lock().await;
-        self.halt(confirmed).await?;
+        self.halt(confirmed, Duration::from_secs(20)).await?;
         self.launch().await?;
         Ok(self.status().await)
     }
 
-    async fn halt(&self, confirmed: bool) -> Result<()> {
+    async fn halt(&self, confirmed: bool, timeout: Duration) -> Result<()> {
         let Some(endpoint) = self.refresh().await else {
             return Ok(());
         };
@@ -270,7 +294,7 @@ impl Service {
         self.send(&endpoint, Method::POST, "shutdown", None)
             .await
             .map_err(|_| failure("stop_failed", "无法连接服务，停止失败"))?;
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + timeout;
         while self.data.join("runtime.json").exists() || self.reachable(endpoint.port).await {
             if Instant::now() >= deadline {
                 return Err(failure("stop_failed", "服务未能在 20 秒内停止，请稍后再试"));
@@ -480,7 +504,7 @@ mod tests {
             dir.path().into(),
             Duration::from_secs(10),
         )
-        .map_err(|_| "client")?;
+        .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         service.cache(Some(Endpoint {
             port: listener.local_addr()?.port(),
@@ -493,9 +517,7 @@ mod tests {
             let (mut socket, _) = listener.accept().await?;
             let mut bytes = Vec::new();
             while !bytes.ends_with(body.as_bytes()) {
-                if socket.read_buf(&mut bytes).await? == 0 {
-                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-                }
+                bytes.push(socket.read_u8().await?);
             }
             Ok::<_, io::Error>(())
         };
@@ -517,5 +539,112 @@ mod tests {
     #[test]
     fn token_is_not_printed() {
         assert!(!format!("{:?}", bearer("secret-token")).contains("secret-token"));
+    }
+
+    use crate::tests::{LIMIT, Server, TOKEN, discovery, reply};
+
+    #[tokio::test]
+    async fn initialization_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let bad = Client::builder().user_agent("bad\nheader");
+        assert!(
+            matches!(Service::with_client(path.into(), path.into(), LIMIT, bad), Err(e) if e.code=="internal")
+        );
+        let file = path.join("file");
+        fs::write(&file, "").unwrap();
+        let service = Service::new(file, path.into(), LIMIT).unwrap();
+        let err = service.start().await.unwrap_err();
+        assert_eq!(err.code, "start_failed");
+        assert!(err.message.contains("数据目录"));
+        let task = tokio::spawn(std::future::pending::<()>());
+        task.abort();
+        let err = start_result(task.await, |msg| failure("start_failed", msg)).unwrap_err();
+        assert_eq!(err.message, "启动服务时发生内部错误");
+        assert_eq!(
+            &launch_args(path, Some(OsStr::new("file")))[4..],
+            [OsStr::new("--key-store"), OsStr::new("file")]
+        );
+        assert_eq!(launch_args(path, None).len(), 4);
+    }
+
+    #[tokio::test]
+    async fn failed_discovery_and_closed_endpoint() {
+        for responses in [
+            vec![String::new()],
+            vec![discovery()[0].clone(), String::new()],
+            vec![discovery()[0].clone(), reply(403, TOKEN)],
+        ] {
+            let server = Server::new(responses).await;
+            let status = server.service.status().await;
+            assert!(!status.running);
+            assert!(!serde_json::to_string(&status).unwrap().contains(TOKEN));
+        }
+        let server = Server::new([]).await;
+        let service = &server.service;
+        service.cache(Some(Endpoint {
+            port: 1,
+            token: TOKEN.into(),
+            version: VERSION.into(),
+        }));
+        let err = service.events(None).await.err().unwrap();
+        assert_eq!(err, Service::offline());
+        assert!(service.cached().is_none());
+        assert!(!format!("{err:?}").contains(TOKEN));
+    }
+
+    #[tokio::test]
+    async fn paginated_tasks_and_http_failures() {
+        let mut server = Server::new(discovery().into_iter().chain([
+            reply(200, r#"{"items":[{"state":"queued"}],"next":4}"#),
+            reply(200, r#"{"items":[{"state":"running"},{"state":"done"}]}"#),
+            reply(503, TOKEN),
+            reply(204, ""),
+            reply(204, ""),
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort".into(),
+        ]))
+        .await;
+        let service = &server.service;
+        assert_eq!(service.active().await, Ok(2));
+        let err = service.active().await.unwrap_err();
+        assert_eq!(err.code, "unavailable");
+        assert!(!format!("{err:?}").contains(TOKEN));
+        for method in ["PUT", "DELETE"] {
+            assert_eq!(
+                service
+                    .request(method, "tasks/1", None)
+                    .await
+                    .unwrap()
+                    .status,
+                204
+            );
+        }
+        assert_eq!(
+            service.request("GET", "plugins", None).await,
+            Err(Service::offline())
+        );
+        for route in [
+            "GET /api/health",
+            "GET /api/info",
+            "GET /api/tasks?limit=100 ",
+            "GET /api/tasks?limit=100&before=4 ",
+            "GET /api/tasks",
+            "PUT /api/tasks/1",
+            "DELETE /api/tasks/1",
+        ] {
+            assert!(server.requests.try_recv().unwrap().starts_with(route));
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_failures() {
+        for (response, message) in [(String::new(), "无法连接服务"), (reply(200, ""), "20 秒")]
+        {
+            let server = Server::new(discovery().into_iter().chain([response])).await;
+            let err = server.service.halt(true, Duration::ZERO).await.unwrap_err();
+            assert_eq!(err.code, "stop_failed");
+            assert!(err.message.contains(message));
+            assert!(!format!("{err:?}").contains(TOKEN));
+        }
     }
 }

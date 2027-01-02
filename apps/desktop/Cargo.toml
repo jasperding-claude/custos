@@ -27,6 +27,7 @@ tauri = { version = "2", default-features = false, features = ["wry", "compressi
 tauri-build = { version = "2", default-features = false , features = [] }
 
 [dev-dependencies]
+tauri = { version = "2", default-features = false, features = ["test"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "net"] }
 
 [lints]
